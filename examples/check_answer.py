@@ -6,7 +6,7 @@ import subprocess
 import sys
 import tempfile
 
-from contrasts import alternative, extend, run
+from contrasts import alternative, extend
 from peak_batch import BIN
 from tasks import answer, task_inputs
 
@@ -67,13 +67,47 @@ def evaluation_samples(task, original):
         yield "limit", b"\n".join([original.removesuffix(b"\n"), *extra, b""])
 
 
+class InvalidAnswer(ValueError):
+    """Only this failure counts against the submitted script."""
+
+
+def invoke(path, action, data=b""):
+    result = subprocess.run([BIN, "--home", path.parent, action, path],
+                            input=data, capture_output=True)
+    if result.returncode == 1:
+        message = json.loads(result.stderr)["error"]
+        if not isinstance(message, str):
+            raise RuntimeError("expected a diagnostic from Mica")
+        # The public fixtures are fixed. A bad field or record type is a script
+        # error. Other run failures (for example, local I/O) must stop grading.
+        if ((action == "check" and not message.startswith("cannot open ")) or
+                message.startswith(("invalid record at row ", "invalid CI JSON at row "))):
+            raise InvalidAnswer(message)
+        raise RuntimeError(message)
+    result.check_returncode()
+    payload = json.loads(result.stdout)
+    if not isinstance(payload, dict):
+        raise RuntimeError(f"expected an object from mica {action}")
+    return payload
+
+
 def check(folder, task, source, script, *, vary=False, verify=False):
+    path = folder / "local.mica"
+    path.write_text(script, encoding="utf-8")
+    plan = invoke(path, "check")
+    # Even a single selected row can look like a report after JSON decoding.
+    if "select" in plan:
+        raise InvalidAnswer("expected a report, got jsonl.select")
+    if plan["wait"]:
+        raise InvalidAnswer("run cannot wait for a reply. Use submit for scripts with await")
     original = source.read_bytes()
     report = dict(task=task, input=source.name, first_top_difference=None, differences={})
     inputs = evaluation_samples if verify else varied_samples if vary else samples
     for name, data in inputs(task, original):
         expected = answer(task, data)
-        actual = run(folder, script, data)
+        actual = invoke(path, "run", data)
+        if not isinstance(actual["top"], list):
+            raise RuntimeError("expected a ranked list from Mica")
         diff = {
             key: dict(expected=value, actual=actual[key])
             for key, value in expected.items() if actual[key] != value
@@ -85,6 +119,17 @@ def check(folder, task, source, script, *, vary=False, verify=False):
             added = data.splitlines()[len(original.splitlines()):]
             report["added_rows"] = [json.loads(line) for line in added]
     return report
+
+
+def grade(folder, task, source, script):
+    """Return only the outcome for attempts.score. Checker errors propagate."""
+    if script is None or not script.strip():
+        return "no_answer"
+    try:
+        report = check(folder, task, source, script, verify=True)
+    except InvalidAnswer:
+        return "invalid"
+    return "wrong" if report["first_top_difference"] else "pass"
 
 
 def pairs(folder, inputs):
@@ -113,7 +158,7 @@ def main():
     mode.add_argument("--pairs", action="store_true", help="compare the 30 fixed alternatives")
     args = parser.parse_args()
     if not BIN.is_file():
-        parser.error("build Mica first with cargo build --release --locked --bin mica")
+        raise RuntimeError("build Mica first with cargo build --release --locked --bin mica")
     with tempfile.TemporaryDirectory() as tmp:
         folder = Path(tmp)
         if args.pairs:
@@ -122,15 +167,22 @@ def main():
         # One byte beyond the script limit lets Mica reject an oversized answer.
         try:
             script = sys.stdin.buffer.read(4097).decode("utf-8")
-            task = args.verify or args.vary or args.task
-            report = check(folder, task, inputs[task], script, vary=bool(args.vary), verify=bool(args.verify))
         except UnicodeDecodeError:
             parser.error("expected a UTF-8 Mica script")
-        except subprocess.CalledProcessError:
-            return 2  # Mica already wrote its diagnostic to stderr.
+        try:
+            task = args.verify or args.vary or args.task
+            report = check(folder, task, inputs[task], script, vary=bool(args.vary), verify=bool(args.verify))
+        except InvalidAnswer as exc:
+            print(json.dumps({"error": str(exc)}, separators=(",", ":")), file=sys.stderr)
+            return 2
         print(json.dumps(report))
         return int(report["first_top_difference"] is not None)
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except Exception as exc:
+        # An uncaught Python exception would also exit 1, reserved for a wrong ranking.
+        print(json.dumps({"error": f"checker failed: {type(exc).__name__}: {exc}"}), file=sys.stderr)
+        sys.exit(3)

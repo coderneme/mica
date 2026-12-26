@@ -94,7 +94,7 @@ uname -sm
 "$MICA_BIN" --version
 "$MICA_BIN" check examples/triage.mica
 if [ "$extended" = false ]; then
-    python3 tests/readme.py Walkthrough.test_local_links_and_json Walkthrough.test_independent_reports Walkthrough.test_batch_submission \
+    python3 tests/readme.py Walkthrough.test_local_links_and_json Walkthrough.test_quickstart Walkthrough.test_independent_reports Walkthrough.test_batch_submission \
         Walkthrough.test_selected_receipts Walkthrough.test_recorded_benchmark_and_script \
         Walkthrough.test_size_batch Walkthrough.test_adjustment Walkthrough.test_script_tasks Walkthrough.test_recorded_omissions Walkthrough.test_recorded_equality Walkthrough.test_recorded_many Walkthrough.test_recorded_once Walkthrough.test_recorded_columns Walkthrough.test_recorded_streaks Walkthrough.test_reply_steps Walkthrough.test_recorded_reuse Walkthrough.test_recorded_resume \
         Walkthrough.test_recorded_pair Walkthrough.test_recorded_leaders Walkthrough.test_rare_failure Walkthrough.test_replay_and_diagram
@@ -102,6 +102,7 @@ if [ "$extended" = false ]; then
     python3 tests/readme.py Walkthrough.test_check_answer
     python3 tests/readme.py Walkthrough.test_answer_limits
     python3 tests/readme.py Walkthrough.test_verify_answer Walkthrough.test_attempts
+    python3 tests/readme.py Walkthrough.test_graded_attempts
     python3 tests/readme.py Walkthrough.test_combined_filters
     python3 tests/readme.py Walkthrough.test_short_plans
     python3 tests/readme.py Walkthrough.test_short_queries

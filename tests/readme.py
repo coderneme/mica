@@ -14,7 +14,9 @@ import xml.etree.ElementTree as ET
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "examples"))
 BIN = Path(os.environ.get("MICA_BIN", ROOT / "target/release/mica")).resolve()
-DOCUMENTS = ("README.md", "README.zh-CN.md", "CONTRIBUTING.md")
+HOMES = ("README.md", "README.zh-CN.md")
+GUIDES = ("GUIDE.md", "GUIDE.zh-CN.md")
+DOCUMENTS = (*HOMES, *GUIDES, "CONTRIBUTING.md")
 FENCE = chr(96) * 3
 
 
@@ -35,10 +37,32 @@ class Walkthrough(unittest.TestCase):
                     self.assertTrue((ROOT / path).is_file(), (name, path))
                 if anchor:
                     headings = re.findall(r"^#+ (.+)$", read(path or name), re.M)
-                    slugs = {h.lower().replace(" ", "-") for h in headings}
+                    slugs = {h.lower().rstrip("?？").replace(" ", "-") for h in headings}
                     self.assertIn(anchor, slugs, name)
             for block in re.findall(FENCE + "json\n(.*?)\n" + FENCE, doc, re.S):
                 json.loads(block)
+
+    def test_quickstart(self):
+        for name in HOMES:
+            doc = read(name)
+            self.assertIn("git clone https://github.com/coderneme/mica.git", doc)
+            self.assertIn("cargo build --release --locked --bin mica", doc)
+            self.assertIn("run --top-only examples/size-short.mica < examples/files.jsonl", doc)
+            self.assertIn('mica = { package = "mica-runtime", path = "../mica" }', doc)
+            self.assertIn("use mica::Program;", doc)
+            self.assertIn(read("examples/size-short.mica"), doc)
+            self.assertIn("10,240", doc)
+        snippets = [re.findall(FENCE + r"\w+\n(.*?)\n" + FENCE, read(n), re.S) for n in HOMES]
+        self.assertEqual(*snippets)
+        self.assertEqual(len(snippets[0]), 5)
+        script, answer, _, _, _ = snippets[0]
+        self.assertEqual(script + "\n", read("examples/size-short.mica"))
+        with tempfile.TemporaryDirectory() as tmp:
+            cmd = [BIN, "--home", tmp, "run", "--top-only", ROOT / "examples/size-short.mica"]
+            reports = [sp.check_output(cmd, input=read("examples/" + name).encode())
+                       for name in ("files.jsonl", "files-grown.jsonl")]
+        self.assertEqual(reports[0], (answer + "\n").encode())
+        self.assertEqual(json.loads(reports[1])[0], {"key": "js", "sum": 10240})
 
     def test_independent_reports(self):
         data = json.loads(read("evidence/independent.json"))
@@ -52,7 +76,7 @@ class Walkthrough(unittest.TestCase):
                  for rss in stage["peak_rss_mib"]]
         self.assertEqual(max(peaks), data["max_mica_process_rss_mib"])
         self.assertLess(max(peaks), 256)
-        for name in DOCUMENTS[:2]:
+        for name in GUIDES:
             doc = read(name)
             self.assertIn(f'{max(peaks):.3f} MiB', doc)
             for number in (data["rows"], data["input_bytes"], checks["summary_bytes"],
@@ -79,7 +103,7 @@ class Walkthrough(unittest.TestCase):
             for mode, passes in (("single", n), ("batch", 1)):
                 self.assertEqual(counts[mode], dict(directories=passes, entries=passes * n,
                                                     scans=n, writes=n, created=n))
-        for name in DOCUMENTS[:2]:
+        for name in GUIDES:
             doc = read(name)
             self.assertIn(f'python3 {data["driver"]}', doc)
             self.assertIn('| `mica_batch` |', doc)
@@ -109,7 +133,7 @@ class Walkthrough(unittest.TestCase):
         lookup = data["deadline_lookup"]
         steps = {s["deadlines"]: (s["plain"], s["hint"]) for s in lookup["samples"] if s["jobs"] == 100}
         self.assertEqual(steps, {"none": (618, 14), "future": (618, 22), "due": (25, 24)})
-        for name in DOCUMENTS[:2]:
+        for name in GUIDES:
             doc = read(name)
             self.assertIn(f'python3 {data["driver"]}', doc)
             self.assertIn(lookup["command"], doc)
@@ -145,7 +169,7 @@ class Walkthrough(unittest.TestCase):
         self.assertEqual(replay["0.4.3"]["reply_write_transactions"], {"commit": 100, "replay": 0})
         source = "\n".join(line for line in read("examples/triage.mica").splitlines()
                            if not line.startswith("#"))
-        for name in DOCUMENTS[:2]:
+        for name in GUIDES:
             doc = read(name)
             self.assertIn(source, doc)
             self.assertIn(f'{rates["batch_peak_rss_mib"]:.3f} MiB', doc)
@@ -233,7 +257,7 @@ class Walkthrough(unittest.TestCase):
         log = sp.check_output([sys.executable, ROOT / "examples/replay.py"],
                               text=True, timeout=45)
         self.assertEqual(log, read("evidence/replay.txt"))
-        for name in DOCUMENTS[:2]:
+        for name in GUIDES:
             self.assertIn(log, read(name))
         chart = ET.parse(ROOT / "docs/assets/restart.svg")
         cells = chart.find(".//*[@id='jobs-at-restart']")
@@ -263,7 +287,7 @@ class Walkthrough(unittest.TestCase):
         self.assertEqual((checked["preserved"], checked["new_commits"],
                           checked["duplicate_commits"]), (37, 63, 0))
         self.assertEqual(checked["summary_bytes"], sum(len(encode(s)) for s in expected.values()))
-        for name in DOCUMENTS[:2]:
+        for name in GUIDES:
             doc = read(name)
             self.assertIn(f'python3 {data["driver"]}', doc)
             self.assertIn(f'{len(raw):,}', doc)
@@ -300,7 +324,7 @@ class Walkthrough(unittest.TestCase):
                 self.assertGreater(min(samples), 0)
                 self.assertEqual(row["median_us"][mode], median(samples) / 1000)
                 values.append(f"{median(samples) / 1000:,.2f}")
-            for name in DOCUMENTS[:2]:
+            for name in GUIDES:
                 doc = read(name)
                 self.assertIn("| " + " | ".join(values) + " |", doc)
                 self.assertIn("python3 examples/embedded.py", doc)
@@ -320,7 +344,7 @@ class Walkthrough(unittest.TestCase):
             self.assertEqual(item["separate_test_counts"], [1, 1])
             self.assertEqual(item["staged_bytes"], 86)
         self.assertEqual(saved["rejected_stdout_bytes"], 0)
-        for name in DOCUMENTS[:2]:
+        for name in GUIDES:
             doc = read(name)
             self.assertIn("git clone https://github.com/coderneme/mica.git", doc)
             self.assertIn(read("examples/paid-check.mica"), doc)
@@ -354,7 +378,7 @@ class Walkthrough(unittest.TestCase):
                 us = median(map(sum, rounds)) / 1000
                 self.assertEqual(samples["median_total_us"][key], us)
                 values.append(f"{us:.2f}")
-            for name in DOCUMENTS[:2]:
+            for name in GUIDES:
                 doc = read(name)
                 self.assertIn("| " + " | ".join(values) + " |", doc)
                 self.assertIn("python3 examples/decision.py", doc)
@@ -380,7 +404,7 @@ class Walkthrough(unittest.TestCase):
                              if row["hits"] else ["submit"])
             self.assertEqual(len(recorded["rounds"]), 4)
             if row["final"] == "split":
-                for name in DOCUMENTS[:2]:
+                for name in GUIDES:
                     doc = read(name)
                     for field in ("function_ms", "run_ms", "stored_ms", "retry_child_ms"):
                         self.assertIn(f'{median(r[field] for r in recorded["rounds"]):.3f}', doc)
@@ -419,7 +443,7 @@ class Walkthrough(unittest.TestCase):
                 self.assertEqual(result["answer"], len(scripts(task)[tool].encode()))
                 self.assertEqual(result["follow_up"], len(payload) + result["answer"] + row["result_bytes"])
                 self.assertEqual(result["fresh"], result["header"] + result["follow_up"])
-        for name in DOCUMENTS[:2]:
+        for name in GUIDES:
             doc = read(name)
             self.assertIn("python3 examples/brief.py --follow-up tool-units", doc)
             self.assertIn("python3 examples/brief_cost.py", doc)
@@ -450,7 +474,7 @@ class Walkthrough(unittest.TestCase):
             data = (ROOT / "examples" / task["input"]).read_bytes()
             cmd = [sys.executable, ROOT / "examples/question.py", task["id"]]
             self.assertEqual(sp.check_output(cmd), heading.encode() + data, task["id"])
-        for name in DOCUMENTS[:2]:
+        for name in GUIDES:
             doc = read(name)
             self.assertIn("python3 examples/question.py tool-units", doc)
             self.assertIn("python3 examples/check_answer.py --vary tool-units < answer.mica", doc)
@@ -534,7 +558,7 @@ class Walkthrough(unittest.TestCase):
         self.assertEqual(Counter(v for r in rows for v in r["verified"]),
                          dict(original=30, extended=30, boundary=20, varied=11))
         self.assertTrue(all(r["short_bytes"] < r["full_bytes"] for r in rows))
-        for name in DOCUMENTS[:2]:
+        for name in GUIDES:
             doc = read(name)
             self.assertIn(rows[0]["script"].strip(), doc)
             self.assertIn(f'python3 {data["driver"]}', doc)
@@ -561,7 +585,7 @@ class Walkthrough(unittest.TestCase):
             self.assertEqual(sp.check_output(inline, input=raw), output)
         counts = [(r["equals_only"], r["at_least_only"], r["both"]["matched"]) for r in data["cases"]]
         self.assertEqual(counts, [(2, 2, 1), (4, 5, 3), (4, 4, 3)])
-        for name in DOCUMENTS[:2]:
+        for name in GUIDES:
             doc = read(name)
             self.assertIn(f"query='{example.read_text().strip()}'", doc)
             self.assertIn('mica check --code "$query"', doc)
@@ -576,7 +600,7 @@ class Walkthrough(unittest.TestCase):
         from jq_rank import answers, query, variants
 
         data = json.loads(read("evidence/jq-rank.json"))
-        docs = [read(name) for name in DOCUMENTS[:2]]
+        docs = [read(name) for name in GUIDES]
         rows = data["results"]
         self.assertEqual(len(rows), 15)
         for doc in docs:
@@ -658,7 +682,7 @@ class Walkthrough(unittest.TestCase):
                     self.assertGreaterEqual(r["delivered_ms"], r["wall_ms"])
                     self.assertEqual("peak_rss_mib" in r, mode != "in_process")
                 values.append(f'{median(r["delivered_ms"] for r in runs):.3f}')
-            for name in DOCUMENTS[:2]:
+            for name in GUIDES:
                 doc = read(name)
                 self.assertIn(f'| {" | ".join(values)} |', doc)
                 self.assertIn("python3 examples/select_rows.py --compare", doc)
@@ -691,7 +715,7 @@ class Walkthrough(unittest.TestCase):
         self.assertEqual(cases["original"]["mica"]["groups"], 4)
         self.assertEqual(cases["original"]["python"]["delivered"], 5)
 
-        for name in DOCUMENTS[:2]:
+        for name in GUIDES:
             doc = read(name)
             self.assertIn("python3 examples/handoff.py --jq", doc)
             self.assertIn("jq -c 'select(.bytes >= 1024) | {path,bytes}' < examples/files.jsonl", doc)
@@ -722,7 +746,7 @@ class Walkthrough(unittest.TestCase):
             self.assertEqual(seven[side], eight[side])
             self.assertEqual((seven[side]["groups"], seven[side]["listed"]), (21, []))
         self.assertEqual([r["summary"]["top"][0]["sum"] for r in (seven, eight)], [7, 8])
-        for name in DOCUMENTS[:2]:
+        for name in GUIDES:
             doc = read(name)
             self.assertIn(cases[1]["script"], doc)
             self.assertIn('run --top-only examples/test-units.mica < examples/usage.jsonl', doc)
@@ -739,7 +763,7 @@ class Walkthrough(unittest.TestCase):
         self.assertEqual(data["model_calls"], 0)
         self.assertEqual(data["order"], [list(order) for _, order in rotations()])
         self.assertEqual(len(data["results"]), 12)
-        docs = [read(name) for name in DOCUMENTS[:2]]
+        docs = [read(name) for name in GUIDES]
         peaks = dict.fromkeys(TOOLS, 0)
         with tempfile.TemporaryDirectory() as tmp:
             for case, row in zip(cases(), data["results"], strict=True):
@@ -797,7 +821,7 @@ class Walkthrough(unittest.TestCase):
         self.assertEqual(data["version"], reference["version"])
         self.assertEqual(data["mica_sha256"], reference["binary_sha256"])
         self.assertEqual(set(data["controls"]), {"mica", "python"})
-        docs = [read(name) for name in DOCUMENTS[:2]]
+        docs = [read(name) for name in GUIDES]
         for doc in docs:
             self.assertIn(f'python3 {data["driver"]}', doc)
             self.assertIn("python3 -S -B examples/count_filtered.py stage check duration_ms 50 tool", doc)
@@ -840,7 +864,7 @@ class Walkthrough(unittest.TestCase):
 selected = jsonl.at_least(rows, .units, -2)
 totals = jsonl.sum_by(selected, .tool, .units, 2)
 return report(run, totals)"""
-        for name in DOCUMENTS[:2]:
+        for name in GUIDES:
             self.assertIn(script, read(name))
             self.assertIn("line 3, argument 4 (limit) must be an integer from 1 to 20", read(name))
         data = (ROOT / "examples/usage.jsonl").read_bytes()
@@ -907,7 +931,7 @@ return report(run, totals)"""
             times = [r["wall_ms"] for r in run["version_controls"]]
             self.assertEqual((len(times), sum(t > 5 for t in times)), (8, 1))
             self.assertEqual(run["version_wall_median_ms"], median(times))
-        for name in DOCUMENTS[:2]:
+        for name in GUIDES:
             doc = read(name)
             self.assertIn(read("examples/size.mica").strip(), doc)
             self.assertIn("30/30", doc)
@@ -953,7 +977,7 @@ return report(run, totals)"""
             self.assertEqual(all_rows["top"][0], dict(key=other[0], sum=other[1]))
             self.assertEqual(expected["matched"], matched)
             self.assertGreater(all_rows["matched"], matched)
-        for name in DOCUMENTS[:2]:
+        for name in GUIDES:
             doc = read(name)
             self.assertIn(f'python3 {data["driver"]}', doc)
             for field in ("top", "result", "summary"):
@@ -998,7 +1022,7 @@ return report(run, totals)"""
                 self.assertEqual(json.loads(out)["top"], expected["varied"])
         self.assertEqual(totals, dict(original=30, extended=30, boundary=20, varied=11))
         self.assertEqual((data["runs"], data["model_calls"]), (sum(totals.values()), 0))
-        for name in DOCUMENTS[:2]:
+        for name in GUIDES:
             doc = read(name)
             self.assertIn(f'python3 {data["driver"]}', doc)
             self.assertIn(f"jq -nc '{QUERIES['file-size']}' < examples/files.jsonl", doc)
@@ -1028,7 +1052,7 @@ return report(run, totals)"""
         # Extra input changes the count but still leaves this filter redundant.
         other = alternative("file-exact")[1]
         self.assertFalse(any(submit("file-exact", other, 0)["differences"].values()))
-        for name in DOCUMENTS[:2]:
+        for name in GUIDES:
             self.assertIn("python3 examples/check_answer.py --vary test-missing <<'MICA'\n" + typo + "MICA", read(name))
 
     def test_answer_pairs(self):
@@ -1073,7 +1097,7 @@ return report(run, totals)"""
             data = report(Path(tmp))
         self.assertEqual(data, json.loads(read("evidence/answer-limits.json")))
         self.assertEqual((data["model_calls"], data["tasks"], data["inputs"]), (0, 30, 98))
-        for name in DOCUMENTS[:2]:
+        for name in GUIDES:
             doc = read(name)
             for command in ("check_answer.py --verify file-size", "answer_limits.py",
                             "jq_tasks.py --verify", "attempts.py"):
@@ -1112,6 +1136,42 @@ return report(run, totals)"""
         self.assertFalse(any(full["differences"].values()))
         for task in ("test-time", "test-count"):
             grade("--verify", task, query(task).replace(", 3)", ", 4)"), 0)
+        # A valid selection may emit no lines, one JSON object, or several.
+        for source in ('jsonl.equals(.path, "main.js")\njsonl.select(.path: text)',
+                       'jsonl.equals(.path, "app.js")\njsonl.select(.path: text)',
+                       read("examples/paths.mica")):
+            result = sp.run([*checker, "--verify", "file-size"], input=source.encode(), capture_output=True)
+            self.assertEqual((result.returncode, result.stdout), (2, b""))
+            self.assertEqual(json.loads(result.stderr), {"error": "expected a report, got jsonl.select"})
+
+    def test_graded_attempts(self):
+        from attempts import MEASURES, score
+        from check_answer import grade
+        from contrasts import one_more
+        from short_queries import query
+        from tasks import task_inputs
+
+        # Fixed scripts exercise bookkeeping. Only the category goes into the history.
+        first = {"file-size": read("examples/paths.mica"),
+                 "tool-net": one_more(query("tool-net").rstrip()),
+                 "test-tie": None}
+        records = {}
+        with tempfile.TemporaryDirectory() as tmp:
+            for task, source in task_inputs():
+                reference = query(task)
+                scripts = [first[task], reference] if task in first else [reference]
+                records[task] = [{"outcome": grade(Path(tmp), task, source, script)}
+                                 for script in scripts]
+        self.assertEqual([records[t][0]["outcome"] for t in first], ["invalid", "wrong", "no_answer"])
+        self.assertTrue(all(rows[-1] == {"outcome": "pass"} for rows in records.values()))
+        before = score({task: rows[:1] for task, rows in records.items()})
+        after = score(records)
+        self.assertEqual(before["final_correct"], after["first_correct"])
+        self.assertEqual((after["tasks"], after["failed_attempts"], after["corrections"]), (30, 3, 3))
+        self.assertEqual((after["first_correct"], after["final_correct"]), (27, 30))
+        for name in ("first", "repairs", "failed_usage", "total"):
+            self.assertEqual(after[name], dict.fromkeys(MEASURES))
+        self.assertIsNone(after["cost_per_correct_microusd"])
 
     def test_attempts(self):
         from attempts import score, synthetic
@@ -1171,7 +1231,7 @@ return report(run, totals)"""
         counts = submit("file-all", partial, 0)
         self.assertIsNone(counts["first_top_difference"])
         self.assertEqual(set(counts["differences"]["original"]), {"matched", "groups"})
-        for name in DOCUMENTS[:2]:
+        for name in GUIDES:
             doc = read(name)
             self.assertIn("python3 examples/check_answer.py file-size < examples/size.mica", doc)
             self.assertIn(typo, doc)
@@ -1191,7 +1251,7 @@ return report(run, totals)"""
         self.assertEqual((exact["waiting"], exact["wrong_if_zero"], exact["unknown"]), (40, 0, 0))
         self.assertEqual(exact["restart"], dict(preserved=37, new_commits=3, replayed=40,
                                                verified=100, distinct_replies=40, duplicate_commits=0))
-        for name in DOCUMENTS[:2]:
+        for name in GUIDES:
             doc = read(name)
             self.assertIn(read("examples/publish.mica"), doc)
             self.assertIn(f'python3 {data["driver"]}', doc)
@@ -1211,7 +1271,7 @@ return report(run, totals)"""
         self.assertEqual(review["restart"], dict(preserved=37, replayed=75, distinct_replies=75,
                                                verified=100, new_commits=38, duplicate_commits=0))
         self.assertEqual(data["order"], ["equals", "ci", "python"])
-        for name in DOCUMENTS[:2]:
+        for name in GUIDES:
             doc = read(name)
             self.assertIn(read("examples/skipped.mica"), doc)
             self.assertIn(f'python3 {data["driver"]}', doc)
@@ -1230,7 +1290,7 @@ return report(run, totals)"""
         data = json.loads(read("evidence/many.json"))
         self.assertEqual(data["order"], ["separate", "manifest", "python", "batch"])
         self.assertEqual(data["rows_per_input"], 9)
-        docs = [read(name) for name in DOCUMENTS[:2]]
+        docs = [read(name) for name in GUIDES]
         for doc in docs:
             self.assertIn('run examples/files.mica --manifest "$FILES_HOME/list.json"', doc)
             self.assertIn(f'python3 {data["driver"]}', doc)
@@ -1254,7 +1314,7 @@ return report(run, totals)"""
     def test_recorded_once(self):
         data = json.loads(read("evidence/once.json"))
         self.assertEqual(data["order"], ["run", "python", "submit", "initialized"])
-        for name in DOCUMENTS[:2]:
+        for name in GUIDES:
             doc = read(name)
             self.assertIn('run examples/files.mica < examples/files.jsonl', doc)
             self.assertIn(f'python3 {data["driver"]}', doc)
@@ -1282,7 +1342,7 @@ return report(run, totals)"""
         self.assertEqual((data["inputs"], data["rows_per_input"]), (100, 9))
         self.assertEqual((v["verified"], v["distinct_answers"], v["preserved"],
                           v["new_commits"], v["duplicate_commits"]), (100, 100, 37, 63, 0))
-        for name in DOCUMENTS[:2]:
+        for name in GUIDES:
             doc = read(name)
             self.assertIn(read("examples/files.mica").strip(), doc)
             self.assertIn(f'python3 {data["driver"]}', doc)
@@ -1307,7 +1367,7 @@ return report(run, totals)"""
                          default["waits_without_current_failures"])
         self.assertEqual(active["restart"], dict(preserved=37, replayed=75, distinct_replies=75,
                                                verified=100, new_commits=38, duplicate_commits=0))
-        for name in DOCUMENTS[:2]:
+        for name in GUIDES:
             doc = read(name)
             script = read("examples/streaks.mica").split("\n", 1)[1].strip()
             self.assertIn(script, doc)
@@ -1328,7 +1388,7 @@ return report(run, totals)"""
         a, b = [record["samples"][v] for v in record["first_order"]]
         self.assertEqual((len(a), len(b)), (8, 8))
         self.assertEqual(len({s["tool_bytes"] for s in a + b}), 1)
-        for name in DOCUMENTS[:2]:
+        for name in GUIDES:
             doc = read(name)
             self.assertIn(f'python3 {record["driver"]}', doc)
             self.assertIn(lookup["command"], doc)
@@ -1359,7 +1419,7 @@ return report(run, totals)"""
                              (calls, size))
             for name in ("each", "full"):
                 self.assertEqual(modes[name]["payload_calls"], phase["jobs"])
-        for name in DOCUMENTS[:2]:
+        for name in GUIDES:
             doc = read(name)
             self.assertIn(f'python3 {data["driver"]}', doc)
             self.assertIn('reviews(waiting(client.tool, receipts), analyze)', doc)
@@ -1377,7 +1437,7 @@ return report(run, totals)"""
         direct = methods["by_id"]["counts"]
         self.assertEqual((pages["mcp_reads"], direct["mcp_reads"]), (2, 100))
         saving = 100 * (1 - pages["mcp_read_bytes"] / direct["mcp_read_bytes"])
-        for name in DOCUMENTS[:2]:
+        for name in GUIDES:
             doc = read(name)
             self.assertIn(f'python3 {record["driver"]}', doc)
             self.assertIn('for row in waiting(client.tool, receipts):', doc)
@@ -1399,7 +1459,7 @@ return report(run, totals)"""
         self.assertEqual(len(set(map(tuple, orders))), 6)
         for order in orders:
             self.assertEqual(sorted(order), ["mica", "retain", "stream"])
-        for name in DOCUMENTS[:2]:
+        for name in GUIDES:
             doc = read(name)
             self.assertIn(f'python3 {data["driver"]}', doc)
             for shape in data["shapes"].values():
@@ -1437,7 +1497,7 @@ return report(run, totals)"""
         self.assertEqual((replay["verified"], replay["distinct_answers"], replay["preserved"],
                           replay["new_commits"], replay["duplicate_commits"]), (100, 100, 37, 63, 0))
         saving = 100 * (1 - single["retained_bytes"] / pair["retained_bytes"])
-        for doc_name in DOCUMENTS[:2]:
+        for doc_name in GUIDES:
             doc = read(doc_name)
             self.assertIn(read("examples/leaders.mica").strip(), doc)
             self.assertIn(f'python3 {data["driver"]}', doc)
