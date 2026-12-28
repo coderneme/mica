@@ -141,6 +141,27 @@ fn check_filtered_rows_and_group_names() -> Result<()> {
         let report: serde_json::Value = serde_json::from_slice(&bytes)?;
         assert_eq!(report["top"][0]["key"], key);
     }
+    // An ignored note must not put a row the host cannot decode in first place.
+    let first = b"{\"state\":\"ok\",\"k\":\"a\",\"n\":65}\n";
+    let bad = b"{\"state\":\"ok\",\"k\":\"b\",\"n\":80,\"note\":\"\xff\"}";
+    let input = [first.as_slice(), bad].concat();
+    let sum = Program::compile("jsonl.sum_by(.k,.n,1)")?;
+    let select = Program::compile("jsonl.select(.k:text)")?;
+    for rule in [&program, &sum, &select] {
+        let err = rule.run(&input[..]).unwrap_err();
+        assert_eq!(err.to_string(), "invalid record at row 2");
+    }
+    assert!(sum.counts(&input[..]).is_err());
+    let skipped = b"{\"state\":\"skip\",\"k\":\"a\",\"n\":1,\"extra\":[\"\xc3\"]}\n";
+    let parts = [first.as_slice(), skipped].map(InputPart::new);
+    let err = program.run_parts(parts, JsonIntegers::Numbers).unwrap_err();
+    assert!(format!("{err:#}").contains("input part 2: invalid record at row 2"));
+    let ci = Program::compile("r = ci.read(run)\ns = ci.top(r, 1)\nreturn report(run, s)")?;
+    let event = b"{\"status\":\"failed\",\"signature\":\"x\",\"duration_ms\":5,\"note\":\"\xff\"}";
+    assert_eq!(
+        ci.run(&event[..]).unwrap_err().to_string(),
+        "invalid record at row 1"
+    );
     Ok(())
 }
 

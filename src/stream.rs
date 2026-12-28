@@ -475,7 +475,7 @@ fn read_lines(
 fn visit(
     source: &mut dyn Source,
     counted: bool,
-    mut row: impl FnMut(&[u8], u64) -> Result<()>,
+    mut row: impl FnMut(&str, u64) -> Result<()>,
 ) -> Result<Input> {
     let deadline = Instant::now() + Duration::from_secs(30);
     let (mut rows, mut bytes) = (0u64, 0u64);
@@ -514,7 +514,11 @@ fn visit(
                 rows <= u64::from(MAX_ROWS),
                 "input budget exceeded on row {rows}"
             );
-            row(line, rows)
+            // Skipping an unused JSON string skips its UTF-8 check. Validate
+            // the entire row once, then let the decoder borrow its strings.
+            let text = std::str::from_utf8(line)
+                .with_context(|| format!("invalid record at row {rows}"))?;
+            row(text, rows)
         })?;
         if counted {
             ensure!(ended, "missing final row count");
@@ -534,8 +538,8 @@ fn fold_ci(reader: &mut dyn Source, ranking: Ranking, limit: GroupLimit) -> Resu
     let mut counts = Groups::<Totals>::default();
     let minimum = filter.min_duration_ms.map_or(0, |ms| ms.get());
     let input = visit(reader, false, |line, rows| {
-        let row: Event<'_> = serde_json::from_slice(line)
-            .with_context(|| format!("invalid CI JSON at row {rows}"))?;
+        let row: Event<'_> =
+            serde_json::from_str(line).with_context(|| format!("invalid CI JSON at row {rows}"))?;
         ensure!(valid_key(&row.signature), "invalid signature on row {rows}");
         if row.duration_ms < minimum
             || (filter.failed_only && !matches!(row.status, Status::Failed))

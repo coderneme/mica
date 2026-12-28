@@ -182,7 +182,7 @@ pub(super) fn select(
     let mut output = Vec::new();
     let mut selected = 0u64;
     let scanned = visit(input, plan.filters.input_counted, |line, n| {
-        let mut de = serde_json::Deserializer::from_slice(line);
+        let mut de = serde_json::Deserializer::from_str(line);
         let row = (&mut de)
             .deserialize_map(&mut layout)
             .with_context(|| format!("invalid record at row {n}"))?;

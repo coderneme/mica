@@ -62,11 +62,14 @@ struct Values {
     pairs: Vec<String>,
 }
 
+// clap can waive a required argument when another option conflicts with
+// it. Require the mode by group so a conflicting mode cannot silently
+// discard an approval, a handoff check or a requested output format.
 #[derive(Args, Default)]
 #[cfg_attr(test, derive(Debug, PartialEq))]
 struct PartialApproval {
     /// Check saved report rules against this producer before merging.
-    #[arg(long, requires = "partials", value_name = "SCRIPT")]
+    #[arg(long, requires = "partial_input", value_name = "SCRIPT")]
     from_partials: Option<PathBuf>,
     /// Bind a producer argument just as in check --from-partials.
     #[arg(
@@ -354,13 +357,18 @@ struct Check {
     #[arg(long, conflicts_with = "scripts")]
     fields: Option<String>,
     /// Match trusted source. For a pair include --from-same-plan.
-    #[arg(long, value_name = "SOURCE", conflicts_with = "scripts")]
+    #[arg(
+        long,
+        group = "policy",
+        value_name = "SOURCE",
+        conflicts_with = "scripts"
+    )]
     same_plan: Option<String>,
     /// Trusted value or NAME@digest=HEX for the approved SHA-256 of an inline --arg value.
-    #[arg(long = "same-arg", requires = "same_plan", value_name = "NAME=VALUE")]
+    #[arg(long = "same-arg", requires = "policy", value_name = "NAME=VALUE")]
     same_args: Vec<String>,
     /// Match trusted source for the upstream stage.
-    #[arg(long, value_name = "SOURCE", requires_all = ["producer", "same_plan"])]
+    #[arg(long, value_name = "SOURCE", requires_all = ["producer", "policy"])]
     from_same_plan: Option<String>,
     /// Trusted upstream value or NAME@digest=HEX for the corresponding --from-arg.
     #[arg(
@@ -373,19 +381,19 @@ struct Check {
     #[arg(
         long,
         conflicts_with = "scripts",
-        group = "producer",
+        groups = ["producer", "selection"],
         value_name = "SCRIPT"
     )]
     from_select: Option<PathBuf>,
     /// Check a totals consumer against complete quote_wide group reports.
-    #[arg(long, group = "producer", value_name = "SCRIPT",
+    #[arg(long, groups = ["producer", "partial_producer"], value_name = "SCRIPT",
           conflicts_with_all = ["from_quote_wide_ints", "preserve_matches", "scripts"])]
     from_partials: Option<PathBuf>,
     /// Predict producer requests in the paired check. Omit --requests.
-    #[arg(long, requires_all = ["from_partials", "pin"], conflicts_with = "requests", value_name = "FILE")]
+    #[arg(long, group = "producer_requests", requires_all = ["partial_producer", "pin"], conflicts_with = "requests", value_name = "FILE")]
     from_requests: Option<PathBuf>,
     /// Predict one final request over all the approved producer jobs, in order.
-    #[arg(long, requires = "from_requests", value_name = "ID")]
+    #[arg(long, requires = "producer_requests", value_name = "ID")]
     merge_id: Option<String>,
     /// Optional reply deadline for --merge-id.
     #[arg(long, requires = "merge_id", value_name = "SECONDS")]
@@ -394,15 +402,19 @@ struct Check {
     #[arg(long = "from-arg", requires = "producer", value_name = "NAME=VALUE")]
     from_args: Vec<String>,
     /// The upstream selection will emit wide integers as decimal strings.
-    #[arg(long, requires = "from_select")]
+    #[arg(long, requires = "selection")]
     from_quote_wide_ints: bool,
     /// Require the selection to keep all possible downstream matches and required rows.
-    #[arg(long, requires = "from_select")]
+    #[arg(long, requires = "selection")]
     preserve_matches: bool,
 }
 
 #[derive(Args, Default)]
 #[cfg_attr(test, derive(Debug, PartialEq))]
+#[command(group(clap::ArgGroup::new("session_options")
+    .multiple(true)
+    .args(["session", "summary_text", "rankings", "allow_select"])
+    .conflicts_with_all(["inputs", "manifest", "parts", "partials", "top_only", "input_sha256"])))]
 struct Run {
     #[command(flatten)]
     script: Script,
@@ -418,7 +430,7 @@ struct Run {
     #[arg(long, conflicts_with_all = ["manifest", "parts", "partials", "top_only", "scripts"])]
     inputs: bool,
     /// Run 1-100 independent named inputs (or --scripts entries), one request and reply per line.
-    #[arg(long, group = "receipt_source", conflicts_with_all = ["inputs", "manifest", "parts", "partials", "top_only", "input_sha256"])]
+    #[arg(long, group = "receipt_source")]
     session: bool,
     /// Require program pins. Confirm each session reply or the entire --inputs/--scripts array with --input-sha256.
     #[arg(long, requires = "receipt_source")]
@@ -436,7 +448,7 @@ struct Run {
     #[arg(long, conflicts_with_all = ["manifest", "scripts"], value_name = "FILE")]
     parts: Option<PathBuf>,
     /// Combine saved reports by ordered producer receipts {"partials":[{"id","request"},...]}.
-    #[arg(long, conflicts_with_all = ["manifest","parts", "scripts"], value_name = "FILE")]
+    #[arg(long, group = "partial_input", conflicts_with_all = ["manifest","parts", "scripts"], value_name = "FILE")]
     partials: Option<PathBuf>,
     #[command(flatten)]
     producer: PartialApproval,
@@ -454,6 +466,7 @@ struct Run {
 }
 
 #[derive(Subcommand)]
+#[command(defer = true)]
 #[cfg_attr(test, derive(Debug, PartialEq))]
 enum Command {
     /// Type-check a Mica script and show its execution plan.
@@ -470,7 +483,7 @@ enum Command {
         #[arg(long, conflicts_with = "input", value_name = "FILE")]
         parts: Option<PathBuf>,
         /// Combine saved reports by ordered producer receipts {"partials":[{"id","request"},...]}.
-        #[arg(long, conflicts_with_all = ["input","parts"], value_name = "FILE")]
+        #[arg(long, group = "partial_input", conflicts_with_all = ["input","parts"], value_name = "FILE")]
         partials: Option<PathBuf>,
         #[command(flatten)]
         producer: PartialApproval,
@@ -516,6 +529,7 @@ enum Command {
 
 // Store operations that have no program to validate before opening the database.
 #[derive(Subcommand)]
+#[command(defer = true)]
 #[cfg_attr(test, derive(Debug, PartialEq))]
 enum Stored {
     /// Create a private store and inputs directory. Does not overwrite existing jobs.
@@ -993,23 +1007,34 @@ fn execute(cli: Cli, integers: JsonIntegers) -> Result<Option<Value>> {
 }
 
 impl Run {
-    // Script sessions on stdio have only switches after the two selectors.
+    // A script array can pin its input. A session pins each frame instead.
     // Let clap handle duplicate, conflicting or unfamiliar switches.
-    fn script_session(flags: &[OsString]) -> Option<Self> {
+    fn scripts(flags: &[OsString]) -> Option<Self> {
         let mut run = Self {
             script: Script {
                 scripts: true,
                 ..Default::default()
             },
-            session: true,
             ..Default::default()
+        };
+        let flags = match flags {
+            [] => return Some(run),
+            [session, flags @ ..] if session == "--session" => {
+                run.session = true;
+                flags
+            }
+            [key, digest, flags @ ..] if key == "--input-sha256" => {
+                run.input_sha256 = Some(digest.to_str()?.parse().ok()?);
+                flags
+            }
+            _ => return None,
         };
         for flag in flags {
             let slot = match flag.to_str()? {
                 "--receipts" => &mut run.receipts,
-                "--allow-select" => &mut run.allow_select,
-                "--summary-text" => &mut run.summary_text,
-                "--rankings" => &mut run.rankings,
+                "--allow-select" if run.session => &mut run.allow_select,
+                "--summary-text" if run.session => &mut run.summary_text,
+                "--rankings" if run.session => &mut run.rankings,
                 _ => return None,
             };
             if std::mem::replace(slot, true) {
@@ -1051,10 +1076,8 @@ impl Cli {
             command,
         };
         let flag = match (name.to_str()?, args) {
-            ("run", [scripts, session, flags @ ..])
-                if scripts == "--scripts" && session == "--session" =>
-            {
-                return Some(cli(Command::Run(Run::script_session(flags)?)));
+            ("run", [scripts, flags @ ..]) if scripts == "--scripts" => {
+                return Some(cli(Command::Run(Run::scripts(flags)?)));
             }
             ("check", _) => "--pin",
             ("run", _) => "--top-only",
@@ -1066,7 +1089,7 @@ impl Cli {
             _ => (false, args),
         };
         let script = match args {
-            [key] if key == "--scripts" && !(name == "run" && project) => Script {
+            [key] if key == "--scripts" && name == "check" => Script {
                 scripts: true,
                 ..Default::default()
             },
@@ -1166,11 +1189,67 @@ mod tests {
         for flag in ["--top-only", "--inputs", "--session", "--help", "--extra"] {
             assert!(Cli::plain(&argv(&[flag])).is_none());
         }
+        for format in ["--allow-select", "--summary-text", "--rankings"] {
+            for mode in ["--inputs", "--top-only"] {
+                assert!(Cli::try_parse_from(["mica", "run", "file", mode, format]).is_err());
+            }
+        }
     }
 
     #[test]
     fn plain_invocations_match_clap() {
         let path = OsString::from_vec(vec![b'x', 0xff]);
+        let digest = "AB".repeat(32);
+        let batch = |tail: &[&str]| {
+            ["mica", "run", "--scripts", "--input-sha256"]
+                .iter()
+                .chain(tail)
+                .map(OsString::from)
+                .collect::<Vec<_>>()
+        };
+        for mut argv in [batch(&[&digest]), batch(&[&digest, "--receipts"])] {
+            assert_eq!(
+                Cli::plain(&argv).unwrap(),
+                Cli::try_parse_from(&argv).unwrap()
+            );
+            argv.push("--quote-wide-ints".into());
+            assert_eq!(
+                Cli::plain(&argv).unwrap(),
+                Cli::try_parse_from(&argv).unwrap()
+            );
+        }
+        for argv in [
+            batch(&[]),
+            batch(&["abc"]),
+            batch(&[&digest, "--session"]),
+            batch(&[&digest, "--summary-text"]),
+            batch(&[&digest, "--allow-select"]),
+            batch(&[&digest, "--rankings"]),
+            batch(&[&digest, "--receipts", "--receipts"]),
+            batch(&[&digest, "--input-sha256", &digest]),
+        ] {
+            assert!(Cli::plain(&argv).is_none());
+            assert!(Cli::try_parse_from(&argv).is_err());
+        }
+        // A mutually exclusive input must not cancel an explicit requirement.
+        for tail in [
+            "check --scripts --same-arg n=1",
+            "check --scripts --preserve-matches",
+            "check --scripts --from-quote-wide-ints",
+            "check --scripts --pin --from-requests jobs",
+            "check file --pin --from-select first --from-requests jobs",
+            "check file --pin --requests jobs --merge-id merged",
+            "run --scripts --from-partials producer",
+            "run file --inputs --from-partials producer",
+            "submit job events.jsonl --from-partials producer",
+        ] {
+            let args = std::iter::once("mica")
+                .chain(tail.split_ascii_whitespace())
+                .map(OsString::from)
+                .collect::<Vec<_>>();
+            assert!(Cli::plain(&args).is_none(), "{tail}");
+            assert!(Cli::try_parse_from(&args).is_err(), "{tail}");
+        }
         for name in ["check", "run"] {
             for prefix in [vec!["mica", name], vec!["mica", "--home", "私有", name]] {
                 let args = |tail: &[&str]| {

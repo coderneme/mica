@@ -1677,7 +1677,7 @@ fn reduce<T: Default + Copy>(
     let pair_before_filter = cols.filters.pair_before_filter();
     let mut scratch = String::new();
     let input = visit(reader, cols.filters.input_counted, |line, n| {
-        let mut de = serde_json::Deserializer::from_slice(line);
+        let mut de = serde_json::Deserializer::from_str(line);
         // Only composite keys need a variable number of components.
         let mut single = [Part::Missing];
         let mut tuple;
