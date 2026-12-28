@@ -418,10 +418,10 @@ struct Run {
     #[arg(long, conflicts_with_all = ["manifest", "parts", "partials", "top_only", "scripts"])]
     inputs: bool,
     /// Run 1-100 independent named inputs (or --scripts entries), one request and reply per line.
-    #[arg(long, conflicts_with_all = ["inputs", "manifest", "parts", "partials", "top_only", "input_sha256"])]
+    #[arg(long, group = "receipt_source", conflicts_with_all = ["inputs", "manifest", "parts", "partials", "top_only", "input_sha256"])]
     session: bool,
-    /// Require both digests and include the verified pair in each successful session reply.
-    #[arg(long, requires = "session")]
+    /// Require program pins. Confirm each session reply or the entire --inputs/--scripts array with --input-sha256.
+    #[arg(long, requires = "receipt_source")]
     receipts: bool,
     /// Return each full report as the exact run output in summary_text, including its final LF.
     #[arg(long, requires = "session")]
@@ -441,7 +441,12 @@ struct Run {
     #[command(flatten)]
     producer: PartialApproval,
     /// Check stdin bytes (including a --scripts or --inputs array), the ordered file list or receipts.
-    #[arg(long, conflicts_with = "manifest", value_name = "HEX")]
+    #[arg(
+        long,
+        group = "receipt_source",
+        conflicts_with = "manifest",
+        value_name = "HEX"
+    )]
     input_sha256: Option<InputSha256>,
     /// Print only top (an array, or two named arrays for separate or changes).
     #[arg(long, conflicts_with_all = ["manifest", "scripts"])]
@@ -790,14 +795,18 @@ fn execute(cli: Cli, integers: JsonIntegers) -> Result<Option<Value>> {
             input_sha256,
             program_sha256,
         }) => {
+            ensure!(
+                !receipts || session || script.scripts || inputs,
+                "--receipts needs --session, --scripts or --inputs"
+            );
+            ensure!(
+                !receipts || script.scripts || program_sha256.is_some(),
+                "--receipts needs --program-sha256 for a fixed rule"
+            );
             if session {
                 let fixed = if script.scripts {
                     None
                 } else {
-                    ensure!(
-                        !receipts || program_sha256.is_some(),
-                        "--receipts needs --program-sha256 for a fixed rule"
-                    );
                     let local = program::compile(
                         &script.source()?,
                         &plan::arguments_with_reports(&values.pairs, &load)?,
@@ -835,11 +844,28 @@ fn execute(cli: Cli, integers: JsonIntegers) -> Result<Option<Value>> {
                 }
                 return Ok(None);
             }
+            let approved_array = if receipts {
+                Some(
+                    input_sha256
+                        .as_ref()
+                        .context("--receipts needs --input-sha256")?,
+                )
+            } else {
+                None
+            };
             if script.scripts {
                 storage::prepare_dir(&cli.home, "home")?;
                 let _grant = slots::acquire(&cli.home, 1, wait)?;
-                let output =
-                    mica_runtime::run_scripts(io::stdin().lock(), input_sha256.as_ref(), integers)?;
+                let output = match approved_array {
+                    Some(array) => {
+                        mica_runtime::run_scripts_with_receipt(io::stdin().lock(), array, integers)?
+                    }
+                    None => mica_runtime::run_scripts(
+                        io::stdin().lock(),
+                        input_sha256.as_ref(),
+                        integers,
+                    )?,
+                };
                 io::stdout().lock().write_all(&output)?;
                 return Ok(None);
             }
@@ -872,7 +898,21 @@ fn execute(cli: Cli, integers: JsonIntegers) -> Result<Option<Value>> {
             }
             let output = if inputs {
                 let _grant = slots::acquire(&cli.home, 1, wait)?;
-                parts::run_inputs(io::stdin().lock(), &local, integers, input_sha256.as_ref())?
+                match approved_array {
+                    Some(array) => parts::run_inputs_with_receipt(
+                        io::stdin().lock(),
+                        &local,
+                        integers,
+                        array,
+                        program_sha256.as_deref().context("missing program pin")?,
+                    )?,
+                    None => parts::run_inputs(
+                        io::stdin().lock(),
+                        &local,
+                        integers,
+                        input_sha256.as_ref(),
+                    )?,
+                }
             } else if let Some(path) = partials {
                 let list = read_partials(&path, input_sha256.as_ref())?;
                 open()?.run_partials(&list, &local.into_report()?)?

@@ -124,7 +124,11 @@ impl<'a> ReportTemplate<'a> {
         output: JsonIntegers,
     ) -> Result<(Program, RequestPlan, String)> {
         let (requests, digest) = RequestPlan::describe(self.source, args, &local, output)?;
-        Ok((Program::local(local)?.pin_output(output), requests, digest))
+        Ok((
+            Program::local(local)?.pin_output(output, &digest),
+            requests,
+            digest,
+        ))
     }
 }
 

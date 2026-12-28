@@ -869,6 +869,85 @@ class Acceptance(unittest.TestCase):
         self.assertIn("submit", json.loads(p.stderr)["error"])
         self.assertFalse(home.exists())
 
+    def test_batch_receipts(self):
+        from hashlib import sha256
+        from report_session import read_batch
+
+        def pack(value):
+            return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode() + b"\n"
+
+        def digest(raw):
+            return sha256(raw).hexdigest()
+
+        def run(raw, *flags, code=0):
+            p = sp.run([*self.args, "run", *flags], input=raw, capture_output=True)
+            self.assertEqual(p.returncode, code, p.stderr)
+            if code:
+                self.assertEqual(p.stdout, b"")
+                return p.stderr
+            self.assertEqual(p.stderr, b"")
+            return p.stdout
+
+        # Either reuse a batch ID after changing the program or keep the
+        # same programs while changing the approved inputs.
+        rule = "jsonl.sum_by(.tool,.units,1)"
+        other = rule.replace("units", "duration_ms")
+        pins = [self.cli("check", "--pin", "-e", s)["program_sha256"] for s in (rule, other)]
+        data = [{"tool": "build", "units": 2**52, "duration_ms": 1},
+                {"tool": "build", "units": 2**52+1, "duration_ms": 1},
+                {"tool": "检查", "units": 9, "duration_ms": 3}]
+        raw = b"".join(map(pack, data)).decode()
+        jobs = [dict(id=k, jsonl=raw) for k in ("net", "time")]
+        inputs = pack(jobs)
+        args = ["--inputs", "--input-sha256", digest(inputs).upper()]
+        fixed = [*args, "-e", rule, "--program-sha256", pins[0].upper()]
+        before = run(inputs, *args, "-e", other, "--program-sha256", pins[1], "--receipts")
+        current = run(inputs, *fixed, "--receipts")
+        self.assertEqual(json.loads(read_batch(before, digest(inputs), pins[1]))["input_scans"], 1)
+        run(inputs, *args, "-e", rule, "--receipts", code=1)
+        run(inputs, "--inputs", "-e", rule, "--receipts", code=2)
+        run(inputs, "-e", rule, "--input-sha256", digest(inputs), "--receipts", code=1)
+        run(inputs, *args, "-e", rule, "--program-sha256", pins[1], "--receipts", code=1)
+        run(inputs.rstrip(), *fixed, "--receipts", code=1)
+
+        def scripts(items, *options, code=0):
+            wire = pack(items)
+            return run(wire, "--scripts", "--input-sha256", digest(wire), *options, code=code)
+
+        entries = [dict(j, script=s, program_sha256=p)
+                   for j, s, p in zip(jobs, (rule, other), pins, strict=True)]
+        changed = [dict(entries[0], jsonl=pack(data[-1]).decode()), entries[1]]
+        stale = scripts(changed, "--receipts")
+        full = scripts(entries, "--receipts")
+        unpinned = dict(entries[-1])
+        del unpinned["program_sha256"]
+        self.assertIn(b"script time", scripts([entries[0], unpinned], "--receipts", code=1))
+        broken = dict(entries[-1], jsonl=raw+'{"tool":"late"}\n')
+        self.assertIn(b"script time", scripts([entries[0], broken], "--receipts", code=1))
+        scripts(entries, "--receipts", "--quote-wide-ints", code=1)
+        with self.assertRaisesRegex(ValueError, "mismatch"):
+            read_batch(full, digest(pack(entries[::-1])))
+
+        for wire, pin, reply, previous, ordinary in [
+            (inputs, pins[0], current, before, run(inputs, *fixed)),
+            (pack(entries), None, full, stale, scripts(entries)),
+        ]:
+            approved = digest(wire)
+            self.assertEqual(read_batch(through_binary64(reply), approved, pin), ordinary)
+            self.assertEqual(json.loads(ordinary)["items"][0]["summary"]["top"][0],
+                             dict(key="build", sum=2**53+1))
+            prior = json.loads(json.loads(previous)["batch_text"])
+            self.assertEqual([r["id"] for r in prior["items"]], ["net", "time"])
+            self.assertEqual(prior["items"][0]["summary"]["top"][0]["key"], "检查")
+            for bad in (previous, ordinary, reply.replace(b"9007199254740993", b"9007199254740992")):
+                with self.assertRaises(ValueError):
+                    read_batch(bad, approved, pin)
+            with self.assertRaisesRegex(ValueError, "duplicate"):
+                read_batch(b'{"batch_text":"duplicate",' + reply[1:], approved, pin)
+            if shutil.which("node"):
+                payload = pack([json.loads(reply), approved, pin, json.loads(previous)])
+                self.assertEqual(self.javascript("batch_receipt", payload), ordinary)
+
     def test_wide_integer_handoff(self):
         from independent import call, session
 

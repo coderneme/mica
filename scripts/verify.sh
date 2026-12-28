@@ -72,6 +72,7 @@ case "$mode" in
             plan::tests::explicit_integer_input_is_part_of_the_plan tests::round_trip_integer_columns_through_text tests::reject_damaged_integer_handoffs_even_in_skipped_rows \
             tests::compile_against_selected_columns check_selection_before_opening_input tests::verify_approved_bytes_before_returning_results \
             tests::check_selection_before_filtering tests::selection_digest_checks_combined_rows tests::check_selection_contract \
+            tests::batch_receipts_bind_program_array_and_reply \
             tests::separate_inline_reports tests::inline_inputs_have_independent_checks \
             tests::scripts_reuse_only_the_checked_template tests::scripts_check_all_contracts_before_any_scan \
             tests::approve_bound_plans_before_input tests::compare_script_plans_with_independent_bindings \
@@ -314,7 +315,7 @@ if [ "$extended" = false ]; then
         Acceptance.test_confirm_review_after_restart Acceptance.test_review_by_keys_after_restart \
         Acceptance.test_review_by_mixed_keys Acceptance.test_selected_mean_from_partials \
         Acceptance.test_selected_share_from_partials Acceptance.test_junit_import Acceptance.test_parts_one_wait_and_replay \
-        Acceptance.test_wide_integer_handoff Acceptance.test_wide_integer_pages Acceptance.test_forwarded_integers \
+        Acceptance.test_batch_receipts Acceptance.test_wide_integer_handoff Acceptance.test_wide_integer_pages Acceptance.test_forwarded_integers \
         Acceptance.test_declared_integer_delivery Acceptance.test_check_before_submission Acceptance.test_group_minimum \
         Acceptance.test_program_approval Acceptance.test_pinned_report Acceptance.test_expected_requests \
         Acceptance.test_per_group_reference_handoff Acceptance.test_bind_approved_reference_job \

@@ -2,8 +2,37 @@
 from contextlib import contextmanager
 from hashlib import sha256
 import json
+import re
 import subprocess as sp
 import tempfile
+
+
+def read_batch(wire, array_sha256, program_sha256=None):
+    """Verify before unpacking. Use the fixed program pin only for --inputs."""
+    def digest(value):
+        if not isinstance(value, str) or not re.fullmatch("[a-fA-F0-9]{64}", value):
+            raise ValueError("expected an approved SHA-256 digest")
+        return value.lower()
+
+    def unique(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError("duplicate batch receipt field")
+        return obj
+
+    reply = json.loads(wire, object_pairs_hook=unique)
+    if not isinstance(reply, dict) or set(reply) != {"batch_text", "batch_sha256"}:
+        raise ValueError("expected a batch receipt")
+    text = reply["batch_text"]
+    if not isinstance(text, str) or len(text) < 2 or not text.endswith("\n") or text.count("\n") != 1:
+        raise ValueError("expected one complete batch")
+    raw = text.encode("utf-8")
+    program = None if program_sha256 is None else digest(program_sha256)
+    fields = ["mica/batch/v1", digest(array_sha256), program, sha256(raw).hexdigest()]
+    expected = sha256(json.dumps(fields, separators=(",", ":")).encode()).hexdigest()
+    if expected != reply["batch_sha256"]:
+        raise ValueError("batch receipt mismatch")
+    return raw
 
 
 def read_report(line, request_id, expected=None, *, select=False, summary_text=False, rankings=False):

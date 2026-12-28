@@ -2638,6 +2638,47 @@ The two leaders are `lint` with 9 net units and `build` with 200 ms. Use each co
 * **Limits.** Use the same IDs and limits as `--inputs` (1–100 entries, 256 KiB for the whole array). Each script is at most 4,096 bytes and each full report at most 8 KiB. No `@report` lookup, file input, `--top-only` or partial results. Any failure leaves stdout empty. Compilation and row errors include the script ID.
 * **Hosts.** Rust exposes `mica_runtime::check_scripts(reader, integers, pin)` and `mica_runtime::run_scripts(reader, expected.as_ref(), integers)` with `expected: Option<InputSha256>`, both returning JSON bytes. In a live MCP session, check each script with `mica_check`. Keep [batch submission](#submit-a-batch) for stored jobs that share one program.
 
+### Verify a forwarded batch
+
+Two rounds can reuse the same IDs and rule. Raising the first build charge from 6 to 8 changes the net usage leader from `lint` (9) to `build` (10). The previous reply would still pass checks on IDs and scan counts. Before sending work through a queue or another language, keep the approvals independently. Verify the complete reply before assigning a review.
+
+```sh
+python3 - <<'PY'
+import hashlib, json, pathlib, subprocess, tempfile
+from examples.report_session import read_batch
+
+rule = "jsonl.sum_by(.tool,.units,1)"
+raw = pathlib.Path("examples/usage.jsonl").read_text()
+jobs = [dict(id="before", jsonl=raw),
+        dict(id="after", jsonl=raw.replace('"units":6,', '"units":8,'))]
+wire = json.dumps(jobs).encode()
+array = hashlib.sha256(wire).hexdigest()
+
+with tempfile.TemporaryDirectory() as home:
+    cmd = ["./target/release/mica", "--home", home]
+    pin = json.loads(subprocess.check_output(cmd + ["check", "--pin", "-e", rule]))
+    if pin["plan"] != dict(sum_by="tool", value="units", limit=1, wait=False):
+        raise ValueError("unexpected rule")
+    program = pin["program_sha256"]
+    reply = subprocess.check_output(cmd + [
+        "run", "--inputs", "--receipts", "-e", rule,
+        "--program-sha256", program, "--input-sha256", array
+    ], input=wire)
+
+items = json.loads(read_batch(reply, array, program))["items"]
+if [r["id"] for r in items] != ["before", "after"]:
+    raise ValueError("unexpected batch order")
+for r in items:
+    print(r["id"], r["summary"]["top"][0])
+PY
+```
+
+* **One program.** `run --inputs --receipts` requires `--program-sha256` and `--input-sha256`. The second covers the actual array bytes, including IDs, order, original inputs and any final newline. Identical inputs still share a scan.
+* **Many programs.** `run --scripts --receipts` requires `--input-sha256` and a `program_sha256` per entry. For the [script list above](#check-and-run-independent-scripts), use `read_batch(reply, array)`. The approved array already contains the program pins. Both forms also accept individual `input_sha256` values. Mica checks all programs and supplied input digests before scanning. Any failed entry withholds the entire batch.
+* **Forwarding.** The envelope contains only `batch_text` and `batch_sha256`. The text preserves the ordinary UTF-8 batch result including its final LF. The [Python reader](examples/report_session.py) returns the original bytes. In [JavaScript](examples/review.mjs), `verifiedBatchText(reply, array, program)` takes the parsed envelope and returns the text. Omit the third argument for a script list. Forward the text without re-encoding the inner numbers. To read amounts in JavaScript, approve `--quote-wide-ints` up front and use `BigInt` for wide integers.
+* **Independent check.** Encode `["mica/batch/v1",arrayDigest,programDigestOrNull,textDigest]` as compact JSON without spaces or a trailing newline. Each digest is lowercase SHA-256 hex. SHA-256 of those UTF-8 bytes must equal `batch_sha256`. Use the array digest and fixed program pin kept before dispatch. This detects mix-ups and conversions. It does not authenticate a sender or prevent replay of an identical request. Include a round in the IDs if attempts must be distinct.
+* **Choosing a path.** Rust hosts use `Program::run_inputs_with_receipt` (after `Program::compile_with_digest` or `ReportTemplate::bind`) or `run_scripts_with_receipt`. Recover the bytes with `verify_batch_receipt(reply, &array, Some(&program))` or `verify_batch_receipt(reply, &array, None)`. MCP hosts can also approve each program with `mica_check`. Ordinary arrays save escaping and hashing when consuming trusted local output directly. For incremental delivery use [session receipts](#reuse-a-program-between-requests).
+
 ### Reuse a program between requests
 
 A host checking one build at a time can choose the next input after reading the current result. Start one process. Send a complete JSON object on each line, flush the request and read one newline-terminated reply. Close stdin after the last request and check the exit status.

@@ -971,6 +971,71 @@ fn scripts_check_all_contracts_before_any_scan() -> Result<()> {
 }
 
 #[test]
+fn batch_receipts_bind_program_array_and_reply() -> Result<()> {
+    use serde_json::{json, Value};
+    use JsonIntegers::{Numbers, QuoteWide};
+    let rule = "jsonl.sum_by(.tool,.units,1)";
+    let raw = "{\"tool\":\"编译\",\"units\":9007199254740993}\n";
+    let data = json!([{"id":"latest","jsonl":raw},{"id":"again","jsonl":raw}]);
+    let inputs = serde_json::to_vec(&data)?;
+    let array = InputSha256::of(&inputs);
+    let (fixed, pin) = Program::compile_with_digest(rule, &[], Numbers)?;
+    let bytes = fixed.run_inputs_with_receipt(&inputs[..], &array)?;
+    let output = verify_batch_receipt(&bytes, &array, Some(&pin.to_uppercase()))?;
+    assert_eq!(output, fixed.run_inputs(&inputs[..], None, Numbers)?);
+    let report: Value = serde_json::from_slice(&output)?;
+    assert_eq!(report["input_scans"], 1);
+    assert_eq!(
+        report["items"][0]["summary"]["top"][0]["sum"],
+        9007199254740993_i64
+    );
+    assert!(verify_batch_receipt(&bytes, &array, None).is_err());
+    assert!(verify_batch_receipt(&bytes, &array, Some("")).is_err());
+    assert!(verify_batch_receipt(&output, &array, Some(&pin)).is_err());
+    assert!(Program::compile(rule)?
+        .run_inputs_with_receipt(&inputs[..], &array)
+        .is_err());
+
+    // Same plan and identical reports, but a different approved source.
+    let (other, _, next) = ReportTemplate::compile(&format!("{rule}\n"))?.bind(&[], Numbers)?;
+    fixed.require_same_plan(&other)?;
+    assert_ne!(pin, next);
+    let changed = other.run_inputs_with_receipt(&inputs[..], &array)?;
+    assert_eq!(verify_batch_receipt(&changed, &array, Some(&next))?, output);
+    assert!(verify_batch_receipt(&changed, &array, Some(&pin)).is_err());
+    let newline = InputSha256::of(&[&inputs[..], b"\n"].concat());
+    assert!(verify_batch_receipt(&bytes, &newline, Some(&pin)).is_err());
+    assert!(fixed
+        .run_inputs_with_receipt(&inputs[..], &newline)
+        .is_err());
+    let altered = String::from_utf8(bytes)?.replace("9007199254740993", "9007199254740992");
+    assert!(verify_batch_receipt(altered.as_bytes(), &array, Some(&pin)).is_err());
+
+    let mut scripts = data;
+    for item in scripts.as_array_mut().unwrap() {
+        item["script"] = json!(rule);
+        item["program_sha256"] = json!(pin);
+    }
+    let wire = serde_json::to_vec(&scripts)?;
+    let digest = InputSha256::of(&wire);
+    let envelope = run_scripts_with_receipt(&wire[..], &digest, Numbers)?;
+    assert_eq!(
+        verify_batch_receipt(&envelope, &digest, None)?,
+        run_scripts(&wire[..], None, Numbers)?
+    );
+    assert!(verify_batch_receipt(&envelope, &digest, Some(&pin)).is_err());
+    assert!(run_scripts_with_receipt(&wire[..], &digest, QuoteWide).is_err());
+    scripts[0]["jsonl"] = json!("invalid");
+    scripts[1].as_object_mut().unwrap().remove("program_sha256");
+    let bad = serde_json::to_vec(&scripts)?;
+    let err = run_scripts_with_receipt(&bad[..], &InputSha256::of(&bad), Numbers).unwrap_err();
+    assert!(err
+        .to_string()
+        .contains("script again: --receipts needs program_sha256"));
+    Ok(())
+}
+
+#[test]
 fn separate_inline_reports() -> Result<()> {
     use serde_json::{json, Value};
     use JsonIntegers::{Numbers, QuoteWide};

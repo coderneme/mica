@@ -2,6 +2,25 @@
 // come from the host's earlier approval. No external action happens here.
 import {createHash} from "node:crypto";
 
+// Decode only the envelope. A relay must preserve every integer in the report.
+// Use digests kept before dispatch, including the fixed program pin for --inputs.
+export function verifiedBatchText(reply, arraySha256, programSha256 = null) {
+  function digest(value) {
+    if (typeof value !== "string" || !/^[a-fA-F0-9]{64}$/.test(value)) {
+      throw new TypeError("expected an approved SHA-256 digest");
+    }
+    return value.toLowerCase();
+  }
+  const text = reply?.batch_text;
+  if (typeof text !== "string" || text.length < 2 || !text.endsWith("\n") || text.indexOf("\n") !== text.length - 1 ||
+      Object.keys(reply).length !== 2) throw new TypeError("expected one complete batch");
+  const hash = value => createHash("sha256").update(value).digest("hex");
+  const program = programSha256 === null ? null : digest(programSha256);
+  const fields = ["mica/batch/v1", digest(arraySha256), program, hash(text)];
+  if (reply.batch_sha256 !== hash(JSON.stringify(fields))) throw new Error("batch receipt mismatch");
+  return text;
+}
+
 function exact(_, value) {
   if (typeof value === "number" && !Number.isSafeInteger(value)) {
     throw new TypeError("read the report with quote_wide before review");

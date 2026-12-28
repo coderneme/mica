@@ -106,6 +106,19 @@ pub fn run_inputs(
     Ok(output)
 }
 
+// The CLI verifies the fixed pin at compile time. Embedded callers can only
+// reach this path through a Program that retained its own digest.
+pub fn run_inputs_with_receipt(
+    input: impl Read,
+    local: &plan::Local,
+    integers: JsonIntegers,
+    expected: &InputSha256,
+    verified_program: &str,
+) -> Result<Vec<u8>> {
+    let output = run_inputs(input, local, integers, Some(expected))?;
+    crate::scripts::batch_receipt(output, expected, Some(verified_program))
+}
+
 pub(crate) const INLINE_LIMIT: u64 = 256 * 1024;
 
 pub(crate) fn inline_bytes(input: impl Read, expected: Option<&InputSha256>) -> Result<Vec<u8>> {

@@ -194,10 +194,36 @@ pub fn run_scripts(
     expected: Option<&InputSha256>,
     integers: JsonIntegers,
 ) -> Result<Vec<u8>> {
+    reports(input, expected, integers, false)
+}
+
+/// Like [run_scripts], but require a program_sha256 on every script and
+/// verify the complete array. Return one receipt for the entire reply.
+/// Keep the approved array digest for [verify_batch_receipt].
+pub fn run_scripts_with_receipt(
+    input: impl Read,
+    expected: &InputSha256,
+    integers: JsonIntegers,
+) -> Result<Vec<u8>> {
+    let output = reports(input, Some(expected), integers, true)?;
+    batch_receipt(output, expected, None)
+}
+
+fn reports(
+    input: impl Read,
+    expected: Option<&InputSha256>,
+    integers: JsonIntegers,
+    require_pins: bool,
+) -> Result<Vec<u8>> {
     let jobs = read(input, expected)?;
     let mut templates = Templates::new();
     let mut ready = Vec::with_capacity(jobs.len());
     for plan::Named(job) in &jobs {
+        ensure!(
+            !require_pins || job.program_sha256.is_some(),
+            "script {}: --receipts needs program_sha256",
+            job.id
+        );
         let (raw, local) = job
             .template(&job.script, &mut templates)
             .and_then(|template| job.checked(template, integers, false))
@@ -216,6 +242,65 @@ pub fn run_scripts(
         items,
     }
     .encode()
+}
+
+// One receipt covers all IDs in order, the verified programs (inside the
+// scripts array or separately for fixed inputs) and the original reply.
+// Only ASCII digests enter the tuple. No host has to re-encode a report.
+fn batch_digest(array: &InputSha256, program: Option<&str>, output: &[u8]) -> Result<InputSha256> {
+    if let Some(pin) = program {
+        plan::Local::validate_program_id(pin)?;
+    }
+    InputSha256::of_json(&(
+        "mica/batch/v1",
+        array,
+        program.map(str::to_ascii_lowercase),
+        InputSha256::of(output),
+    ))
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BatchReceipt {
+    batch_sha256: String,
+    batch_text: String,
+}
+
+pub(crate) fn batch_receipt(
+    output: Vec<u8>,
+    array: &InputSha256,
+    program: Option<&str>,
+) -> Result<Vec<u8>> {
+    let mut bytes = serde_json::to_vec(&BatchReceipt {
+        batch_sha256: batch_digest(array, program, &output)?.to_string(),
+        batch_text: String::from_utf8(output)?,
+    })?;
+    bytes.push(b'\n');
+    Ok(bytes)
+}
+
+/// Recover the exact ordinary batch output, including its newline, using
+/// the independently approved array digest. Pass the fixed program's digest
+/// for [crate::Program::run_inputs_with_receipt] and `None` for
+/// [run_scripts_with_receipt]. This checks consistency between trusted peers.
+pub fn verify_batch_receipt(
+    reply: &[u8],
+    array: &InputSha256,
+    program: Option<&str>,
+) -> Result<Vec<u8>> {
+    let plan::Named(receipt): plan::Named<BatchReceipt> = serde_json::from_slice(reply)?;
+    let bytes = receipt.batch_text.into_bytes();
+    ensure!(
+        bytes
+            .strip_suffix(b"\n")
+            .is_some_and(|line| !line.is_empty() && !line.contains(&b'\n')),
+        "expected one complete batch"
+    );
+    ensure!(
+        receipt.batch_sha256 == batch_digest(array, program, &bytes)?.as_str(),
+        "batch receipt mismatch"
+    );
+    Ok(bytes)
 }
 
 #[derive(Serialize)]

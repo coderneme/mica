@@ -3,9 +3,18 @@
 import { createInterface } from 'node:readline'
 import assert from 'node:assert/strict'
 import { partialInput, coveredPartialInput } from '../examples/partials.mjs'
-import { reviewJobReply, reviewReply, reviewByKeys, confirmedItems, selectedItems } from '../examples/review.mjs'
+import { reviewJobReply, reviewReply, reviewByKeys, confirmedItems, selectedItems, verifiedBatchText } from '../examples/review.mjs'
 
 const checks = {
+  batch_receipt([reply, array, program, stale]) {
+    const text = verifiedBatchText(reply, array, program)
+    assert.throws(() => verifiedBatchText(stale, array, program), /mismatch/)
+    const rounded = JSON.stringify(JSON.parse(text)) + "\n"
+    assert.notEqual(rounded, text)
+    assert.throws(() => verifiedBatchText({...reply, batch_text: rounded}, array, program), /mismatch/)
+    return text
+  },
+
   pinned_handoff(pairs) {
     const start = 1700000000000000000n
     for (const stage of ["from_select", "consumer"]) {

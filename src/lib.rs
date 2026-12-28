@@ -24,7 +24,7 @@ pub use plan::{
     RequiredSelection, RowRequirement, Selected as SelectionField, SortField, TopRange,
 };
 pub use request::{ExpectedRequest, ReportTemplate, RequestPlan};
-pub use scripts::{check_scripts, run_scripts};
+pub use scripts::{check_scripts, run_scripts, run_scripts_with_receipt, verify_batch_receipt};
 
 // The binary is a separate crate. Keep its low-level bridge out of the embedding API.
 #[doc(hidden)]
@@ -32,7 +32,10 @@ pub mod cli {
     pub use crate::request::validate_ttl;
     pub use crate::scripts::{session, Ranking, SessionOptions};
     pub mod parts {
-        pub use crate::parts::{expected_digest, note_sources, run, run_inputs, saved_input, scan};
+        pub use crate::parts::{
+            expected_digest, note_sources, run, run_inputs, run_inputs_with_receipt, saved_input,
+            scan,
+        };
     }
     pub mod plan {
         pub use crate::plan::{
@@ -53,7 +56,7 @@ pub struct Program {
     local: plan::Local,
     // A host preference covered by a program digest must survive execution.
     // Keep it separate from the script's declaration in the plan and report.
-    pinned_output: Option<JsonIntegers>,
+    pin: Option<(JsonIntegers, Box<str>)>,
 }
 
 /// A checked local script with named parameters. Bind a complete set
@@ -407,7 +410,7 @@ impl Program {
         let args = plan::arguments(values)?;
         let program = Self::local(plan::prepare(source, None)?.finish(&args)?)?;
         let digest = program.local.program_sha256(source, &args, output)?;
-        Ok((program.pin_output(output), digest))
+        Ok((program.pin_output(output, &digest), digest))
     }
 
     /// Compile a JSONL script against known field names and types before opening input.
@@ -466,20 +469,21 @@ impl Program {
         if let plan::Local::Report(report) = &local {
             ensure!(!report.wait, "use submit for scripts with await");
         }
-        Ok(Self {
-            local,
-            pinned_output: None,
-        })
+        Ok(Self { local, pin: None })
     }
 
-    fn pin_output(mut self, output: JsonIntegers) -> Self {
-        self.pinned_output = Some(self.local.output_integers(output));
+    fn pin_output(mut self, output: JsonIntegers, digest: &str) -> Self {
+        self.pin = Some((self.local.output_integers(output), digest.into()));
         self
+    }
+
+    fn pinned_output(&self) -> Option<JsonIntegers> {
+        self.pin.as_ref().map(|(output, _)| *output)
     }
 
     fn checked_output(&self, requested: JsonIntegers) -> Result<JsonIntegers> {
         let actual = self.local.output_integers(requested);
-        if let Some(pinned) = self.pinned_output {
+        if let Some(pinned) = self.pinned_output() {
             ensure!(
                 actual == pinned,
                 "integer format differs from the pinned program, use {pinned:?}"
@@ -507,7 +511,7 @@ impl Program {
     /// combine the script declaration with the requested format. Check this
     /// result against the receiving host's requirements before approval.
     pub fn output_integers(&self, requested: JsonIntegers) -> JsonIntegers {
-        self.pinned_output
+        self.pinned_output()
             .unwrap_or_else(|| self.local.output_integers(requested))
     }
 
@@ -518,7 +522,7 @@ impl Program {
     pub fn require_same_plan(&self, approved: &Self) -> Result<()> {
         self.local.require_same_plan(&approved.local)?;
         ensure!(
-            self.pinned_output == approved.pinned_output,
+            self.pinned_output() == approved.pinned_output(),
             "plan differs from approved script at pinned integer format"
         );
         Ok(())
@@ -767,6 +771,21 @@ impl Program {
         integers: JsonIntegers,
     ) -> Result<Vec<u8>> {
         parts::run_inputs(input, &self.local, self.checked_output(integers)?, expected)
+    }
+
+    /// Verify the approved array and return one receipt for all results.
+    /// Use a program from [Self::compile_with_digest] or [ReportTemplate::bind].
+    /// The pinned integer format applies. Keep both digests independently
+    /// to check the reply with [verify_batch_receipt].
+    pub fn run_inputs_with_receipt(
+        &self,
+        input: impl Read,
+        expected: &InputSha256,
+    ) -> Result<Vec<u8>> {
+        let Some((output, digest)) = &self.pin else {
+            anyhow::bail!("batch receipt needs a pinned program");
+        };
+        parts::run_inputs_with_receipt(input, &self.local, *output, expected, digest)
     }
 
     /// Read 1..=MAX_PARTS independent JSONL sources in order, with a single

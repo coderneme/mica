@@ -2638,6 +2638,47 @@ PY
 * **范围。** 编号规则与 `--inputs` 相同，共 1–100 项，整个数组编码后最多 256 KiB。单份脚本最多 4,096 字节，单份完整报告最多 8 KiB。不读取 `@report` 或输入文件，不支持 `--top-only`。有一项失败就不输出任何结果。编译或读行出错时指出脚本编号。
 * **宿主。** Rust 提供 `mica_runtime::check_scripts(reader, integers, pin)` 和 `mica_runtime::run_scripts(reader, expected.as_ref(), integers)`，其中 `expected` 是 `Option<InputSha256>`，二者均返回 JSON 字节。在已有的 MCP 会话中，用 `mica_check` 依次核对脚本。共用一个程序且需要保存任务时用[批量提交](#提交一批任务)。
 
+### 核对整批回执
+
+两轮核对都用相同编号，脚本也相同。把第一条构建用量从 6 改为 8 后，净用量第一名从 `lint`（9）变成 `build`（10）。只检查编号和扫描次数会接受上一轮的报告。回复要经过队列或其他语言的进程时，发送前独立保存审批信息，收到整批回执后再决定复核对象。
+
+```sh
+python3 - <<'PY'
+import hashlib, json, pathlib, subprocess, tempfile
+from examples.report_session import read_batch
+
+rule = "jsonl.sum_by(.tool,.units,1)"
+raw = pathlib.Path("examples/usage.jsonl").read_text()
+jobs = [dict(id="before", jsonl=raw),
+        dict(id="after", jsonl=raw.replace('"units":6,', '"units":8,'))]
+wire = json.dumps(jobs).encode()
+array = hashlib.sha256(wire).hexdigest()
+
+with tempfile.TemporaryDirectory() as home:
+    cmd = ["./target/release/mica", "--home", home]
+    pin = json.loads(subprocess.check_output(cmd + ["check", "--pin", "-e", rule]))
+    if pin["plan"] != dict(sum_by="tool", value="units", limit=1, wait=False):
+        raise ValueError("unexpected rule")
+    program = pin["program_sha256"]
+    reply = subprocess.check_output(cmd + [
+        "run", "--inputs", "--receipts", "-e", rule,
+        "--program-sha256", program, "--input-sha256", array
+    ], input=wire)
+
+items = json.loads(read_batch(reply, array, program))["items"]
+if [r["id"] for r in items] != ["before", "after"]:
+    raise ValueError("unexpected batch order")
+for r in items:
+    print(r["id"], r["summary"]["top"][0])
+PY
+```
+
+* **一个程序。** `run --inputs --receipts` 要求 `--program-sha256` 和 `--input-sha256`。后者覆盖实际发送的整个数组，包括编号、顺序、输入原文及末尾换行。相同输入仍只扫描一次。
+* **多个程序。** `run --scripts --receipts` 要求 `--input-sha256` 和每项的 `program_sha256`。沿用[前面的脚本清单](#一次核对和运行多份脚本)，用 `read_batch(reply, array)` 核对。程序摘要已在批准的数组内。两种方式都可另给每项 `input_sha256`。所有程序和已给的输入摘要在扫描前核对，任何一项失败都没有批量输出。
+* **转交。** 外层只有 `batch_text` 和 `batch_sha256`。前者是普通批量结果的 UTF-8 原文，包含末尾 LF。[Python](examples/report_session.py) 返回原始字节，[JavaScript](examples/review.mjs) 的 `verifiedBatchText(reply, array, program)` 接收解码后的外层对象，返回原文。多脚本时省略第三个参数。转发时不要重新编码内层数字。JavaScript 需要读数时，事先核准 `--quote-wide-ints`，按 `BigInt` 读取大整数。
+* **独立核对。** 将 `["mica/batch/v1",数组摘要,程序摘要或null,原文摘要]` 编为无空格、无末尾换行的紧凑 JSON，各摘要都是小写 SHA-256 十六进制。再对这些 UTF-8 字节计算 SHA-256，结果应为 `batch_sha256`。数组和固定程序摘要必须来自发送前的批准记录。它能发现错配和转码，不验证发送者身份。完全相同的请求可重放。若要区分轮次，将轮次写进任务编号。
+* **选择入口。** Rust 用 `Program::run_inputs_with_receipt`（先用 `Program::compile_with_digest` 或 `ReportTemplate::bind` 核准）或 `run_scripts_with_receipt` 取得回执，用 `verify_batch_receipt(reply, &array, Some(&program))` 或 `verify_batch_receipt(reply, &array, None)` 取回原文。MCP 的 `mica_check` 也可逐份核准程序。直接消费可信进程的输出时，普通数组可省去转义和哈希成本。要分批次逐项交付时用[会话回执](#逐次发送独立输入)。
+
 ### 逐次发送独立输入
 
 宿主检查构建清单时，可以先读当前结果，再决定下一份输入。启动一次进程，每次写入一行完整的 JSON 对象，刷新后读取一条以换行结束的回复。最后关闭标准输入并核对退出状态。

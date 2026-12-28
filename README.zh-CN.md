@@ -71,6 +71,7 @@ cargo build --release --locked --bin mica
 | 同一工具的扣款和退款分散在多份文件 | 用 [`run --parts`](GUIDE.zh-CN.md#多份文件合计一次) 读完所有明细再筛组和排名 |
 | 比较每次运行的第一名 | 用 [`run --inputs`](GUIDE.zh-CN.md#从内存交付多份独立报告) 传入 JSONL 原文，逐份排名并保留大整数精度 |
 | 对照不同脚本或参数 | 用 `--scripts` [一次核对和运行多份脚本](GUIDE.zh-CN.md#一次核对和运行多份脚本)，有一项失败就停止整批交付 |
+| 确认转来的整批结果对应原定输入和程序 | 给 `run --inputs` 或 `run --scripts` 加 `--receipts`，[核对整批回执](GUIDE.zh-CN.md#核对整批回执)后再读取各项 |
 | 读完结果再决定下一份输入 | 用 `run --session` [复用一个本地进程](GUIDE.zh-CN.md#逐次发送独立输入)。转交时加 `--receipts`，核对编号和摘要。要保留报告原文字节可加 [`--summary-text`](GUIDE.zh-CN.md#原样转交完整报告) |
 | 转发选列结果时保留精确构建号 | [在会话中开启选列](GUIDE.zh-CN.md#在会话中转交选列结果)，原样传递 `jsonl` 字符串 |
 | 只拿到了各段的完整合计与次数 | [联查两份脚本](GUIDE.zh-CN.md#检查分段汇总的交接)，可[保留原分组字段](GUIDE.zh-CN.md#保留原分组字段)，再用 [`totals(.sum, .count)`](GUIDE.zh-CN.md#合并分段汇总) 计算整体均值或占比 |
