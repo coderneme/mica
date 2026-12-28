@@ -164,8 +164,8 @@ pub struct Evidence {
     pub waiting: bool,
 }
 
-// A shift in the mix can change the pooled mean with no changes to
-// individual means. Keep the review decision independent of the group count.
+// A shift in the mix can change the pooled mean or membership with no
+// individual deltas. Keep the review decision independent of the group count.
 pub(crate) struct Outcome {
     counts: ReportCounts,
     pub(crate) waiting: bool,

@@ -206,6 +206,7 @@ impl<'a> Fields<'a> {
                 denominator,
                 prior_slot: 0,
                 prior_count: None,
+                presence: None,
             },
         };
 
@@ -364,6 +365,25 @@ struct ComparisonGroup<T> {
     seen_current: bool,
 }
 
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Presence {
+    Both,
+    CurrentOnly,
+    PriorOnly,
+}
+
+impl<T> ComparisonGroup<T> {
+    fn presence(&self) -> Presence {
+        match (self.seen_current, self.seen_prior) {
+            (true, true) => Presence::Both,
+            (true, false) => Presence::CurrentOnly,
+            (false, true) => Presence::PriorOnly,
+            (false, false) => unreachable!("only matched keys have comparison slots"),
+        }
+    }
+}
+
 // MAX_ROWS signed 64-bit values always fit in i128. Range-check every
 // finished sum, even when the group fails a minimum or falls outside top K.
 fn checked_sum(sum: i128, cols: &Columns) -> Result<i64> {
@@ -446,7 +466,8 @@ struct Thresholds<'a> {
     cols: &'a Columns,
     values: [i64; 3],
     denominator: Option<NonZeroU32>,
-    prior_slot: u32,
+    prior_slot: u16,
+    presence: Option<Presence>,
     prior_count: Option<u32>,
 }
 
@@ -871,6 +892,31 @@ enum ChangeValue {
     Ratio { numerator: i128, denominator: i128 },
 }
 
+#[derive(Default, Serialize)]
+struct Contribution {
+    groups: usize,
+    delta: i128,
+}
+
+#[derive(Default, Serialize)]
+struct ByPresence {
+    both: Contribution,
+    current_only: Contribution,
+    prior_only: Contribution,
+}
+
+impl ByPresence {
+    fn add(&mut self, presence: Presence, delta: i128) {
+        let part = match presence {
+            Presence::Both => &mut self.both,
+            Presence::CurrentOnly => &mut self.current_only,
+            Presence::PriorOnly => &mut self.prior_only,
+        };
+        part.groups += 1;
+        part.delta += delta;
+    }
+}
+
 #[derive(Serialize)]
 struct Overall {
     groups: usize,
@@ -883,10 +929,20 @@ struct Overall {
     increases: Option<i128>,
     #[serde(skip_serializing_if = "Option::is_none")]
     decreases: Option<i128>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    by_presence: Option<ByPresence>,
 }
 
 impl Overall {
     fn changed(&self) -> bool {
+        // A zero-valued entry or exit can change membership with empty lists.
+        if self
+            .by_presence
+            .as_ref()
+            .is_some_and(|p| p.current_only.groups != 0 || p.prior_only.groups != 0)
+        {
+            return true;
+        }
         match self.delta {
             ChangeValue::Integer(n) | ChangeValue::Ratio { numerator: n, .. } => n != 0,
         }
@@ -902,16 +958,21 @@ struct ChangeTotals {
     current: CountSum<i128, i128>,
     reference: CountSum<i128, i128>,
     increases: i128,
+    by_presence: Option<ByPresence>,
 }
 
 impl ChangeTotals {
-    fn add(&mut self, actual: (i64, u32), base: (i64, u32)) {
+    fn add(&mut self, actual: (i64, u32), base: (i64, u32), presence: Option<Presence>) {
         self.groups += 1;
         self.current.sum += i128::from(actual.0);
         self.current.count += i128::from(actual.1);
         self.reference.sum += i128::from(base.0);
         self.reference.count += i128::from(base.1);
-        self.increases += (i128::from(actual.0) - i128::from(base.0)).max(0);
+        let delta = i128::from(actual.0) - i128::from(base.0);
+        self.increases += delta.max(0);
+        if let Some(side) = presence {
+            self.by_presence.get_or_insert_default().add(side, delta);
+        }
     }
 
     fn finish(self, field: GroupField) -> Result<Overall> {
@@ -935,6 +996,7 @@ impl ChangeTotals {
                 },
                 increases: None,
                 decreases: None,
+                by_presence: None,
             })
         } else {
             let delta = now.sum - old.sum;
@@ -945,6 +1007,7 @@ impl ChangeTotals {
                 delta: ChangeValue::Integer(delta),
                 increases: Some(self.increases),
                 decreases: Some(delta - self.increases),
+                by_presence: self.by_presence,
             })
         }
     }
@@ -979,7 +1042,9 @@ impl<'a> Rankings<'a> {
     fn new(order: GroupOrder, source: Option<RankSource>, capacity: usize) -> Self {
         let rank = |field| Ranking::new(SortField::Desc(field), None, None, capacity);
         match order {
-            GroupOrder::Changes(field) | GroupOrder::ChangesWithOverall(field) => {
+            GroupOrder::Changes(field)
+            | GroupOrder::ChangesWithOverall(field)
+            | GroupOrder::ChangesOverUnion(field) => {
                 // The two directions use the existing exact difference and
                 // cutoff rules, including the direction on a split tie.
                 let list = |by| Ranking::new(SortField::Desc(field), None, Some(by), capacity);
@@ -1110,6 +1175,8 @@ impl Serialize for ChangeList<'_> {
             #[serde(flatten)]
             item: &'a Item<'a, Score>,
             delta: ChangeValue,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            presence: Option<Presence>,
         }
         serializer.collect_seq(self.items.iter().map(|item| {
             let numerator = self.sign * item.score.0 as i128;
@@ -1121,7 +1188,11 @@ impl Serialize for ChangeList<'_> {
             } else {
                 ChangeValue::Integer(numerator)
             };
-            Entry { item, delta }
+            Entry {
+                item,
+                delta,
+                presence: item.thresholds.and_then(|t| t.presence),
+            }
         }))
     }
 }
@@ -1547,13 +1618,19 @@ fn reduce<T: Default + Copy>(
                 let (total, thresholds) = variable.entry_ref(key.as_ref()).or_insert_with(|| {
                     let mut thresholds = fields.thresholds;
                     if paired {
-                        thresholds.prior_slot = comparisons.len() as u32;
+                        // One transient extra slot is possible before the key limit check.
+                        const { assert!(GROUP_LIMIT <= u16::MAX as usize) };
+                        thresholds.prior_slot = comparisons.len() as u16;
                         comparisons.push(ComparisonGroup::default());
                     }
                     (T::default(), thresholds)
                 });
                 if let Some(pairs) = &mut fields.required.pairs {
-                    pairs.observe(n, thresholds.prior_slot, population == Population::Prior)?;
+                    pairs.observe(
+                        n,
+                        u32::from(thresholds.prior_slot),
+                        population == Population::Prior,
+                    )?;
                 }
                 if population == Population::Prior {
                     let group = &mut comparisons[thresholds.prior_slot as usize];
@@ -1593,10 +1670,16 @@ fn reduce<T: Default + Copy>(
         );
         for (_, thresholds) in variable.values_mut() {
             let group = &comparisons[thresholds.prior_slot as usize];
-            ensure!(
-                group.seen_current && group.seen_prior,
-                "same_metric needs identical current and prior group keys"
-            );
+            if matches!(order, GroupOrder::ChangesOverUnion(_)) {
+                // Additive accumulators start at zero. Preserve the independent
+                // presence flags even when a refund or count_if gives zero.
+                thresholds.presence = Some(group.presence());
+            } else {
+                ensure!(
+                    group.seen_current && group.seen_prior,
+                    "same_metric needs identical current and prior group keys"
+                );
+            }
             thresholds.use_prior(finish(group.prior).context("invalid same_metric prior total")?);
         }
     }
@@ -1652,7 +1735,9 @@ fn reduce<T: Default + Copy>(
     };
     let mut rankings = Rankings::new(order, cols.rank_source, capacity);
     let mut overall = match order {
-        GroupOrder::ChangesWithOverall(field) => Some((field, ChangeTotals::default())),
+        GroupOrder::ChangesWithOverall(field) | GroupOrder::ChangesOverUnion(field) => {
+            Some((field, ChangeTotals::default()))
+        }
         _ => None,
     };
     let mut groups = 0;
@@ -1688,10 +1773,13 @@ fn reduce<T: Default + Copy>(
         // Include both observations of every eligible group before
         // removing equal scores or applying either list's cutoff.
         if let Some((field, totals)) = &mut overall {
-            let reference = thresholds
-                .expect("checked changes reference")
-                .bound(RankSource::Changes.index());
-            totals.add(total.measure(*field), reference.parts());
+            let thresholds = thresholds.expect("checked changes reference");
+            let reference = thresholds.bound(RankSource::Changes.index());
+            totals.add(
+                total.measure(*field),
+                reference.parts(),
+                thresholds.presence,
+            );
         }
         let item = Item {
             key,
@@ -1738,12 +1826,8 @@ fn reduce<T: Default + Copy>(
         change_counts,
         overall,
         limit: (!matches!(limit, GroupLimit::Top(_))
-            || matches!(
-                order,
-                GroupOrder::Merged { .. }
-                    | GroupOrder::Changes(_)
-                    | GroupOrder::ChangesWithOverall(_)
-            ))
+            || matches!(order, GroupOrder::Merged { .. })
+            || order.change_field().is_some())
         .then_some(limit),
     };
     input

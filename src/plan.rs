@@ -880,6 +880,9 @@ pub enum GroupOrder {
     /// The same lists plus both populations over every eligible key.
     /// A change in the pooled mean can require review with both lists empty.
     ChangesWithOverall(GroupField),
+    /// Additive changes over all matching keys from either period.
+    /// The report distinguishes an absent group from an observed zero.
+    ChangesOverUnion(GroupField),
     /// Count and sum rankings, once per selected key. Reject the entire
     /// report if those keys exceed the approved shared capacity.
     Merged { max_groups: u16 },
@@ -927,7 +930,12 @@ impl GroupOrder {
             let order = match options {
                 [] => Self::Changes(field),
                 [flag] if flag.text == r#""overall""# => Self::ChangesWithOverall(field),
-                [flag, ..] => bail!("line {}, argument {position}: expected one \"overall\" option after the changes reference",flag.line),
+                [flag] if flag.text == r#""union""# => {
+                    ensure!(field != GroupField::Mean,
+                        "line {}, argument {position}: union needs .count or .sum, an absent group has no mean", measure.line);
+                    Self::ChangesOverUnion(field)
+                }
+                [flag, ..] => bail!("line {}, argument {position}: expected one \"overall\" or \"union\" option after the changes reference",flag.line),
             };
             *changes = Some((field, *reference));
             return Ok(order);
@@ -989,10 +997,20 @@ impl GroupOrder {
             Self::Separate
             | Self::Changes(_)
             | Self::ChangesWithOverall(_)
+            | Self::ChangesOverUnion(_)
             | Self::Merged { .. }
             | Self::Excess(_)
             | Self::Headroom(_)
             | Self::GrowthRate(_) => None,
+        }
+    }
+
+    pub(crate) fn change_field(self) -> Option<GroupField> {
+        match self {
+            Self::Changes(field)
+            | Self::ChangesWithOverall(field)
+            | Self::ChangesOverUnion(field) => Some(field),
+            _ => None,
         }
     }
 
@@ -1912,6 +1930,11 @@ impl RowRequirement {
 }
 
 impl Columns {
+    fn compares_union(&self) -> bool {
+        matches!(&self.aggregate, Aggregate::Group { measures, .. }
+            if matches!(measures.rank_by(), GroupOrder::ChangesOverUnion(_)))
+    }
+
     // A position refers to a single delivered array, including all cutoff
     // peers. The host selects entries, never reconstructed grouping keys.
     fn review(&mut self, args: &[Arg<'_>], line: usize) -> Result<()> {
@@ -1924,10 +1947,7 @@ impl Columns {
         );
         if let Aggregate::Group { measures, .. } = &self.aggregate {
             ensure!(
-                !matches!(
-                    measures.rank_by(),
-                    GroupOrder::Changes(_) | GroupOrder::ChangesWithOverall(_)
-                ),
+                measures.rank_by().change_field().is_none(),
                 "line {line}: positions need one top list, changes returns increases and decreases"
             );
             ensure!(
@@ -2176,6 +2196,12 @@ impl Columns {
         lookup: Lookup<'_>,
         params: &mut Parameters,
     ) -> Result<()> {
+        // A current-only predicate could silently drop all departing groups.
+        // Union totals account for every key after the shared row filters.
+        ensure!(
+            !self.compares_union(),
+            "line {n}: union includes all matching groups, filter rows before jsonl.group_by"
+        );
         // A range over the delivered list applies after all group filters
         // and tie decisions. Do not silently move a later filter before it.
         if let ("jsonl.require_range", [col, min, max]) = (op, args) {
@@ -2817,6 +2843,10 @@ impl Predicates {
                         reference.line
                     )
                 })?;
+            if columns.compares_union() {
+                ensure!(threshold.prior.is_some(),
+                    "line {}, argument {at}: union needs both periods in the input with same_metric(.field == value)", reference.line);
+            }
             columns.per_group.push(threshold);
             columns.rank_source = Some(RankSource::Changes);
         }

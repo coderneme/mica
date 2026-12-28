@@ -382,7 +382,7 @@ jsonl.at_least(.sum, 1)' < examples/usage.jsonl
 
 The top two omit the tool named `format, lint`. Even a top 20 can miss a 21st group. Use the unquoted literal `all` in the limit position of `count_by`, `sum_by` or `group_by`. Ordering and tie breaks stay the same. A numeric parameter `$k` still takes only integers from 1 to 20. The host must approve a complete list separately.
 
-* Look for `"limit":"all"` in `check` or `mica_check`. The summary includes this field. A single list has length `groups`. For [`changes`](#rank-increases-and-decreases-together), the two lengths add up to `groups`. An empty ranking skips the wait unless [the pooled mean changed](#compare-all-eligible-groups). Empty input still fails.
+* Look for `"limit":"all"` in `check` or `mica_check`. The summary includes this field. A single list has length `groups`. For [`changes`](#rank-increases-and-decreases-together), the two lengths add up to `groups`. An empty ranking skips the wait unless [the pooled mean changed](#compare-all-eligible-groups) or [union](#compare-groups-entering-and-leaving-a-set) membership changed. Empty input still fails.
 * The scan still allows at most 2,048 distinct matching keys. A summary over 8 KiB makes `run` fail without printing any part of the list, even with `--top-only`. Stored jobs measure this budget using the [declared output format](#keep-large-integers-exact-after-a-restart), with JSON numbers by default. An oversized summary creates no job or pending request. Quoting wide integers only when reading a saved job can add bytes on the wire. Check each batch receipt separately.
 * The list covers groups passing both row and group filters on the input received. Check separately that the upstream source sent every expected row. For one known key use `count_value` or `sum_value`. For just the number of qualifying groups, take one and read `groups`.
 
@@ -696,7 +696,7 @@ DATA
 The result is `[{"key":"js","count":2,"sum":10240,"thresholds":{"sum":6144}}]`. In the full report, `matched` counts the three current rows, `prior_matched` counts the three comparison rows and `rows` includes every input row. The host can skip transferring an entire prior ranking.
 
 * **Scope.** Use two distinct values of the same type on one equality field. Annotate both integer parameters with `: int`. For text, pair `jsonl.equals(.cycle, "dec")` with `same_metric(.cycle == "nov")`. The host picks the periods and verifies their order. Keep that field out of the grouping key. The other row filters, keys, sum column and counting rule apply to both periods. Checking a selection with [`--preserve-matches`](#keep-the-rows-the-consumer-needs) covers both periods.
-* **Decision.** Both periods must have matching rows and identical key sets, with at most 2,048 distinct keys in total. Missing groups or invalid sums on either side stop delivery. A zero sum still counts as present. For `growth_rate` the reference must be positive. The `.sum`, `.count` and `.mean` bounds can share a comparison period. `.count` applies to the current period. Add [`.prior_count`](#require-enough-observations-in-both-periods) to require a minimum sample in both. `require_range(.sum, ...)` checks both periods. `require_unique` checks all rows before filtering. Include the period field for IDs unique only within a period.
+* **Decision.** Both periods need matching rows, with at most 2,048 distinct keys in total. Missing groups stop delivery by default. Only [an explicit union](#compare-groups-entering-and-leaving-a-set) permits different key sets. Invalid sums on either side always stop delivery. A zero sum still counts as present. For `growth_rate` the reference must be positive. The `.sum`, `.count` and `.mean` bounds can share a comparison period. `.count` applies to the current period. Add [`.prior_count`](#require-enough-observations-in-both-periods) to require a minimum sample in both. `require_range(.sum, ...)` checks both periods. `require_unique` checks all rows before filtering. Include the period field for IDs unique only within a period.
 * **Approval.** Output automatically uses `quote_wide`. Check the current `equals_int` or `equals` and the corresponding `per_group` entry's `bound` and `prior` in `check`, `mica_check` or the full report. Here `prior` is `{"int":"9007199254740992"}`. In Rust inspect `ReportSpec.conditions` and `GroupThreshold.prior` with `PriorValue::Int` or `PriorValue::Text`. Supply `prior: None` for other thresholds. Independently verify both periods and the completeness of the inputs. If only the earlier report is available, use [`same_metric($prior)`](#check-the-same-metric-across-reports).
 
 ### Require enough observations in both periods
@@ -773,7 +773,7 @@ DATA
 `increases` contains `build` with `delta: "9007199254740993"`, then `test` with `delta: "9007199254740992"`. `decreases` contains `review` with `delta: -5`. Given this top object as `top`, `top.increases.filter(r => BigInt(r.delta) > 2n ** 53n)` selects only `build`. Both lists use the same orientation. `sum` is current, `thresholds.sum` holds the reference and `delta` is current minus reference.
 
 * **Measure.** Use `changes(.count, reference)`, `changes(.sum, reference)` or `changes(.mean, reference)` in `group_by`. For a mean, `delta` gives the exact signed `numerator` and positive `denominator` before reduction. This also works for a change in hit share with `indicator`. Compare fractions by cross multiplication using exact integers. Wide integers are [quoted](#passing-large-integers-between-languages) automatically, including differences outside signed 64-bit range. Use a host type such as `BigInt` for those values. A Mica `int` input still requires signed 64-bit range.
-* **Reference.** Use [two periods](#compare-two-periods-in-one-scan), a [complete prior report](#check-the-same-metric-across-reports) with `same_metric($prior)` or a [group reference](#compare-each-group-with-its-own-threshold) such as `per_group(.budget)`. A missing group stops a two-period comparison. [`require_pairs`](#check-that-both-periods-cover-the-same-objects) additionally checks identities. Paired row counts are equal, so a count comparison with pairs needs `count_if`.
+* **Reference.** Use [two periods](#compare-two-periods-in-one-scan), a [complete prior report](#check-the-same-metric-across-reports) with `same_metric($prior)` or a [group reference](#compare-each-group-with-its-own-threshold) such as `per_group(.budget)`. A missing group stops a two-period comparison unless you request the [union](#compare-groups-entering-and-leaving-a-set). [`require_pairs`](#check-that-both-periods-cover-the-same-objects) additionally checks identities. Paired row counts are equal, so a count comparison with pairs needs `count_if`.
 * **Cutoff.** Fixed group bounds apply to current values. Equal results drop out. `groups` counts changed groups before truncation. Use the full report to check `limit` and the counts on each side. If `change_counts.increases` exceeds `top.increases.length`, the list omits some increases. Check `decreases` independently. Each direction gets its own limit. Rank by largest magnitude, then key. A [split tie](#stop-if-a-tie-crosses-the-cutoff) under `reject_split_ties` in either direction or a combined report over 8 KiB stops both lists. For a single list or a minimum change use [`excess`](#rank-by-the-amount-over-a-threshold) or [`headroom`](#rank-by-remaining-capacity).
 * **Approval.** The example's full report and checked plan include `rank_by: {"changes":"sum"}` and `per_group` with `bound: {"different":"period"}` and `prior: {"text":"old"}`. Rust exposes `GroupOrder::Changes` and `ReferenceBound::Different`. A text review can wait on both lists. Positions and whole-list bounds need one list.
 
@@ -800,6 +800,31 @@ Both lists are empty and `groups` is 0. Read `overall` in the full report. The t
 * For `.sum` and `.count`, `current` and `reference` are totals. `delta` equals `current − reference` and also equals `increases + decreases`. These signed amounts include omitted entries. For example, the largest changes +10 and −9 suggest +1. A second −9 leaves −8 overall. With no eligible groups the totals are zero.
 * For `.mean`, each side divides the pooled sum by its own observation count. `current`, `reference` and `delta` are exact fractions. This also covers hit rates with `indicator`. Use `same_metric` or `per_group($prior)` with a complete report. Row thresholds and arbitrary ratios cannot establish observation counts. An empty population fails. The report omits directional sums for means.
 * The checked plan above has `rank_by: {"changes_with_overall":"mean"}`. Rust exposes `GroupOrder::ChangesWithOverall`. Approve this plan separately. Preserve [wide integers](#passing-large-integers-between-languages) even in fractions.
+
+### Compare groups entering and leaving a set
+
+How much total test time came from cases taking at least 100 ms in each run? Case `a` was slow in both runs and got 20 ms faster. Case `b` left the set and `c` entered. Looking at `a` alone would reverse the conclusion.
+
+```sh
+./target/release/mica run -e '
+jsonl.require_unique(.period:text,.name:text)
+jsonl.at_least(.ms,100)
+jsonl.equals(.period,"now")
+jsonl.group_by(.name,.ms,changes(.sum,same_metric(.period == "old"),"union"),1)' <<'DATA'
+{"period":"old","name":"a","ms":120}
+{"period":"old","name":"b","ms":110}
+{"period":"old","name":"c","ms":99}
+{"period":"now","name":"a","ms":100}
+{"period":"now","name":"b","ms":95}
+{"period":"now","name":"c","ms":160}
+DATA
+```
+
+Read `overall.by_presence` in the full report. The signed contributions are `both.delta` = −20, `current_only.delta` = +160 and `prior_only.delta` = −110 ms. The slow cases took 230 → 260 ms in total, so `overall.delta` is +30 ms. Each qualifying observation contributes its full duration. This sum can include concurrent work. Measure elapsed time separately.
+
+* **Choose the population.** Use `"union"` only when the host has checked both inputs and wants to include entries and exits. A missing record could mean a partial delivery. Keep the default identical-key check when comparing a fixed set. Use [`require_pairs`](#check-that-both-periods-cover-the-same-objects) to check individual identities. It remains strict even with `"union"`.
+* **Check the plan.** `check` and `mica_check` show `rank_by: {"changes_over_union":"sum"}`. Rust exposes `GroupOrder::ChangesOverUnion`. Use `.sum` or `.count` with two periods in the same input. Filter rows before grouping. Both periods must retain at least one row. An absent group has no mean. Group filters and separate reference reports are unavailable in this mode.
+* **Interpret the result.** Missing sides contribute zero. Each ranked item carries `presence`. A missing refund can increase the total. The direction alone cannot identify an entry or exit. The three group counts in `overall.by_presence` include observed zeros and unchanged groups before either cutoff. Only nonzero differences appear in `top`. A text review waits on membership changes even if both lists are empty. Keep the full report and original inputs for this decision.
 
 ### Rank by the amount over a threshold
 
@@ -2461,7 +2486,7 @@ jsonl.above(share(.sum), ratio(1, 2))
 await llm.analyze()
 ```
 
-`await llm.analyze()` takes the current summary. It must be the final statement after grouping and all group filters. It corresponds to `a = await llm.analyze(g)` followed by `return report(run, g, a, "quote_wide")` in the full form. Only the report and recovery data are saved. The integer format stays with the report, so a reader using default settings after a restart keeps large integers exact. With empty lists the job finishes locally unless [the pooled mean changed](#compare-all-eligible-groups). Mica makes no model call.
+`await llm.analyze()` takes the current summary. It must be the final statement after grouping and all group filters. It corresponds to `a = await llm.analyze(g)` followed by `return report(run, g, a, "quote_wide")` in the full form. Only the report and recovery data are saved. The integer format stays with the report, so a reader using default settings after a restart keeps large integers exact. With empty lists the job finishes locally unless [the pooled mean changed](#compare-all-eligible-groups) or [union](#compare-groups-entering-and-leaving-a-set) membership changed. Mica makes no model call.
 
 * **Approval.** If a short query ends with `jsonl.report("quote_wide")`, replace that line with the wait. Rows from `select` cannot cross a wait. Check `wait: true` and `output_integers: "quote_wide"` with `check` or `mica_check`. Changing the spelling requires fresh program and request approvals. `run` and synchronous Rust programs reject waits. Rust hosts can predict requests with `RequestPlan::compile_with_digest`.
 * **Handoff.** Use `submit --receipt-only` or `receipt_only: true` on `mica_submit` to return just `id`, `request`, `state` and `created`. This works with a single file, an ordered file list or saved partials. The full report and all checks are preserved. Use `batch` for independent files. If reviewing immediately, keep the default full response to avoid an extra read.
@@ -2591,7 +2616,7 @@ await llm.analyze("positions")
 
 ### Pick up a reply after a restart
 
-In the full form with named variables, replace the final `return` with these two lines to hand the summary to the caller. An empty ranking skips review unless [the pooled mean changed](#compare-all-eligible-groups). The caller chooses whether to consult a person, a rule or a model.
+In the full form with named variables, replace the final `return` with these two lines to hand the summary to the caller. An empty ranking skips review unless [the pooled mean changed](#compare-all-eligible-groups) or [union](#compare-groups-entering-and-leaving-a-set) membership changed. The caller chooses whether to consult a person, a rule or a model.
 
 ```text
 reply = await llm.analyze(counts)
@@ -2852,7 +2877,7 @@ return report(run, evidence, decision)
 
 1. **Check the program.** The [planner](src/plan.rs) checks each value before scanning. A stream can be consumed once. Only a summary can cross `await`.
 2. **Reduce the input.** The [scanner](src/stream.rs) keeps counts and elapsed time per matching signature. `ci.top` orders by count, `ci.by_time` by total duration, `ci.by_max_time` by the longest single run `ci.by_failure_rate` by failures per attempt and `ci.failure_streaks` by current streak length. Each of these five rankings takes a limit from 1 to 20. `ci.leaders` selects the count and total duration winners from the same groups. Ties use ascending signature order.
-3. **Persist the wait.** [SQLite](src/store.rs) records the ID, filename, request key, summary, state and optional deadline. A waiting job holds no scan slot, open input or running interpreter. The job skips the wait if no group qualifies and no [overall change](#compare-all-eligible-groups) needs review.
+3. **Persist the wait.** [SQLite](src/store.rs) records the ID, filename, request key, summary, state and optional deadline. A waiting job holds no scan slot, open input or running interpreter. The job skips the wait if no group qualifies and neither [the pooled mean](#compare-all-eligible-groups) nor [union](#compare-groups-entering-and-leaving-a-set) membership changed.
 4. **Accept the reply.** Your application reads the summary and chooses a human, a model or a rule to answer. Mica validates the request and commits the answer in a transaction. `llm.analyze` marks this handoff. Mica makes no outbound model calls.
 
 For counts and timings, `ci.at_least_ms(stream, n)` accepts an integer from 1 to 4,294,967,295. It checks duration alone, including any qualifying passed or skipped rows. Combine it with `ci.failed` in either order to limit the result to failures. Each filter may appear once. `rows` and `input_bytes` cover the whole file. Only matching rows contribute to groups. Failure rates and current streaks both require the original unfiltered stream.

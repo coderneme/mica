@@ -49,6 +49,7 @@ cargo build --release --locked --bin mica
 | 同一日志里有两次构建 | 用 [`same_metric(.build == $old: int)`](GUIDE.zh-CN.md#一次扫描比较两期明细) 一次扫描比较两期合计 |
 | 比较同一批文件的体积变化 | 用 [`jsonl.require_pairs(.path: text)`](GUIDE.zh-CN.md#核对两期是否是同一批对象) 检查路径，再按扩展名排名 |
 | 哪些工具的用量增加或减少最多 | [`changes(.sum, same_metric(.period == "old"))`](GUIDE.zh-CN.md#同时找出增加和减少最多的组) 一次扫描分别排名，返回精确的有符号差额。加上 [`"overall"`](GUIDE.zh-CN.md#对照全部合格组) 可核对截榜前的整体变化 |
+| 哪些组进入或退出了名单 | 在 `changes` 中加 [`"union"`](GUIDE.zh-CN.md#比较进入和退出名单的组)，分别看两期都有、仅本期有和仅上期有的组对总变化的贡献 |
 | 哪个工具超出配额最多 | 用 [`excess(.sum)`](GUIDE.zh-CN.md#按超出门槛的差额排名) 按净用量减去各自配额的差额排名，可[同时限制本期最低用量](GUIDE.zh-CN.md#同一指标同时检查统一门槛和各组基准) |
 | 哪组文件比上期增长最快 | 用 [`growth_rate(.sum)`](GUIDE.zh-CN.md#按增长率排名) 排名，可[同时限制增加量和增长率](GUIDE.zh-CN.md#同时限制增加量和增长率) |
 | 有没有工具的净用量占比超过一半 | 用 [`share(.sum)`](GUIDE.zh-CN.md#一组占总量的多少) 在排名前对照全部工具的净用量 |

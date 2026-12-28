@@ -1894,6 +1894,58 @@ await llm.analyze()"""
             self.assertEqual(pending[key]["summary"]["overall"],expected)
             self.assertTrue(again.tool("resolve",**receipt,answer="check traffic mix")["committed"])
 
+    def test_union_change_handoff(self):
+        from hashlib import sha256
+
+        # A refunded account disappears. A different account nets to zero.
+        # Neither observation can be inferred from a nonzero change list.
+        first = 2**53
+        def records(old, new):
+            return b"".join((json.dumps(dict(p=p, account=k, units=n))+"\n").encode()
+                            for p, entries in [(1, old), (2, new)] for k, n in entries)
+
+        same = [(first, 4), (first, -4)]
+        moved = [(first+1, 0)]
+        old = [(first, -(2**63)), (first+1, 0)]
+        data = records(old, moved)
+        code = """jsonl.equals(.p,2)
+jsonl.group_by(.account:int,.units,changes(.sum,same_metric(.p == 1),"union"),1)"""
+        full = json.loads(sp.check_output([*self.args,"run","-e",code],input=data))
+        self.assertEqual(full["overall"]["by_presence"]["prior_only"],dict(groups=1,delta=str(2**63)))
+        self.assertEqual(full["top"]["increases"][0]["key"],str(first))
+        self.assertEqual(full,json.loads(through_binary64(json.dumps(full).encode())))
+        jobs = []
+        for name, raw in [("unchanged",records(same,same)),("moved",records(same,moved)),("refund",data)]:
+            path = self.inputs / (name+".jsonl")
+            path.write_bytes(raw)
+            jobs.append(dict(id=name, input=path.name, input_sha256=sha256(raw).hexdigest()))
+        host = MCP(self.args)
+        self.addCleanup(host.close)
+        script = code+"\nawait llm.analyze()"
+        strict = host.tool("check",script=script.replace('"union"','"overall"'),pin=True,requests=jobs)
+        pin = host.tool("check",script=script,pin=True,requests=jobs)
+        self.assertEqual(pin["plan"]["rank_by"],dict(changes_over_union="sum"))
+        self.assertNotEqual(pin["program_sha256"],strict["program_sha256"])
+        with self.assertRaisesRegex(ValueError, "request does not match"):
+            host.tool("submit",**jobs[1],request=strict["requests"][1]["request"],program_sha256=pin["program_sha256"])
+        for job, receipt, state in zip(jobs,pin["requests"],["done","waiting","waiting"],strict=True):
+            saved = host.tool("submit",**job,request=receipt["request"],program_sha256=pin["program_sha256"])
+            self.assertEqual(saved["state"],state)
+            if job["id"] != "refund":
+                self.assertEqual(saved["summary"]["top"],dict(increases=[],decreases=[]))
+        host.close()
+        reader = MCP(self.args)
+        self.addCleanup(reader.close)
+        pending = {r["id"]:r for r in reader.tool("pending",details=True)["items"]}
+        self.assertEqual(set(pending),{"moved","refund"})
+        self.assertEqual(pending["moved"]["summary"]["overall"]["by_presence"],
+                         dict(both=dict(groups=0,delta=0),current_only=dict(groups=1,delta=0),
+                              prior_only=dict(groups=1,delta=0)))
+        self.assertEqual(pending["refund"]["summary"],full)
+        for receipt in pin["requests"][1:]:
+            self.assertEqual(pending[receipt["id"]],self.cli("show",receipt["id"]))
+            self.assertTrue(reader.tool("resolve",**receipt,answer="review accounts")["committed"])
+
     def test_changes_handoff(self):
         from hashlib import sha256
 

@@ -125,8 +125,8 @@ pub struct ReportCounts {
     /// Rows matched before any minimum on group totals.
     pub matched: u64,
     /// Groups that passed the minimum, including any outside the returned list.
-    /// For changes, counts only changed groups. Read the full report for a
-    /// pooled mean change due to different observation counts alone.
+    /// For changes, counts only nonzero deltas. Read the full report for
+    /// changes in the pooled mean or in membership alone.
     pub groups: usize,
 }
 
@@ -2900,6 +2900,122 @@ jsonl.group_by(.k,.n,changes(.count,
                 .to_string()
                 .contains("observation counts"));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn changes_over_union_account_for_entries_and_exits() -> Result<()> {
+        use serde_json::{json, Value};
+        let rule = r#"jsonl.at_least(.ms,100)
+jsonl.equals(.period,"now")
+jsonl.group_by(.name,.ms,changes(.sum,same_metric(.period == "old"),"union"),1)"#;
+        let p = Program::compile(rule)?;
+        assert!(matches!(
+            p.report_spec().unwrap().metric,
+            Metric::CountAndSum {
+                rank_by: GroupOrder::ChangesOverUnion(GroupField::Sum),
+                ..
+            }
+        ));
+        let before = br#"{"period":"old","name":"a","ms":181}
+{"period":"old","name":"b","ms":113}
+{"period":"old","name":"c","ms":99}
+{"period":"old","name":"d","ms":100}"#;
+        let after = br#"{"period":"now","name":"a","ms":150}
+{"period":"now","name":"b","ms":99}
+{"period":"now","name":"c","ms":429}
+{"period":"now","name":"d","ms":90}"#;
+        let run = |program: &Program| {
+            let parts = [after.as_slice(), before.as_slice()].map(InputPart::new);
+            program.run_parts(parts, JsonIntegers::Numbers)
+        };
+        let r: Value = serde_json::from_slice(&run(&p)?)?;
+        assert_eq!(r["rows"], 8);
+        assert_eq!(r["matched"], 2);
+        assert_eq!(r["prior_matched"], 3);
+        assert_eq!(r["groups"], 4);
+        assert_eq!(r["change_counts"], json!({"increases":1, "decreases":3}));
+        assert_eq!(
+            r["overall"],
+            json!({"groups":4, "current":579, "reference":394,
+            "delta":185, "increases":429, "decreases":-244,
+            "by_presence":{"both":{"groups":1,"delta":-31},
+                "current_only":{"groups":1,"delta":429},
+                "prior_only":{"groups":2,"delta":-213}}})
+        );
+        assert_eq!(
+            r["top"],
+            json!({
+                "increases":[{"key":"c","count":1,"sum":429,"thresholds":{"sum":0},"delta":429,"presence":"current_only"}],
+                "decreases":[{"key":"b","count":0,"sum":0,"thresholds":{"sum":113},"delta":-113,"presence":"prior_only"}]
+            })
+        );
+        for strict in [
+            rule.replace("\"union\"", "\"overall\""),
+            rule.replace(",\"union\"", ""),
+        ] {
+            assert!(
+                format!("{:#}", run(&Program::compile(&strict)?).unwrap_err())
+                    .contains("identical current and prior")
+            );
+        }
+        for data in [before.as_slice(), after.as_slice()] {
+            assert!(p.counts(data).is_err());
+        }
+        let paired = Program::compile(&format!("jsonl.require_pairs(.name:text)\n{rule}"))?;
+        assert!(run(&paired).is_err());
+        for bad in [
+            rule.replace(".sum,", ".mean,"),
+            rule.replace("same_metric(.period == \"old\")", "per_group(.budget)"),
+            rule.replace("same_metric(.period == \"old\")", "same_metric($ref)"),
+            rule.replace("\"union\"", "\"union\",\"overall\""),
+            format!("{rule}\njsonl.at_least(.count,1)"),
+            format!("{rule}\nawait llm.analyze(\"positions\")"),
+        ] {
+            assert!(ReportTemplate::compile(&bad).is_err(), "{bad}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn union_presence_is_independent_of_the_score() -> Result<()> {
+        use serde_json::{json, Value};
+        let source = r#"jsonl.equals(.p,2)
+jsonl.group_by(.k,.n,changes(.count,same_metric(.p == 1),"union"),all,count_if(.n > 0))"#;
+        let rows = br#"{"p":1,"k":"a","n":0}
+{"p":2,"k":"a","n":1}
+{"p":2,"k":"b","n":0}
+{"p":1,"k":"c","n":-9223372036854775808}
+{"p":1,"k":"d","n":2}
+{"p":2,"k":"d","n":2}"#;
+        let run = |s: &str| -> Result<Value> {
+            Ok(serde_json::from_slice(
+                &Program::compile(s)?.run(rows.as_slice())?,
+            )?)
+        };
+        let r = run(source)?;
+        assert_eq!(r["top"]["increases"][0]["presence"], "both");
+        assert_eq!(
+            r["overall"]["by_presence"],
+            json!({"both":{"groups":2,"delta":1},
+            "prior_only":{"groups":1,"delta":0}, "current_only":{"groups":1,"delta":0}})
+        );
+        let sums = source.replace(".count,", ".sum,");
+        let r = run(&sums)?;
+        assert_eq!(r["overall"]["delta"], "9223372036854775809");
+        assert_eq!(
+            r["overall"]["by_presence"]["prior_only"]["delta"],
+            "9223372036854775808"
+        );
+        assert_eq!(r["top"]["increases"][0]["presence"], "prior_only");
+        assert_eq!(r["top"]["increases"][0]["delta"], "9223372036854775808");
+        let tie = sums.replace("all,", "reject_split_ties(1),");
+        let rows = br#"{"p":1,"k":"a","n":-1}
+{"p":2,"k":"b","n":1}"#;
+        assert!(Program::compile(&tie)?
+            .run(rows.as_slice())
+            .unwrap_err()
+            .is::<SplitTie>());
         Ok(())
     }
 

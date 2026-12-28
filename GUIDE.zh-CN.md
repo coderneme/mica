@@ -382,7 +382,7 @@ jsonl.at_least(.sum, 1)' < examples/usage.jsonl
 
 只取前两名会遗漏最后一个工具 `format, lint`。只取前 20 名也可能遇到第 21 组。`count_by`、`sum_by` 和 `group_by` 的名额位置都接受不带引号的 `all`。排序和同分规则不变。名额参数 `$k` 仍只接受 1–20 的整数，宿主需单独核准交付完整名单。
 
-* 用 `check` 或 `mica_check` 查看 `"limit":"all"`。完整摘要也带有这一项。单份名单的长度等于 `groups`。[增减排名](#同时找出增加和减少最多的组)的两份名单长度之和等于 `groups`。空榜时任务跳过等待，除非[总体均值有变化](#对照全部合格组)。空输入仍然报错。
+* 用 `check` 或 `mica_check` 查看 `"limit":"all"`。完整摘要也带有这一项。单份名单的长度等于 `groups`。[增减排名](#同时找出增加和减少最多的组)的两份名单长度之和等于 `groups`。空榜时任务跳过等待，除非[总体均值有变化](#对照全部合格组)或[并集](#比较进入和退出名单的组)中的成员有变化。空输入仍然报错。
 * 仍然最多统计 2,048 个不同的键。摘要超过 8 KiB 时，`run` 不输出任何名单，即使用了 `--top-only`。持久化按[脚本声明的输出格式](#重启后保留大整数)计算摘要大小，默认使用普通 JSON 数字。超限的任务不会保存或进入等待。只在读取时给大整数加引号会增加传输字节。批量提交逐项检查回执。
 * 列全只覆盖收到的输入中通过行条件和组门槛的组。上游少发了记录仍需另行核对。只查一个已知键时，直接用 `count_value` 或 `sum_value`。只需达标组数时，取第一名并读 `groups` 即可。
 
@@ -696,7 +696,7 @@ DATA
 结果为 `[{"key":"js","count":2,"sum":10240,"thresholds":{"sum":6144}}]`。完整报告的 `matched` 是本期 3 行，`prior_matched` 是对照期 3 行，`rows` 包括读到的所有明细。无需把上期整张排名表交给宿主。
 
 * **范围**　两期使用同一列、同一类型、两个不同的值。数字参数两处都写 `: int`。文本可用 `jsonl.equals(.cycle, "dec")` 配 `same_metric(.cycle == "nov")`。对照值由宿主选定，Mica 不推算时间顺序。分组键不含这列。其他行筛选条件、键、求和列和计数条件两期共用。用 [`--preserve-matches`](#防止上游筛掉下游需要的行) 联查选列脚本时会核对两期明细都能保留。
-* **判定**　两期都须有匹配行且键集完全相同，总共最多 2,048 个不同键。缺组或任一期合计越界就停止交付。合计为零仍算有记录。用 `growth_rate` 时基准必须为正。`.sum`、`.count`、`.mean` 可共享同一对照期。`.count` 只限制本期，要求两期都达到样本量时再加 [`.prior_count`](#两期都要有足够的观测)。`require_range(.sum, ...)` 检查两期。`require_unique` 在筛选前检查，若编号只在期内唯一，将期间列也列入标识。
+* **判定**　两期都须有匹配行，总共最多 2,048 个不同键。默认缺组会停止交付。只有显式选择[并集](#比较进入和退出名单的组)才允许键集不同。任一期合计越界仍停止交付。合计为零仍算有记录。用 `growth_rate` 时基准必须为正。`.sum`、`.count`、`.mean` 可共享同一对照期。`.count` 只限制本期，要求两期都达到样本量时再加 [`.prior_count`](#两期都要有足够的观测)。`require_range(.sum, ...)` 检查两期。`require_unique` 在筛选前检查，若编号只在期内唯一，将期间列也列入标识。
 * **核准**　输出自动保留 `quote_wide`。用 `check`、`mica_check` 或完整报告核对本期的 `equals_int` 或 `equals`，以及对应 `per_group` 项的 `bound` 和 `prior`。本例中 `prior` 是 `{"int":"9007199254740992"}`。Rust 用 `ReportSpec.conditions` 和 `GroupThreshold.prior` 检查 `PriorValue::Int` 或 `PriorValue::Text`。构造其他门槛时填 `prior: None`。仍须独立核对输入是否完整和两期的身份。只有上期报告时用 [`same_metric($prior)`](#核对两期指标和筛选条件)。
 
 ### 两期都要有足够的观测
@@ -773,7 +773,7 @@ DATA
 `increases` 中先是 `build`，`delta` 为 `"9007199254740993"`，其次是 `test`，`delta` 为 `"9007199254740992"`。`decreases` 中 `review` 的 `delta` 为 `-5`。把这个结果记为 `top`，用 `top.increases.filter(r => BigInt(r.delta) > 2n ** 53n)` 只选中 `build`。两份名单都用 `sum` 表示本期值，`thresholds.sum` 表示基准值，`delta` 始终为本期减基准。
 
 * **指标。** 在 `group_by` 的排名位置写 `changes(.count, 基准)`、`changes(.sum, 基准)` 或 `changes(.mean, 基准)`。平均值的 `delta` 保留约分前的有符号分子 `numerator` 和正分母 `denominator`。这也适用于 `indicator` 的命中占比变化。用精确整数交叉相乘比较分数。大整数[自动加引号](#跨语言交付大整数)，包括超出有符号 64 位范围的差额。宿主可用 `BigInt` 读取这些值。再次作为 Mica 的 `int` 传入时仍需在有符号 64 位范围内。
-* **基准。** 可[在同一份输入中比较两期](#一次扫描比较两期明细)，用 `same_metric($prior)` 对照[完整的上期报告](#核对两期指标和筛选条件)，或用 `per_group(.budget)` 等[各组自己的基准](#每组有自己的门槛)。两期对比时缺组会停止交付。[`require_pairs`](#核对两期是否是同一批对象) 还会检查对象身份。逐项配对时行数相同，要比较计数，需用 `count_if` 限定命中条件。
+* **基准。** 可[在同一份输入中比较两期](#一次扫描比较两期明细)，用 `same_metric($prior)` 对照[完整的上期报告](#核对两期指标和筛选条件)，或用 `per_group(.budget)` 等[各组自己的基准](#每组有自己的门槛)。两期对比时缺组会停止交付，显式选择[并集](#比较进入和退出名单的组)时除外。[`require_pairs`](#核对两期是否是同一批对象) 还会检查对象身份。逐项配对时行数相同，要比较计数，需用 `count_if` 限定命中条件。
 * **名额。** 固定的组门槛作用于本期值。跳过未变化的组，`groups` 统计截取前有变化的合格组数。要判断是否遗漏，用完整报告核对 `limit` 和各方向的总数。若 `change_counts.increases` 大于 `top.increases.length`，增加名单就有遗漏。减少名单同样核对 `decreases`。两个方向各取 K 项，按差额绝对值从大到小排列，同分时按键升序。使用 [`reject_split_ties`](#固定名额遇到并列时停止) 时，任一方向拆开并列组，或合并后的报告超过 8 KiB，两份名单都不交付。只需一个方向或要限定最小变化量时用 [`excess`](#按超出门槛的差额排名) 或 [`headroom`](#按剩余额度排名)。
 * **核准。** 上例的完整报告和检查计划包含 `rank_by: {"changes":"sum"}`，`per_group` 中有 `bound: {"different":"period"}` 与 `prior: {"text":"old"}`。Rust 核对 `GroupOrder::Changes` 和 `ReferenceBound::Different`。可以让两份名单一起等候文本答复。按位置答复和整份名单的范围检查要求单一排名。
 
@@ -800,6 +800,31 @@ DATA
 * 对 `.sum` 和 `.count`，`current` 和 `reference` 为两侧合计。`delta` 等于 `current − reference`，也等于 `increases + decreases`。两侧差额带符号，包含未上榜的项。例如各取首名，+10 和 −9 看起来合计 +1。算上另一个 −9，实际为 −8。筛选后没有合格组时，各项合计为零。
 * 对 `.mean`，两侧分别用总和除以各自的观测总数。`current`、`reference` 和 `delta` 都是精确分数，也适用于 `indicator` 的命中率。用 `same_metric` 或提供完整报告的 `per_group($prior)`。逐行门槛和任意比例不能证明样本量。筛选后没有样本时报错。均值不返回增减两侧的差额合计。
 * 上例计划显示 `rank_by: {"changes_with_overall":"mean"}`，Rust 对应 `GroupOrder::ChangesWithOverall`。宿主需单独核准。分数各项也要[保留大整数精度](#跨语言交付大整数)。
+
+### 比较进入和退出名单的组
+
+两次运行中，耗时至少 100 毫秒的用例总共花了多少时间？两次都慢的 `a` 快了 20 毫秒。`b` 退出慢项名单，`c` 进入。只看 `a` 就会把结论看反。
+
+```sh
+./target/release/mica run -e '
+jsonl.require_unique(.period:text,.name:text)
+jsonl.at_least(.ms,100)
+jsonl.equals(.period,"now")
+jsonl.group_by(.name,.ms,changes(.sum,same_metric(.period == "old"),"union"),1)' <<'DATA'
+{"period":"old","name":"a","ms":120}
+{"period":"old","name":"b","ms":110}
+{"period":"old","name":"c","ms":99}
+{"period":"now","name":"a","ms":100}
+{"period":"now","name":"b","ms":95}
+{"period":"now","name":"c","ms":160}
+DATA
+```
+
+看完整报告的 `overall.by_presence`。两期都有的组贡献 `both.delta` = −20 毫秒，仅本期有的组贡献 `current_only.delta` = +160 毫秒，仅上期有的组贡献 `prior_only.delta` = −110 毫秒。慢项总用时从 230 增至 260 毫秒，`overall.delta` 为 +30 毫秒。入选的每项计入全部耗时。并发执行时可能重叠，整轮墙钟还需另测。
+
+* **先明确比较范围。** 宿主已确认两期输入完整，且需要把进入和退出名单的组一起计算时，才用 `"union"`。遗漏记录也会表现为退出名单。比较固定集合时保留默认的键集一致检查。要核对每个对象的身份，再用 [`require_pairs`](#核对两期是否是同一批对象)。即使选择并集，配对要求也不会放宽。
+* **核对计划。** `check` 和 `mica_check` 显示 `rank_by: {"changes_over_union":"sum"}`，Rust 对应 `GroupOrder::ChangesOverUnion`。用同一份输入的两期明细比较 `.sum` 或 `.count`。先筛行，再分组。两期都要至少保留一行。缺席的组没有均值。此模式不接受分组后的筛选或单独交付的基准报告。
+* **读取结果。** 缺席的一侧按零计算。每个上榜条目用 `presence` 标明在哪一期出现。上期的退款消失后总额可能增加，只看增减方向无法判断进出。`overall.by_presence` 中三类组数在截榜前统计，包含实际合计为零和数值不变的组。只有非零差额会上榜。成员变化时，即使两张榜都为空，带文本复核的任务也会等待。保留完整报告和原始输入以供核对。
 
 ### 按超出门槛的差额排名
 
@@ -2461,7 +2486,7 @@ jsonl.above(share(.sum), ratio(1, 2))
 await llm.analyze()
 ```
 
-`await llm.analyze()` 取当前汇总，必须放在分组和所有组筛选之后，作为最后一行。它等同于完整写法中的 `a = await llm.analyze(g)` 和 `return report(run, g, a, "quote_wide")`。只保存报告和恢复所需的信息。大整数的格式随报告保留，重启后用默认选项读回也精确。空榜时直接完成，除非[总体均值有变化](#对照全部合格组)。Mica 不会调用外部模型。
+`await llm.analyze()` 取当前汇总，必须放在分组和所有组筛选之后，作为最后一行。它等同于完整写法中的 `a = await llm.analyze(g)` 和 `return report(run, g, a, "quote_wide")`。只保存报告和恢复所需的信息。大整数的格式随报告保留，重启后用默认选项读回也精确。空榜时直接完成，除非[总体均值有变化](#对照全部合格组)或[并集](#比较进入和退出名单的组)中的成员有变化。Mica 不会调用外部模型。
 
 * **核准**　如果短写以 `jsonl.report("quote_wide")` 结尾，用等待行替换它。`select` 交付的明细不能等待。用 `check` 或 `mica_check` 核对 `wait: true` 和 `output_integers: "quote_wide"`，更换写法后重新核准源码对应的程序和请求。`run` 和同步 Rust 程序拒绝等待。Rust 宿主可以用 `RequestPlan::compile_with_digest` 预测请求。
 * **交给后续进程**　`submit --receipt-only` 或 `mica_submit` 的 `receipt_only: true` 只返回 `id`、`request`、`state` 和 `created`。单文件、文件清单、已存分段合并都可用。完整报告和核对规则不变。多个独立文件仍可用 `batch`。提交后立即审阅时，保留默认完整输出可省去一次读取。
@@ -2591,7 +2616,7 @@ await llm.analyze("positions")
 
 ### 重启后接着收回复
 
-在有变量名的完整写法中，可以把最后的 `return` 换成下面两行，将摘要交给调用方。空榜时直接在本地完成，除非[总体均值有变化](#对照全部合格组)。调用方可以自己按规则判断，也可以交给人或模型。
+在有变量名的完整写法中，可以把最后的 `return` 换成下面两行，将摘要交给调用方。空榜时直接在本地完成，除非[总体均值有变化](#对照全部合格组)或[并集](#比较进入和退出名单的组)中的成员有变化。调用方可以自己按规则判断，也可以交给人或模型。
 
 ```text
 reply = await llm.analyze(counts)
@@ -2852,7 +2877,7 @@ return report(run, evidence, decision)
 
 1. **检查脚本。** 扫描之前，[编译器](src/plan.rs)先检查每一步接收的值。数据流只能消费一次，跨过 `await` 时只保留聚合后的证据。
 2. **汇总输入。** [扫描器](src/stream.rs)按标识累加次数和耗时。`ci.top` 按次数排列，`ci.by_time` 按累计耗时排列，`ci.by_max_time` 按单次最长耗时排列，`ci.by_failure_rate` 按失败率排列，`ci.failure_streaks` 按当前连续失败次数排列。这五种排序均可取前 1 到 20 组。`ci.leaders` 从同一份统计中分别选出出现次数和累计耗时的第一名。同分时按标识升序排列。
-3. **保存进度。** [存储层](src/store.rs)把任务号、输入文件名、请求编号、摘要、状态和可选的截止时间写进 SQLite。等待中的任务不占扫描槽，不持有打开的输入文件，也不用让解释器一直运行。没有达标组且没有需要复核的[整体变化](#对照全部合格组)时，跳过等待。
+3. **保存进度。** [存储层](src/store.rs)把任务号、输入文件名、请求编号、摘要、状态和可选的截止时间写进 SQLite。等待中的任务不占扫描槽，不持有打开的输入文件，也不用让解释器一直运行。没有达标组，且[总体均值](#对照全部合格组)和[并集](#比较进入和退出名单的组)中的成员都未变化时，跳过等待。
 4. **写回结论。** 由接入方读取摘要，决定交给人、模型还是规则来判断。Mica 在事务中核对请求编号并提交答案。`llm.analyze` 标记了这次交接，Mica 自身不会向外部模型发请求。
 
 按次数或耗时排序时，可以用 `ci.at_least_ms(stream, n)`，其中 n 为 1 到 4,294,967,295 的整数。它只看耗时，通过或跳过的记录只要达到门槛也会入选。只关心失败时可以配合 `ci.failed`，两项过滤条件各用一次，顺序不限。`rows` 和 `input_bytes` 仍统计整个文件，分组只统计匹配行。计算失败率和当前连续失败次数都必须使用原始未过滤的数据流。

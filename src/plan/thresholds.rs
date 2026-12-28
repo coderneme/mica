@@ -327,10 +327,7 @@ impl Columns {
         }
         if let Aggregate::Group { measures, .. } = &self.aggregate {
             ensure!(
-                !matches!(
-                    measures.rank_by(),
-                    GroupOrder::Changes(_) | GroupOrder::ChangesWithOverall(_)
-                ),
+                measures.rank_by().change_field().is_none(),
                 "line {n}: {name} needs one ranking, changes returns increases and decreases"
             );
             ensure!(

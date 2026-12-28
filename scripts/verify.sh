@@ -89,6 +89,7 @@ case "$mode" in
             tests::prior_rows_check_every_group_before_ranking tests::prior_rows_must_survive_upstream_selection \
             tests::changes_preserve_paired_periods_and_wide_deltas tests::changes_apply_each_cutoff_to_exact_scores tests::changes_require_checked_references_and_two_lists \
             tests::overall_before_change_cutoffs tests::overall_mean_pools_the_same_keys tests::overall_contract_checked_before_reading \
+            tests::changes_over_union_account_for_entries_and_exits tests::union_presence_is_independent_of_the_score \
             tests::excess_uses_the_corresponding_group_minimum tests::excess_compares_fractional_gaps_without_rounding \
             tests::rank_budget_headroom_after_refunds tests::headroom_preserves_extremes_and_ties tests::check_headroom_before_reading \
             tests::excess_accepts_past_maxima_and_rejects_invalid_shares \
@@ -242,6 +243,7 @@ if [ "$extended" = false ]; then
         Acceptance.test_damaged_reference_handoff Acceptance.test_saved_reference_requires_complete_unanswered_report \
         Acceptance.test_prior_rows_handoff Acceptance.test_paired_identity_handoff Acceptance.test_prior_count_handoff \
         Acceptance.test_changes_handoff Acceptance.test_overall_change_handoff Acceptance.test_excess_rank_before_wait \
+        Acceptance.test_union_change_handoff \
         Acceptance.test_growth_rate_handoff Acceptance.test_excess_cutoff_handoff Acceptance.test_integer_group_handoff \
         Acceptance.test_check_selection_handoff Acceptance.test_selection_digest_handoff Acceptance.test_group_upper_handoff \
         Acceptance.test_upper_share_handoff Acceptance.test_headroom_delivery Acceptance.test_separate_rankings \
