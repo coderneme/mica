@@ -1970,7 +1970,8 @@ jsonl.above(.sum,per_group($budget))'
 
 * Repeat `--same-arg` for the host's values. The trusted script never inherits `--arg`. Derive the trusted values independently of the proposal. Each list has a separate 4,096-byte limit and accepts `name=value` or `name@sha256=value`. MCP `mica_check` takes a string array `same_args` alongside `same_plan`.
 * For `@report` both sides must agree on the parameter name, job ID and request ID before any report lookup. Even a byte-identical report from another job fails. Each matching parameter reads one saved summary (up to 8 KiB) for both sides within this check. The full bound plans must still match.
-* Recheck when values change. A pin still identifies the candidate. Rust hosts can keep two compiled templates and call `candidate.bind_checked_with_reports(values, &approved, approved_values, load)`. The loader must return the saved summary for the exact receipt.
+* Recheck when values change. A pin still identifies the candidate. For local execution, Rust hosts can keep two `Template` values and call `candidate.bind_checked_with_reports(values, &approved, approved_values, load)`. The loader must return the saved summary for the exact receipt.
+* For a synchronous report that will cross a host boundary, compile both rules as [`ReportTemplate`](src/request.rs). Call `candidate.bind_checked_with_reports(values, &approved, approved_values, output, load)` to get `(program, requests, program_sha256)` from the same check. You can pass `&candidate` as the trusted template when the source is already approved. Keep the trusted values independent. This avoids binding the budget a second time to [predict request IDs](#record-request-ids-before-submission). The host still checks the integer format and supplies the approved input digest.
 
 ### Approve both stages of a handoff
 

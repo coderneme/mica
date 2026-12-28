@@ -1970,7 +1970,8 @@ jsonl.above(.sum,per_group($budget))'
 
 * 宿主独立确定可信值，每个值传一次 `--same-arg`。对照脚本不会继承候选的 `--arg`。两组参数各限 4,096 字节，都支持 `name=value` 和 `name@sha256=value`。MCP 的 `mica_check` 在 `same_plan` 旁另传字符串数组 `same_args`。
 * 用 `@report` 时，读取任何报告之前先核对两边的参数名、任务号和请求编号。即便报告内容逐字节相同，换了任务也会拒绝。每个匹配的参数在本次核对中只读一次已保存的摘要，最多 8 KiB。两边共用这份摘要，绑定后的完整计划仍须一致。
-* 参数改变后要重新核对。固定的摘要仍标识候选程序。Rust 宿主可保留两份已编译的模板，调用 `candidate.bind_checked_with_reports(values, &approved, approved_values, load)`。加载函数须按完整回执返回对应的已保存摘要。
+* 参数改变后要重新核对。固定的摘要仍标识候选程序。只在本地执行时，Rust 宿主可保留两份 `Template`，调用 `candidate.bind_checked_with_reports(values, &approved, approved_values, load)`。加载函数须按完整回执返回对应的已保存摘要。
+* 跨宿主交付同步报告时，把两份规则编译成 [`ReportTemplate`](src/request.rs)。调用 `candidate.bind_checked_with_reports(values, &approved, approved_values, output, load)`，一次核对就能得到 `(program, requests, program_sha256)`。若源码本身已核准，可以把 `&candidate` 也用作对照模板，可信参数仍由宿主独立提供。这样[预先计算请求编号](#提交前记录请求编号)时无需再次绑定预算。宿主仍须检查整数格式，并提供已核准的输入摘要。
 
 ### 核对交接双方的计划
 

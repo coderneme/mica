@@ -129,9 +129,9 @@ impl Template {
         approved_values: &[&str],
         load: impl Fn(&ExpectedRequest) -> Result<String>,
     ) -> Result<Program> {
-        let (args, trusted) = plan::checked_arguments(values, Some(approved_values), &load)?;
-        let candidate = self.0.bind(&args)?;
-        candidate.require_same_plan(&approved.0.bind(&trusted)?)?;
+        let (candidate, _) = self
+            .0
+            .bind_checked(values, &approved.0, approved_values, &load)?;
         Program::local(candidate)
     }
 }
@@ -4759,7 +4759,8 @@ jsonl.report("quote_wide")"#;
         // Equal totals do not make two different periods interchangeable.
         let other = arg.replace("baseline:", "other:");
         let policy = Template::compile(rule)?;
-        let proposed = Template::compile(&rule.replace(".prior_count,1", ".prior_count,$min"))?;
+        let rewrite = rule.replace(".prior_count,1", ".prior_count,$min");
+        let proposed = Template::compile(&rewrite)?;
         let changed = arg.replace(&"a".repeat(64), &"b".repeat(64));
         for wrong in [
             &other,
@@ -4786,6 +4787,25 @@ jsonl.report("quote_wide")"#;
         assert_eq!(calls.get(), 4);
         assert_eq!(verified.run(now)?, answer);
         assert_eq!(calls.get(), 4);
+        // Both the pin and the request belong to the checked rewrite. No
+        // second lookup can substitute another period between these steps.
+        let report = ReportTemplate::compile(&rewrite)?;
+        let check = |receipt: &str| {
+            report.bind_checked_with_reports(&["min=1", receipt], &template, &[&arg], mode, load)
+        };
+        assert!(check(&other).is_err());
+        assert_eq!(calls.get(), 4);
+        let (bound, predicted, pin) = check(&arg)?;
+        let (direct, expected) =
+            RequestPlan::compile_with_reports(&rewrite, None, &[&arg, "min=1"], mode, |_| {
+                Ok(raw.to_owned())
+            })?;
+        assert_eq!(pin, expected);
+        assert_eq!(key(&predicted)?, key(&direct)?);
+        assert_ne!(key(&predicted)?, key(&requests)?);
+        assert_ne!(pin, digest);
+        assert_eq!(bound.run(now)?, answer);
+        assert_eq!(calls.get(), 5);
         for (input, bytes) in [(&other, raw.to_string()), (&arg, format!(" {raw}"))] {
             let (_, another, changed) =
                 template.bind_with_reports(&[input], mode, |_| Ok(bytes.clone()))?;

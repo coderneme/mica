@@ -882,6 +882,21 @@ impl Prepared {
         Ok(local)
     }
 
+    // Keep the candidate's original arguments alongside the checked plan.
+    // A host issuing a pin or request IDs must not have to bind a second time.
+    pub(crate) fn bind_checked<'a>(
+        &self,
+        values: &'a [&str],
+        approved: &Self,
+        approved_values: &'a [&str],
+        load: Loader<'a>,
+    ) -> Result<(Local, Arguments<'a>)> {
+        let (args, trusted) = checked_arguments(values, Some(approved_values), load)?;
+        let candidate = self.bind(&args)?;
+        candidate.require_same_plan(&approved.bind(&trusted)?)?;
+        Ok((candidate, args))
+    }
+
     pub fn finish(mut self, args: &Arguments<'_>) -> Result<Local> {
         self.params.apply(&mut self.local, args)?;
         Ok(self.local)

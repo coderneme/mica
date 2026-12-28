@@ -87,13 +87,41 @@ impl<'a> ReportTemplate<'a> {
         self.bind_args(plan::arguments_with_reports(values, &load)?, output)
     }
 
+    /// Check independently bound reports as in [Template::bind_checked_with_reports].
+    /// For a trusted source, pass the same template twice and supply the
+    /// approved values independently. A mismatch returns no handoff.
+    /// The pinned program, request plan and digest all describe the checked
+    /// candidate. Each matching saved parameter uses a single snapshot.
+    /// The host still approves the output format and input identity separately.
+    pub fn bind_checked_with_reports(
+        &self,
+        values: &[&str],
+        approved: &Self,
+        approved_values: &[&str],
+        output: JsonIntegers,
+        load: impl Fn(&ExpectedRequest) -> Result<String>,
+    ) -> Result<(Program, RequestPlan, String)> {
+        let (local, args) =
+            self.prepared
+                .bind_checked(values, &approved.prepared, approved_values, &load)?;
+        self.describe(local, &args, output)
+    }
+
     fn bind_args(
         &self,
         args: plan::Arguments<'_>,
         output: JsonIntegers,
     ) -> Result<(Program, RequestPlan, String)> {
-        let local = self.prepared.bind(&args)?;
-        let (requests, digest) = RequestPlan::describe(self.source, &args, &local, output)?;
+        self.describe(self.prepared.bind(&args)?, &args, output)
+    }
+
+    fn describe(
+        &self,
+        local: plan::Local,
+        args: &plan::Arguments<'_>,
+        output: JsonIntegers,
+    ) -> Result<(Program, RequestPlan, String)> {
+        let (requests, digest) = RequestPlan::describe(self.source, args, &local, output)?;
         Ok((Program::local(local)?.pin_output(output), requests, digest))
     }
 }

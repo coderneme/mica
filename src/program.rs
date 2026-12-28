@@ -461,7 +461,7 @@ return report(run,u,a,"quote_wide")"#;
 
     #[test]
     fn pinned_program_matches_rust_and_reuses_the_binding() -> Result<()> {
-        use mica_runtime::Program;
+        use mica_runtime::{Program, ReportTemplate};
         let source = "jsonl.at_least(.bytes, $n)\njsonl.sum_by(.extension, .bytes, $k)";
         let values = ["n=9007199254740993", "k=3"];
         let mode = JsonIntegers::QuoteWide;
@@ -493,7 +493,24 @@ return report(run,u,a,"quote_wide")"#;
         let (bound, _) = slot.pinned(&id)?;
         assert!(std::ptr::eq(bound, slot.pinned(&id)?.0));
         assert!(bound.requests == ReportProgram::compile(source, &args, mode, Some(&id))?.requests);
-        let near = plan::arguments(&["n=9007199254740992", "k=3"])?;
+        // Reuse one parsed report with two independent argument lists.
+        let report = ReportTemplate::compile(source)?;
+        let check = |proposal: &[&str]| {
+            report.bind_checked_with_reports(proposal, &report, &values, mode, |_| {
+                panic!("unexpected saved report")
+            })
+        };
+        let (verified, requests, pin) = check(&reversed)?;
+        assert_eq!(pin, id);
+        assert!(requests == bound.requests);
+        verified.require_same_plan(&local)?;
+        let rounded = ["n=9007199254740992", "k=3"];
+        assert!(check(&rounded).is_err());
+        assert!(verified
+            .run_with_integers(row.as_slice(), JsonIntegers::Numbers)
+            .is_err());
+        assert_eq!(verified.run(row.as_slice())?, local.run(row.as_slice())?);
+        let near = plan::arguments(&rounded)?;
         assert!(compile(source, &near, mode, Some(&id)).is_err());
         assert!(compile(source, &args, JsonIntegers::Numbers, Some(&id)).is_err());
         assert!(compile(&format!("{source}\n"), &args, mode, Some(&id)).is_err());
