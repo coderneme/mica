@@ -338,6 +338,12 @@ struct SummaryBytes<'a> {
 
 impl Write for SummaryBytes<'_> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.write_all(buf)?;
+        Ok(buf.len())
+    }
+
+    // Every chunk is accepted in full or rejected at the budget.
+    fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
         if buf.len() > self.remaining {
             return Err(io::Error::other("summary over 8 KiB"));
         }
@@ -345,11 +351,27 @@ impl Write for SummaryBytes<'_> {
         if let Some(bytes) = &mut self.bytes {
             bytes.extend_from_slice(buf);
         }
-        Ok(buf.len())
+        Ok(())
     }
 
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
+    }
+}
+
+// At binding time count just the criteria, in the same number format as
+// the plan. The final report also counts metadata, rankings and any quotes.
+pub(crate) fn check_bound_criteria(cols: &crate::plan::Columns) -> Result<()> {
+    let counter = SummaryBytes {
+        bytes: None,
+        integers: JsonIntegers::Numbers,
+        remaining: MAX_SUMMARY,
+    };
+    let mut encoder = serde_json::Serializer::with_formatter(counter, JsonIntegers::Numbers);
+    match cols.serialize(&mut encoder) {
+        // This counter's only I/O error is exhausting its byte budget.
+        Err(e) if e.is_io() => anyhow::bail!("bound criteria alone exceed the 8 KiB summary limit"),
+        result => result.map_err(Into::into),
     }
 }
 

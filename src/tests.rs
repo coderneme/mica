@@ -434,6 +434,20 @@ fn bind_only_scalar_operands() -> Result<()> {
         same.bind(&[&name_arg])?.run(data.as_slice())?,
         program.run(data.as_slice())?
     );
+    // A value valid for the filter can still be invalid at a later use.
+    let repeated =
+        Template::compile("jsonl.at_least(.units, $n: int)\njsonl.count_by(.tool, $n: int)")?;
+    let err = repeated.bind(&["n=0"]).err().unwrap();
+    assert_eq!(
+        format!("{err:#}"),
+        "invalid value for $n: line 2, argument 2 (limit) must be an integer from 1 to 20"
+    );
+    let conflict =
+        "jsonl.equals(.tool, $x: text)\njsonl.at_least(\n.units,\n$x\n)\njsonl.count_by(.tool,1)";
+    assert_eq!(
+        Template::compile(conflict).err().unwrap().to_string(),
+        "line 4, argument 2: $x cannot be both text and integer"
+    );
     let literal = Template::compile(r#"jsonl.count_value(.tool, "$key")"#)?;
     assert!(literal.bind(&["key=test"]).is_err());
     assert_eq!(
@@ -482,6 +496,27 @@ fn bound_criteria_must_fit_the_report() -> Result<()> {
             .equals
             .len(),
         11
+    );
+
+    // Ten repeated values leave 173 encoded bytes for the last field.
+    let source = source.replace(".tag10, $label", ".tag10, $tail");
+    let rule = Template::compile(&source)?;
+    let mut tail = format!("tail={}abcde", "\u{1}".repeat(28));
+    let exact = rule.bind(&[&too_long, &tail])?;
+    let equals: Vec<_> = exact
+        .match_conditions()
+        .unwrap()
+        .equals
+        .into_iter()
+        .map(|(field, value)| serde_json::json!({"field": field, "value": value}))
+        .collect();
+    let criteria = serde_json::json!({"count_by": "tool", "equals": equals});
+    assert_eq!(serde_json::to_vec(&criteria)?.len(), MAX_SUMMARY);
+    tail.push('f');
+    let error = rule.bind(&[&too_long, &tail]).err().unwrap();
+    assert_eq!(
+        error.to_string(),
+        "bound criteria alone exceed the 8 KiB summary limit"
     );
     Ok(())
 }

@@ -274,12 +274,33 @@ impl Parameters {
         let Some((name, annotation)) = parameter(raw) else {
             return Ok(raw);
         };
+        self.register(
+            raw,
+            name,
+            annotation,
+            Use {
+                slot: slot(),
+                line,
+                position,
+            },
+        )
+    }
+
+    // Share the checks and registration across operand types. Literal
+    // operands never construct a slot or copy a field name.
+    fn register<'a>(
+        &mut self,
+        raw: &'a str,
+        name: &str,
+        annotation: Option<&str>,
+        site: Use,
+    ) -> Result<&'a str> {
+        let Use { line, position, .. } = site;
         ensure!(
             identifier(name),
             "line {line}, argument {position}: invalid parameter"
         );
-        let slot = slot();
-        let kind = slot.kind();
+        let kind = site.slot.kind();
         if let Some(annotated) = annotation {
             let expected = match kind {
                 ArgumentType::Scalar(Kind::Text) => "text",
@@ -300,11 +321,7 @@ impl Parameters {
             };
             bail!("line {line}, argument {position}: ${name} cannot be both {conflict}");
         }
-        uses.push(Use {
-            slot,
-            line,
-            position,
-        });
+        uses.push(site);
         Ok(match kind {
             ArgumentType::Scalar(Kind::Text) => r#""_""#,
             ArgumentType::Scalar(Kind::Int) => "1",
@@ -443,10 +460,7 @@ impl Parameters {
             // Each use of a parameter appears in the summary, including
             // repeated text and JSON escaping. Reject impossible reports
             // before opening input. The complete report is checked again.
-            ensure!(
-                serde_json::to_vec(cols)?.len() <= MAX_SUMMARY,
-                "bound criteria alone exceed the 8 KiB summary limit"
-            );
+            crate::stream::check_bound_criteria(cols)?;
         }
         if let Some(upstream) = &self.upstream {
             local.check_matches(&upstream.0, &upstream.1)?;
