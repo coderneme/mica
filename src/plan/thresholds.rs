@@ -153,6 +153,7 @@ impl ComparisonBounds {
         match field {
             GroupField::Count => &mut self.max_count,
             GroupField::Sum => &mut self.max_sum,
+            GroupField::Max => &mut self.max_peak,
             GroupField::Mean => unreachable!("the mean has an exact rational bound"),
         }
     }
@@ -304,6 +305,7 @@ impl Columns {
             max_sum_share: None,
             max_count: None,
             max_sum: None,
+            max_peak: None,
             max_mean: None,
             require_top: Vec::new(),
             require_selected: Vec::new(),
@@ -489,15 +491,16 @@ impl Columns {
     // now, and compare both again after all arguments have been bound.
     pub(super) fn check_maxima(&self, params: Option<&Parameters>) -> Result<()> {
         let bounds = self.bounds();
-        let (min_count, min_sum, min_mean) = match &self.aggregate {
-            Aggregate::Count { filter, .. } => (filter.min_total, None, None),
-            Aggregate::Sum { filter, .. } => (None, filter.min_total, None),
+        let (min_count, min_sum, min_mean, min_peak) = match &self.aggregate {
+            Aggregate::Count { filter, .. } => (filter.min_total, None, None, None),
+            Aggregate::Sum { filter, .. } => (None, filter.min_total, None, None),
+            Aggregate::Max { min_peak, .. } => (None, None, None, *min_peak),
             Aggregate::Group {
                 min_count,
                 min_sum,
                 min_mean,
                 ..
-            } => (*min_count, *min_sum, *min_mean),
+            } => (*min_count, *min_sum, *min_mean, None),
         };
         for (field, lower, upper, floor) in [
             (
@@ -507,6 +510,7 @@ impl Columns {
                 i64::from(self.aggregate.count_if().is_none()),
             ),
             (GroupField::Sum, min_sum, bounds.max_sum, i64::MIN),
+            (GroupField::Max, min_peak, bounds.max_peak, i64::MIN),
         ] {
             let Some(max) = upper.filter(|_| !params.is_some_and(|p| p.dynamic_upper(field)))
             else {
@@ -572,6 +576,10 @@ impl Columns {
         ensure!(
             first.prior.is_none() || !matches!(self.aggregate, Aggregate::Sum { .. }),
             "use group_by to retain the prior count when comparing sums in one input"
+        );
+        ensure!(
+            !matches!(self.aggregate, Aggregate::Max { .. }),
+            "max_by does not supply .prior_count"
         );
         Ok(())
     }
@@ -1023,7 +1031,8 @@ impl Columns {
                 "comparison"
             };
             ensure!(
-                (measure == GroupField::Sum && !indicator) || value.parts().0 >= 0,
+                (matches!(measure, GroupField::Sum | GroupField::Max) && !indicator)
+                    || value.parts().0 >= 0,
                 "expected a nonnegative per_group {role} on {}",
                 measure.name()
             );

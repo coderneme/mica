@@ -224,7 +224,7 @@ def pairs(folder, inputs):
                 boundary_rows=BOUNDARY, first_top_difference=first, boundary_answers=examples)
 
 
-def main():
+def main(argv=None, *, stdin=None, stdout=None, stderr=None):
     inputs = dict(task_inputs())
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
@@ -232,26 +232,28 @@ def main():
     mode.add_argument("--vary", choices=inputs, metavar="TASK", help="ensure two distinct reference rankings")
     mode.add_argument("--verify", choices=inputs, metavar="TASK", help="include the public ranking limit cases")
     mode.add_argument("--pairs", action="store_true", help="compare the 30 fixed alternatives")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if not BIN.is_file():
         raise RuntimeError("build Mica first with cargo build --release --locked --bin mica")
     with tempfile.TemporaryDirectory() as tmp:
         folder = Path(tmp)
         if args.pairs:
-            print(json.dumps(pairs(folder, inputs), indent=2))
+            print(json.dumps(pairs(folder, inputs), indent=2), file=stdout)
             return 0
         # One byte beyond the script limit lets Mica reject an oversized answer.
         try:
-            script = sys.stdin.buffer.read(4097).decode("utf-8")
+            stream = sys.stdin.buffer if stdin is None else stdin
+            script = stream.read(4097).decode("utf-8")
         except UnicodeDecodeError:
             parser.error("expected a UTF-8 Mica script")
         try:
             task = args.verify or args.vary or args.task
             report = check(folder, task, inputs[task], script, vary=bool(args.vary), verify=bool(args.verify))
         except InvalidAnswer as exc:
-            print(json.dumps({"error": str(exc)}, separators=(",", ":")), file=sys.stderr)
+            print(json.dumps({"error": str(exc)}, separators=(",", ":")),
+                  file=sys.stderr if stderr is None else stderr)
             return 2
-        print(json.dumps(report))
+        print(json.dumps(report), file=stdout)
         return int(report["first_top_difference"] is not None)
 
 

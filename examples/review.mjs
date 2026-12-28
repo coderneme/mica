@@ -114,7 +114,7 @@ export function reviewJobReply(approved, job, answer) {
 }
 
 function keyColumns(summary) {
-  const fields = ["sum_by", "count_by", "group_by"].filter(name => Object.hasOwn(summary, name));
+  const fields = ["sum_by", "count_by", "max_by", "group_by"].filter(name => Object.hasOwn(summary, name));
   if (fields.length !== 1) throw new TypeError("expected one grouping");
   const layout = summary[fields[0]];
   if (Array.isArray(layout) && layout.length < 2) throw new TypeError("expected multiple grouping fields");

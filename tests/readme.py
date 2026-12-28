@@ -1242,21 +1242,36 @@ return report(run, totals)"""
                 self.assertEqual(len(top["expected"]), r["k"])
 
     def check_answers(self, cases):
-        # Each invocation uses its own temporary folder. Keep --pairs (which
-        # schedules its own work) and dependent attempts outside this pool.
-        def run(case):
-            args, source, _ = case
-            return sp.run([sys.executable, ROOT / "examples/check_answer.py", *args],
-                          input=source.encode(), capture_output=True)
+        from check_answer import main
+        from io import BytesIO, StringIO
+
+        # Exercise the standalone CLI for each option and exit status. Reuse
+        # the Python entry point for repeats. Each answer still gets private
+        # streams, a fresh folder, and its own Mica check and run.
+        standalone = {}
+        for i, (args, _, status) in enumerate(cases):
+            standalone.setdefault((tuple(args[:-1]), status), i)
+        serial = os.environ.get("MICA_TEST_SERIAL") == "1"
+
+        def run(i):
+            args, source, _ = cases[i]
+            data = source.encode()
+            if serial or i in standalone.values():
+                proc = sp.run([sys.executable, ROOT / "examples/check_answer.py", *args],
+                              input=data, capture_output=True)
+                return proc.returncode, proc.stdout, proc.stderr
+            out, err = StringIO(), StringIO()
+            code = main(args, stdin=BytesIO(data), stdout=out, stderr=err)
+            return code, out.getvalue().encode(), err.getvalue().encode()
 
         reports = []
         with python_checks() as schedule:
-            for case, proc in zip(cases, schedule(run, cases), strict=True):
+            for case, (code, out, err) in zip(cases, schedule(run, range(len(cases))), strict=True):
                 args, source, status = case
-                context = (args, source, proc.stderr)
-                self.assertEqual(proc.returncode, status, context)
-                self.assertFalse(proc.stdout if status == 2 else proc.stderr, context)
-                report = json.loads(proc.stderr if status == 2 else proc.stdout)
+                context = (args, source, err)
+                self.assertEqual(code, status, context)
+                self.assertFalse(out if status == 2 else err, context)
+                report = json.loads(err if status == 2 else out)
                 if status != 2:
                     self.assertEqual(report["task"], args[-1], context)
                 reports.append(report)
@@ -1276,26 +1291,24 @@ return report(run, totals)"""
         ]
         for task in ("test-time", "test-count"):
             cases.append((["--verify", task], query(task).replace(", 3)", ", 4)"), 0))
+        # Keep the late record error on the standalone path. Only the final
+        # input has a skipped cart without a duration. No partial grade.
+        late = ('jsonl.at_least(.duration_ms,0)\njsonl.equals(.status,"skipped")\n'
+                'jsonl.count_value(.signature,"cart")')
+        separate = "jsonl.group_by(.extension,.bytes,separate,1)"
+        cases.extend([(["--verify", "test-missing"], late, 2), (verify, separate, 2)])
         # A valid selection may emit no lines, one JSON object, or several.
         for source in ('jsonl.equals(.path, "main.js")\njsonl.select(.path: text)',
                        'jsonl.equals(.path, "app.js")\njsonl.select(.path: text)',
                        read("examples/paths.mica")):
             cases.append((verify, source, 2))
-        varied, diff, full, _, _, *selections = self.check_answers(cases)
+        varied, diff, full, _, _, error, split, *selections = self.check_answers(cases)
         self.assertIsNone(varied["first_top_difference"])
         self.assertEqual(diff["first_top_difference"], "limit")
         self.assertEqual(diff["added_rows"][0]["path"], "demo.wasm")
         self.assertFalse(any(full["differences"].values()))
         self.assertEqual(selections, [{"error": "expected a report, got jsonl.select"}] * 3)
 
-        # Only the final varied input has a skipped cart without a duration.
-        # A record error there still belongs to the answer. Earlier inputs
-        # must never produce a partial grade.
-        late = ('jsonl.at_least(.duration_ms,0)\njsonl.equals(.status,"skipped")\n'
-                'jsonl.count_value(.signature,"cart")')
-        separate = "jsonl.group_by(.extension,.bytes,separate,1)"
-        error, split = self.check_answers([(["--verify", "test-missing"], late, 2),
-                                           (verify, separate, 2)])
         self.assertEqual(split, {"error": "expected one ranked list, got two rankings"})
         self.assertIn("invalid record at row 9: missing integer field .duration_ms", error["error"])
         inputs = dict(task_inputs())

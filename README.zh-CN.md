@@ -42,6 +42,7 @@ cargo build --release --locked --bin mica
 | 每个项目中各工具的净用量 | [按多个字段分组](GUIDE.zh-CN.md#按多个字段分组)，逐项核对数组中的键值 |
 | 全部达标组的名单 | 用 [`all`](GUIDE.zh-CN.md#交付所有达标组) 要求列全。摘要超限时停止交付 |
 | 次数和净额都达标的工具 | 用 [`group_by`](GUIDE.zh-CN.md#同一组的次数和合计) 核对两项，用 [`count_if`](GUIDE.zh-CN.md#只数扣款但保留退款) 只数扣款并保留退款 |
+| 哪个工具的单笔扣费最高 | 用 [`max_by(.tool, .units, 1)`](GUIDE.zh-CN.md#按组内最大值排名) 保留单笔峰值，即使事后全额退款也能找到它 |
 | 单次平均耗时最长的阶段 | 用 [`.mean`](GUIDE.zh-CN.md#按平均值排名) 精确比较平均值，保留合计和次数供复核 |
 | 用上次的均值筛组 | 用 [`ratio($sum, $count)`](GUIDE.zh-CN.md#用上次的平均值作门槛) 传入合计和次数。用 [`above`](GUIDE.zh-CN.md#只复核严格超过基准的组) 排除刚好相等的组 |
 | 每个工具有自己的配额 | 明细已有配额列时用 [`per_group(.budget)`](GUIDE.zh-CN.md#每组有自己的门槛)。配额单独交付时用 [`per_group($budget)`](GUIDE.zh-CN.md#按完整键对照上期报告) 按键匹配后排名 |

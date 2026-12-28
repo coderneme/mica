@@ -1,6 +1,6 @@
 //! Bind a small complete summary as data. The host approves its source
 //! and period. Mica checks the shape, typed keys and required measures.
-//! same_metric also checks the bound row filters and the summand.
+//! same_metric also checks the bound row filters and the value column.
 use super::*;
 use crate::{integers::WideField, stream::reference_key, ExpectedRequest, InputSha256};
 use serde::{
@@ -16,7 +16,7 @@ use std::collections::BTreeMap;
 pub struct GroupReference {
     pub sha256: InputSha256,
     pub groups: usize,
-    /// This measure also checks the row selection and any sum column.
+    /// This measure also checks the row selection and any value column.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub same_metric: bool,
     /// If present, the host resolved this exact job and request from its store.
@@ -29,7 +29,9 @@ pub struct GroupReference {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct MeasuresByKey {
     count: Option<NonZeroU32>,
-    sum: Option<i64>,
+    // The bound report supplies either sums or maxima. Check the
+    // requested measure and every item before sharing this slot.
+    amount: Option<i64>,
 }
 
 impl MeasuresByKey {
@@ -40,9 +42,9 @@ impl MeasuresByKey {
     pub(crate) fn bound(&self, measure: GroupField) -> Option<MeanBound> {
         Some(match measure {
             GroupField::Count => MeanBound::Integer(self.count?.get().into()),
-            GroupField::Sum => MeanBound::Integer(self.sum?),
+            GroupField::Sum | GroupField::Max => MeanBound::Integer(self.amount?),
             GroupField::Mean => MeanBound::Ratio {
-                numerator: self.sum?,
+                numerator: self.amount?,
                 denominator: self.count?,
             },
         })
@@ -63,6 +65,10 @@ fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Optio
 
 fn sum<'de, D: Deserializer<'de>>(d: D) -> Result<Option<i64>, D::Error> {
     WideField("sum").deserialize(d).map(Some)
+}
+
+fn peak<'de, D: Deserializer<'de>>(d: D) -> Result<Option<i64>, D::Error> {
+    WideField("max").deserialize(d).map(Some)
 }
 
 // Serde also accepts positional arrays for structs. In a forwarded report
@@ -166,6 +172,8 @@ struct Item {
     count: Option<NonZeroU32>,
     #[serde(default, deserialize_with = "sum")]
     sum: Option<i64>,
+    #[serde(default, deserialize_with = "peak")]
+    max: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -181,7 +189,7 @@ enum Keys {
 // require type information on *every* component. Never infer types by
 // inspecting the digits in a delivered key.
 pub(crate) fn review_columns(summary: &Value) -> Result<Vec<Selected>> {
-    let mut fields = ["count_by", "sum_by", "group_by"]
+    let mut fields = ["count_by", "sum_by", "max_by", "group_by"]
         .into_iter()
         .filter_map(|name| summary.get(name));
     let layout = fields.next().context("missing grouping fields")?;
@@ -247,6 +255,8 @@ struct Report<'a> {
     #[serde(default, deserialize_with = "present")]
     sum_by: Option<Keys>,
     #[serde(default, deserialize_with = "present")]
+    max_by: Option<Keys>,
+    #[serde(default, deserialize_with = "present")]
     count_by: Option<Keys>,
     #[serde(default, deserialize_with = "present")]
     group_by: Option<Keys>,
@@ -272,7 +282,7 @@ struct Report<'a> {
 }
 
 impl Report<'_> {
-    fn check_metric(&self, cols: &Columns, compare_rows: bool, compare_sum: bool) -> Result<()> {
+    fn check_metric(&self, cols: &Columns, compare_rows: bool, compare_value: bool) -> Result<()> {
         let original = cols.original_metric();
         let row = original.map_or(&cols.filters.row, |m| &m.row);
         let integer = |c: IntegerCondition| c.0;
@@ -322,7 +332,7 @@ impl Report<'_> {
             "reference without row filters reports {} matches for {} rows, pass the original summary with its filters",
             self.matched, self.rows
         );
-        if compare_sum {
+        if compare_value {
             let value = match original {
                 Some(m) => m.value.as_deref(),
                 None => cols.aggregate.fields().1,
@@ -330,7 +340,8 @@ impl Report<'_> {
             if let Some(field) = value {
                 ensure!(
                     self.value.as_deref() == Some(field),
-                    "same_metric requires the same sum column .{field}"
+                    "same_metric requires the same {} column .{field}",
+                    if self.max_by.is_some() { "max" } else { "sum" }
                 );
             }
         }
@@ -361,26 +372,33 @@ impl Report<'_> {
         for field in self.extra.keys() {
             ensure!(
                 matches!(field.as_str(), "input_counted" | "input_integers" | "require_unique"
-                    | "inventory_sha256" | "require_rows" | "require_ranges" | "require_selection" | "require_sum"),
+                    | "inventory_sha256" | "require_rows" | "require_ranges" | "require_selection")
+                    || (field == "require_sum" && (self.sum_by.is_some() || self.group_by.is_some())),
                 "unsupported reference field {field}, use a single ranking without group filters, count_if or totals"
             );
         }
         let value = self.value.as_deref().is_some_and(identifier);
         let indicator = self.indicator.is_some();
-        let (keys, has_count, has_sum) =
-            match (self.count_by, self.sum_by, self.group_by, self.rank_by) {
-                (Some(k), None, None, None) if self.value.is_none() && !indicator => {
-                    (k, true, false)
-                }
-                (None, Some(k), None, None) if value && !indicator => (k, false, true),
-                (None, None, Some(k), Some(rank))
-                    if (value && !indicator) || (self.value.is_none() && indicator) =>
-                {
-                    rank.check_single("reference needs a single ranking")?;
-                    (k, true, true)
-                }
-                _ => bail!("expected a complete count_by, sum_by or group_by reference"),
-            };
+        let (keys, has_count, has_sum, has_max) = match (
+            self.count_by,
+            self.sum_by,
+            self.max_by,
+            self.group_by,
+            self.rank_by,
+        ) {
+            (Some(k), None, None, None, None) if self.value.is_none() && !indicator => {
+                (k, true, false, false)
+            }
+            (None, Some(k), None, None, None) if value && !indicator => (k, false, true, false),
+            (None, None, Some(k), None, None) if value && !indicator => (k, false, false, true),
+            (None, None, None, Some(k), Some(rank))
+                if (value && !indicator) || (self.value.is_none() && indicator) =>
+            {
+                rank.check_single("reference needs a single ranking")?;
+                (k, true, true, false)
+            }
+            _ => bail!("expected a complete count_by, sum_by, max_by or group_by reference"),
+        };
         let original = cols.original_metric();
         let group = original.map_or(cols.aggregate.fields().0, |m| &m.group_by);
         ensure!(
@@ -422,6 +440,7 @@ impl Report<'_> {
                     GroupField::Mean => has_count && has_sum,
                     GroupField::Count => has_count,
                     GroupField::Sum => has_sum,
+                    GroupField::Max => has_max,
                 },
                 "reference does not supply the requested measure"
             );
@@ -432,9 +451,17 @@ impl Report<'_> {
             .filter(|rule| rule.field() == name);
         let mut counts = 0u64;
         let mut values = BTreeMap::new();
-        for Named(Item { key, count, sum }) in self.top {
+        for Named(Item {
+            key,
+            count,
+            sum,
+            max,
+        }) in self.top
+        {
             ensure!(
-                count.is_some() == has_count && sum.is_some() == has_sum,
+                count.is_some() == has_count
+                    && sum.is_some() == has_sum
+                    && max.is_some() == has_max,
                 "reference item does not match report measures"
             );
             if let Some(n) = count {
@@ -449,7 +476,10 @@ impl Report<'_> {
             // A historical observation can be at the domain maximum.
             // A prior 100% share can never increase, but it must not
             // prevent another key's increase from being reported.
-            let measures = MeasuresByKey { count, sum };
+            let measures = MeasuresByKey {
+                count,
+                amount: sum.or(max),
+            };
             if let Some(rule) = growth_rule {
                 let base = measures
                     .bound(rule.measure)
@@ -493,9 +523,11 @@ impl Columns {
         let reference = serde_json::from_str::<Report>(&raw)
             .context("expected a complete Mica summary")
             .and_then(|report| {
-                let compare_sum = same_metric(GroupField::Sum) || same_metric(GroupField::Mean);
-                let compare_rows = compare_sum || same_metric(GroupField::Count);
-                report.check_metric(self, compare_rows, compare_sum)?;
+                let compare_value = same_metric(GroupField::Sum)
+                    || same_metric(GroupField::Mean)
+                    || same_metric(GroupField::Max);
+                let compare_rows = compare_value || same_metric(GroupField::Count);
+                report.check_metric(self, compare_rows, compare_value)?;
                 report.bind(self, &name, arg, &raw)
             })
             .with_context(|| format!("invalid value for {name}"))?;

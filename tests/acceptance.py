@@ -2561,6 +2561,76 @@ return report(run, review, reply)"""
             self.assertEqual(again.tool("resolve", **saved[0][0], answer="review build")["committed"], first)
         self.assertEqual(again.tool("status")["waiting"], 0)
 
+    def test_peak_handoff(self):
+        from hashlib import sha256
+        from reuse import review_by_keys, confirmed_items
+
+        usage = (ROOT / "examples/usage.jsonl").read_bytes()
+        rows = list(map(json.loads, usage.splitlines()))
+        for row in rows:
+            if row["tool"] == "test" and row["units"]:
+                row["units"] = 11 if row["units"] > 0 else -11
+        adjusted = b"".join((json.dumps(row)+"\n").encode() for row in rows)
+
+        def run(code, data):
+            return json.loads(through_binary64(sp.check_output([*self.args, "run", "-e", code], input=data)))
+
+        net = "jsonl.group_by(.tool,.units,.sum,all)"
+        self.assertEqual(run(net, usage)["top"], run(net, adjusted)["top"])
+        peak = "jsonl.max_by(.tool,.units,1)"
+        self.assertEqual(run(peak, usage)["top"], [dict(key="lint", max=9)])
+        self.assertEqual(run(peak, adjusted)["top"], [dict(key="test", max=11)])
+
+        # A single observation per key makes the old sums numerically
+        # identical to the old peaks. They remain different contracts.
+        a, b = 2**53, 2**53 + 1
+
+        def events(n):
+            return b"".join((json.dumps(dict(account=k, units=v))+"\n").encode()
+                            for k, v in [(a, a), (b, n)])
+
+        base = 'jsonl.max_by(.account:int,.units,all)\njsonl.report("quote_wide")'
+        previous = run(base, events(a))
+        rule = """r = jsonl.read(run)
+g = jsonl.max_by(r,.account:int,.units,1)
+larger = jsonl.above(g,.max,same_metric($prior))
+answer = await llm.analyze(larger,"positions")
+return report(run,larger,answer)"""
+        raw = events(b)
+        self.fixture.write_bytes(raw)
+        job = dict(id="peak", input=self.fixture.name, input_sha256=sha256(raw).hexdigest())
+        host = MCP(self.args)
+        self.addCleanup(host.close)
+
+        def check(report):
+            text = json.dumps(report, separators=(",", ":"))
+            args = ["prior@" + sha256(text.encode()).hexdigest() + "=" + text]
+            return host.tool("check", script=rule, args=args, requests=[job], pin=True)
+
+        one, two = previous["top"]
+        for stale in [run(base.replace("max_by", "sum_by"), events(a)),
+                      dict(previous, value="refund"), dict(previous, max_by="account"),
+                      dict(previous, require_sum=dict(min=0, max=10)),
+                      dict(previous, top=[dict(one, max=a), two]),
+                      dict(previous, top=[dict(one, sum=str(a)), two]),
+                      dict(previous, top=[one]), dict(previous, limit=2)]:
+            with self.assertRaises(ValueError):
+                check(stale)
+        pin = check(previous)
+        ticket, = pin["requests"]
+        host.tool("submit", **job, request=ticket["request"], program_sha256=pin["program_sha256"],
+                  receipt_only=True)
+        host.close()
+        saved = self.cli("show", job["id"], "--request", ticket["request"])
+        self.assertEqual(saved["summary"]["top"], [
+            dict(key=str(b), max=str(b), thresholds=dict(max=str(a)))])
+        reply = review_by_keys(ticket, saved, [dict(account=b)])
+        receipt = self.cli("resolve", job["id"], ticket["request"], reply["answer"],
+                           "--review-sha256", reply["review_sha256"], "--confirm-review")
+        self.assertEqual(confirmed_items(reply, saved, receipt), saved["summary"]["top"])
+        if shutil.which("node"):
+            self.javascript("peak_handoff", json.dumps([ticket, saved, reply, receipt]).encode())
+
     def test_same_metric_handoff(self):
         from hashlib import sha256
 

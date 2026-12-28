@@ -42,6 +42,7 @@ Leave off `--top-only` for the full report. It tells you how many rows matched a
 | Net usage per project and tool | [Group by multiple fields](GUIDE.md#group-by-multiple-fields) and check each component of the key |
 | Every qualifying group | Use [`all`](GUIDE.md#return-every-qualifying-group) to require the complete list. An oversized report fails before delivery |
 | Tools meeting both a count and a net usage threshold | Check both with [`group_by`](GUIDE.md#count-and-sum-for-the-same-group). Use [`count_if`](GUIDE.md#count-charges-and-keep-refunds) to count charges and keep refunds |
+| Which tool had the largest single charge? | [`max_by(.tool, .units, 1)`](GUIDE.md#rank-by-the-largest-observation) keeps the peak even when a refund cancels the charge |
 | Stage with the longest average duration | [Rank by mean](GUIDE.md#rank-by-mean) with `.mean` and keep the exact sum and count for review |
 | Use a prior average as a threshold | Pass the [original sum and count](GUIDE.md#use-a-previous-mean-as-a-threshold) with `ratio($sum, $count)`. Use [`above`](GUIDE.md#review-only-groups-above-a-threshold) to exclude equal means |
 | Different budgets for each tool | Use [`per_group(.budget)`](GUIDE.md#compare-each-group-with-its-own-threshold) for a column or [`per_group($budget)`](GUIDE.md#match-a-prior-report-by-full-key) to look up a budget by key before ranking |

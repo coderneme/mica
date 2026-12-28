@@ -6,6 +6,16 @@ import { partialInput, coveredPartialInput } from '../examples/partials.mjs'
 import { reviewJobReply, reviewReply, reviewByKeys, confirmedItems, selectedItems } from '../examples/review.mjs'
 
 const checks = {
+  peak_handoff([ticket, job, reply, receipt]) {
+    const [item] = job.summary.top
+    assert.equal(Number(item.max), Number(item.thresholds.max))
+    assert.equal(BigInt(item.max) - BigInt(item.thresholds.max), 1n)
+    assert.throws(() => reviewByKeys(ticket, job, [{account: 9007199254740992n}]))
+    const approved = reviewByKeys(ticket, job, [{account: 9007199254740993n}])
+    assert.deepEqual(approved, reply)
+    assert.deepEqual(confirmedItems(approved, job, receipt), [item])
+  },
+
   same_metric_handoff(payload) {
     const reports = payload
     const id = reports[0].equals_int.value

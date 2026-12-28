@@ -59,7 +59,7 @@ return report(run, counts)
 
 调用方提供有结束点的数据流。每行大小、总输入字节、时间和行数上限与持久化任务一致。生成摘要时还沿用分组和摘要大小限制。工作目录默认为 `.mica`，用于协调四个扫描槽。新目录会留下四个空锁文件。从标准输入读取时，`run` 不复制输入、不保存任务，也不会创建或打开数据库。扫描器在两次读取之间检查时限，输入端停顿时仍可能占用一个槽。上游可能长时间等待时，建议先准备好输入。
 
-**一条数据流，最后一条语句给出答案。** 每个 `jsonl.` 调用另起一行，[长调用可以换行](#长调用换行)。分组前可按任意顺序使用 `at_least`、`above` 和 `equals`，每个输入字段最多作一次筛选条件的左侧。排名用 `count_by` 或 `sum_by`，同时需要次数与合计时用 [`group_by`](#同一组的次数和合计)，查指定键用 `count_value` 或 `sum_value`。这些操作之后都可以再[筛选分组结果](#哪些组达到复核门槛)。例如要数出工具名恰好是 `format, lint` 的记录，一行就够了。
+**一条数据流，最后一条语句给出答案。** 每个 `jsonl.` 调用另起一行，[长调用可以换行](#长调用换行)。分组前可按任意顺序使用 `at_least`、`above` 和 `equals`，每个输入字段最多作一次筛选条件的左侧。排名用 `count_by`、`sum_by` 或 [`max_by`](#按组内最大值排名)，同时需要次数与合计时用 [`group_by`](#同一组的次数和合计)，查指定键用 `count_value` 或 `sum_value`。这些操作之后都可以再[筛选分组结果](#哪些组达到复核门槛)。例如要数出工具名恰好是 `format, lint` 的记录，一行就够了。
 
 ```sh
 ./target/release/mica --home "$FILES_HOME" run -e 'jsonl.count_value(.tool, "format, lint")' < examples/usage.jsonl
@@ -283,9 +283,9 @@ jsonl.at_least(.sum, 5120)
 
 把 `app.js` 从 4,096 改成 2,048 字节，第一名不变，`groups` 变成 1。这时一个名额就够了。
 
-* 分组后，同一指标可以[同时检查统一门槛和各组基准](#同一指标同时检查统一门槛和各组基准)。`at_least` 包含等号，[`above` 要求严格超过](#只复核严格超过基准的组)。单独求和后能比较 `.sum`，单独计数后能比较 `.count`，还可以[限定该组占总量的份额](#一组占总量的多少)。这两列来自上一步，无需在 `--fields` 中声明。次数和合计的下界是有符号 64 位整数。平均值也可用[分数门槛](#用上次的平均值作门槛)。按明细计数时，条件必须允许在 500,000 行以内达标。[合并分段汇总](#合并分段汇总)时，次数来自每行携带的观测数。
+* 分组后，同一指标可以[同时检查统一门槛和各组基准](#同一指标同时检查统一门槛和各组基准)。`at_least` 包含等号，[`above` 要求严格超过](#只复核严格超过基准的组)。单独求和后能比较 `.sum`，单独计数后能比较 `.count`，[取最大值](#按组内最大值排名)后能比较 `.max`。对次数和合计还可以[限定该组占总量的份额](#一组占总量的多少)。这些指标来自上一步，无需在 `--fields` 中声明。次数、合计和最大值的下界是有符号 64 位整数。平均值也可用[分数门槛](#用上次的平均值作门槛)。按明细计数时，条件必须允许在 500,000 行以内达标。[合并分段汇总](#合并分段汇总)时，次数来自每行携带的观测数。
 * `matched` 统计通过行筛选和指定键条件的记录，`groups` 统计最终达标的所有组，再按名额截取 `top`。Rust 的 `Program::counts` 一次扫描就能取得这两个计数。它和 `matched` 都按完整报告核对 8 KiB 上限，计入转义和大整数引号，无需保留输出缓冲区。只取 `--top-only` 无法判断还剩多少组。
-* 所有分组都要先通过数量和最终总和检查。单独计数或求和时，计划与报告用 `min_total` 保留组下界，行门槛仍记在 `at_least`。未设置组下界时省略 `min_total`。
+* 所有分组都受数量限制，求和时还要检查最终总和。单独计数或求和时，计划与报告用 `min_total` 保留组下界，行门槛仍记在 `at_least`。取最大值时用 `min_peak` 保留组下界。未设置的下界会省略。
 
 在[工具日志](examples/usage.jsonl)里，`test` 有三笔用量 0、5、−5。[净用量复核](examples/net-review.mica)在求和之后执行 `paid = jsonl.at_least(totals, .sum, 1)`，再等待回复。净额为零时 `matched` 是 3，`groups` 是 0，任务直接完成。把 −5 改成 −4 后，净额达到 1，任务才会等待。
 
@@ -315,7 +315,7 @@ DATA
 
 `z` 正好达标。`a` 的调用更多，交叉相乘却比上限多 1。用 `below` 时，两条都不合格，`groups` 为 0，`top` 为空，带等待的任务直接完成。若目标是[失败率最低](#按最低值排名)，用 `asc(.mean)` 排名。
 
-* 每个已计算的 `.count`、`.sum`、`.mean` 可设一个统一上限，可与下界并用。接受有符号 64 位整数或参数，平均值也接受 `ratio`。`count_if` 不能作均值分母。[组占总体的份额也可设上限](#按份额上限选择灰度组)。原始指标还可以[为每组单独设定上限](#每组有自己的上限)。[分段汇总](#合并分段汇总)时只在合并后设上限，以免提前漏掉有退款的组。
+* 每个已计算的 `.count`、`.sum`、`.max`、`.mean` 可设一个统一上限，可与下界并用。接受有符号 64 位整数或参数，平均值也接受 `ratio`。`count_if` 不能作均值分母。[组占总体的份额也可设上限](#按份额上限选择灰度组)。原始指标还可以[为每组单独设定上限](#每组有自己的上限)。[分段汇总](#合并分段汇总)时只在合并后设上限，以免提前漏掉有退款的组。
 * 用 `check`、`mica_check` 或完整报告核对 `max_count`、`max_sum`、`max_mean`。例如 `"max_sum":8192` 包含等号，`"max_sum":{"below":8192}` 不含等号。脚本自动使用 [`quote_wide`](#跨语言交付大整数)。Rust 用 `ReportSpec` 的三个同名字段读取 `GroupUpperBound::AtMost` 或 `Below`。以前用结构体字面量构造它的调用方需补上三个 `None`。
 
 ### 按多个字段分组
@@ -333,7 +333,7 @@ jsonl.at_least(.count, 2)' < examples/usage.jsonl
 
 如果要按工具核算跨阶段的净额，就只按 `.tool` 分组，否则调整无法抵扣原来的用量。如果配额按项目和工具共同分配，可用 `jsonl.sum_by([.project, .tool], .units, all)`。两本账的各项目总额和各工具总额可能完全相同，超额的组合却不同。
 
-* `count_by`、`sum_by` 和 `group_by` 都接受至少两个互不重复的字段组成的列表。各项可分别声明为文本或[整数](#按整数键分组)。同分时依次按各项升序排列，文本按 UTF-8 字节，整数按数值。
+* `count_by`、`sum_by`、`max_by` 和 `group_by` 都接受至少两个互不重复的字段组成的列表。各项可分别声明为文本或[整数](#按整数键分组)。同分时依次按各项升序排列，文本按 UTF-8 字节，整数按数值。
 * 计划和报告中的分组字段名，以及每项的 `key`，都按脚本顺序给出 JSON 数组。宿主应逐项核对。用逗号拼接会混淆 `["a,b","c"]` 和 `["a","b,c"]`。见 [JavaScript 查表](#在-javascript-中查找组合键)。单个文本字段仍写 `.tool`，在 JSON 中仍是字符串。
 * 只查一个已知组合时，先对每个字段用 `jsonl.equals` 筛选，再分组。`count_value` 和 `sum_value` 仍只接收单个文本键。
 
@@ -366,7 +366,7 @@ jsonl.at_least(.sum, 9)'
 [{"key":"css","count":2},{"key":"js","count":2}]
 ```
 
-`count_by`、`sum_by` 和 `group_by` 都可用 `with_ties(k)`。先筛选达标组，再取前 K 个位置，保留与第 K 组排名指标相同的所有组。若前两组并列第一，`with_ties(2)` 只返回这两组。达标组不足 K 时全部返回。
+`count_by`、`sum_by`、`max_by` 和 `group_by` 都可用 `with_ties(k)`。先筛选达标组，再取前 K 个位置，保留与第 K 组排名指标相同的所有组。若前两组并列第一，`with_ties(2)` 只返回这两组。达标组不足 K 时全部返回。
 
 * 只按合计排名时，同额就并列。用 [`[.sum, .count]`](#按两项排序) 时，合计和次数都相同才并列。用 [`separate`](#分别按次数和合计排名) 或 [`changes`](#同时找出增加和减少最多的组) 时，每份名单分别确定末位。并列组按键升序交付。
 * K 是 1–20 的整数，也可写 `with_ties($k)`。宿主需要允许结果超过 K 组，提交前核对 `check` 或 `mica_check` 的 `"limit":{"with_ties":1}`，完整报告也会保留该项。绑定 `$k` 只能改数字。名额固定时，用普通数字让键名决定同分组的去留，或[遇到跨名额并列时停止](#固定名额遇到并列时停止)。
@@ -388,7 +388,7 @@ jsonl.at_least(.sum, 9)'
 | 并列者都复核 | `with_ties(1)` | `lint` 和 `test` |
 | 名额固定，禁止拆开并列组 | `reject_split_ties(1)` | 停下，等宿主决定 |
 
-* `count_by`、`sum_by` 和 `group_by` 都接受 `reject_split_ties($k)`，K 是 1–20 的整数。合并所有输入、应用组门槛后，只有第 K 和第 K+1 名分数相等才报错。名额内的并列照常交付，达标组不足 K 个时全部交付。零组达标仍然正常完成。
+* `count_by`、`sum_by`、`max_by` 和 `group_by` 都接受 `reject_split_ties($k)`，K 是 1–20 的整数。合并所有输入、应用组门槛后，只有第 K 和第 K+1 名分数相等才报错。名额内的并列照常交付，达标组不足 K 个时全部交付。零组达标仍然正常完成。
 * 按两项排名时两项都相等才算并列。[平均值](#按平均值排名)和[占比](#按命中占比排名)按精确分数比较。用 `separate` 或 `changes` 时两份名单各有 K 个名额，任一份拆开并列组就停止整份报告。两份名单合起来可能超过 K 个对象。
 * 用 `check` 或 `mica_check` 核对 `"limit":{"reject_split_ties":1}`。Rust 对照 `GroupLimit::RejectSplitTies(1)`。`run`、`counts` 和 `matched` 遇到跨名额并列都会失败。用 `err.downcast_ref::<mica::SplitTie>()` 读取名额和排序字段。
 * 报错时，未用 `--session` 的单次 `run` 的标准输出为空，`submit` 不创建新任务，`batch` 逐项返回错误。宿主应保留待决状态，不能把错误当作无人达标。调整名额或新增排序条件前要重新核准规则。
@@ -406,11 +406,25 @@ jsonl.at_least(.sum, 1)' < examples/usage.jsonl
 [{"key":"lint","sum":9},{"key":"build","sum":8},{"key":"format, lint","sum":2}]
 ```
 
-只取前两名会遗漏最后一个工具 `format, lint`。只取前 20 名也可能遇到第 21 组。`count_by`、`sum_by` 和 `group_by` 的名额位置都接受不带引号的 `all`。排序和同分规则不变。名额参数 `$k` 仍只接受 1–20 的整数，宿主需单独核准交付完整名单。
+只取前两名会遗漏最后一个工具 `format, lint`。只取前 20 名也可能遇到第 21 组。`count_by`、`sum_by`、`max_by` 和 `group_by` 的名额位置都接受不带引号的 `all`。排序和同分规则不变。名额参数 `$k` 仍只接受 1–20 的整数，宿主需单独核准交付完整名单。
 
 * 用 `check` 或 `mica_check` 查看 `"limit":"all"`。完整摘要也带有这一项。单份名单的长度等于 `groups`。[增减排名](#同时找出增加和减少最多的组)的两份名单长度之和等于 `groups`。空榜时任务跳过等待，除非[总体均值有变化](#对照全部合格组)或[并集](#比较进入和退出名单的组)中的成员有变化。空输入仍然报错。
 * 仍然最多统计 2,048 个不同的键。摘要超过 8 KiB 时，`run` 不输出任何名单，即使用了 `--top-only`。持久化按[脚本声明的输出格式](#重启后保留大整数)计算摘要大小，默认使用普通 JSON 数字。超限的任务不会保存或进入等待。只在读取时给大整数加引号会增加传输字节。批量提交逐项检查回执。
 * 列全只覆盖收到的输入中通过行条件和组门槛的组。上游少发了记录仍需另行核对。只查一个已知键时，直接用 `count_value` 或 `sum_value`。只需达标组数时，取第一名并读 `groups` 即可。
+
+### 按组内最大值排名
+
+哪个工具的单笔扣费最高？[用量日志](examples/usage.jsonl)中，`test` 有三笔记录，分别是 0、5 和 −5。把后两笔改成 11 和 −11，次数、净额、均值都没变，但最大单笔已经超过了 `lint` 的 9。
+
+```sh
+./target/release/mica run --top-only -e 'jsonl.max_by(.tool, .units, 2)' < examples/usage.jsonl
+```
+
+原日志返回 `[{"key":"lint","max":9},{"key":"build","max":6}]`。只考虑扣费时，在分组前加 `jsonl.above(.units, 0)`。要找多轮测试中单次用时最长的三个用例，可用 `jsonl.max_by(.test, .elapsed_us, 3)`。判断优化是否让整轮更快，还需单独测量整轮实际用时。
+
+* `jsonl.max_by(stream, .key, .value, k)` 跨全部输入，取每个匹配键实际出现过的最大有符号 64 位整数。一组只有 −8 和 −3 时返回 −3。没有匹配记录的键不会出现。每项提供分组键和最大值，不标识原始行。按最大值降序、键升序排列，键类型、并列规则和名额选项与 `sum_by` 相同。
+* 分组后可对 `.max` 用 `at_least`、`above`、`at_most` 或 `below`，先筛组再截榜。`jsonl.above(.max, per_group(.cap))` 对照各组的上限，同一组的上限须一致。`jsonl.above(.max, same_metric($prior))` 要求完整的 `all`、`quote_wide` 格式的 `max_by` 报告，分组键、取值列和行筛选条件须相符，不能拿合计替代最大值。
+* 交给使用双精度浮点数的宿主时加 `jsonl.report("quote_wide")`，把宽整数按精确整数比较。交付前核对 `max_by`、`value`、可选的 `min_peak` 和 `max_peak` 以及名额。Rust 宿主若穷举匹配 `Metric` 或 `GroupField`，需补上 `Metric::Max { value, min_peak, max_peak }` 和 `GroupField::Max` 分支。
 
 ### 同一组的次数和合计
 
@@ -502,7 +516,7 @@ DATA
 
 * **输入约定**　宿主按完整分组键和账期附上独立核准的门槛。每行都须提供一次整数列，包括未命中的行。同一组的所有匹配行必须使用同一个门槛，即使来自不同文件、没有通过另一项组筛选或排在名单之外。把最后一行的预算改为 8 会报错，整份报告停止交付。不要把预算列加进分组键，否则同一工具会拆成两个组。
 * **均值和占比**　上次的合计和次数因组而异时，用 `jsonl.above(.mean, per_group(ratio(.old_sum, .old_count)))`。保留两列原值，按精确分数比较。分母可以是另一列、整数或参数，范围为 1 到 4,294,967,295。每组的分子、分母都必须分别一致。`indicator` 的占比以 0 到 1 表示。每组的百分数放在 `.target` 列时，用 `per_group(ratio(.target, 100))`。
-* **核准与交付**　`.count`、`.sum`、`.mean` 各可设一个统一下界、一个统一上限和一个分组基准。`check`、`mica_check` 和完整报告在 `per_group` 里列出指标、比较方式、列名和可选分母。Rust 核对 `ReportSpec.per_group`，无此条件时用 `&[]`。上榜项的 `thresholds` 保留实际门槛，计入 8 KiB 上限。带 `await` 的脚本只在有达标组时等待。
+* **核准与交付**　`.count`、`.sum`、`.max`、`.mean` 各可设一个统一下界、一个统一上限和一个分组基准。`check`、`mica_check` 和完整报告在 `per_group` 里列出指标、比较方式、列名和可选分母。Rust 核对 `ReportSpec.per_group`，无此条件时用 `&[]`。上榜项的 `thresholds` 保留实际门槛，计入 8 KiB 上限。带 `await` 的脚本只在有达标组时等待。
 * **转发**　[保留大整数](#重启后保留大整数)，包括输入中的门槛和基准合计。列值一致无法证明配额来源正确，也无法恢复已被舍入的输入。可合读明细时用 `--parts`。若已保存完整分段报告，可在[合并时按原始键对照基准](#合并后按原始键对照基准)。若宿主转发的是 JSONL，可自行核准并逐行补列，再用 `totals` 合并。宿主已有函数能在全部候选中精确比较时，直接调用即可。
 
 ### 每组有自己的上限
@@ -601,7 +615,7 @@ jsonl.above(.sum, per_group($budget))' < examples/usage.jsonl
 
 结果为 `[{"key":"build","sum":8,"thresholds":{"sum":7}}]`。配额表每个工具应有一行，所以先用 `require_unique` 防止重复累加。若按账号分组，两段都写 `.id:int`。保留原始字节或转发 `quote_wide` 值。JavaScript 的 `Number(key)` 会把 `9007199254740992` 和 `9007199254740993` 合成同一个键。
 
-* **基准**　用 `--arg` 或 MCP 的 `args` 传入完整 `summary`。`per_group($budget)` 也可写作 `per_group($budget: report)`。所有参数文本合计最多 4,096 个 UTF-8 字节。已保存的报告可[按回执绑定](#按回执绑定已保存的基准)。传入 `quote_wide`、`all`、单一排名的 `count_by`、`sum_by` 或 `group_by` 报告，须包含待比较的指标。基准可筛行，不能筛组、限单键或使用 `count_if`、`totals`。本期的条件计数不能与普通次数相比。过大的基准可沿用[逐行附列](#每组有自己的门槛)或宿主已有的精确函数。
+* **基准**　用 `--arg` 或 MCP 的 `args` 传入完整 `summary`。`per_group($budget)` 也可写作 `per_group($budget: report)`。所有参数文本合计最多 4,096 个 UTF-8 字节。已保存的报告可[按回执绑定](#按回执绑定已保存的基准)。传入 `quote_wide`、`all`、单一排名的 `count_by`、`sum_by`、`max_by` 或 `group_by` 报告，须包含待比较的指标。基准可筛行，不能筛组、限单键或使用 `count_if`、`totals`。本期的条件计数不能与普通次数相比。过大的基准可沿用[逐行附列](#每组有自己的门槛)或宿主已有的精确函数。
 * **核对**　分组列名、顺序、类型和匹配后的整套键都要相同。在任何组筛选和排名之前，缺组、多组、重键或不完整报告都会停止交付。新增或退出的账号需先由宿主确定处理规则。宿主还要核准来源、时间段、筛选条件和单位。
 * **比较**　`jsonl.above(.mean, per_group($previous))` 用同一组上期的原始合计和次数作精确比较。`indicator` 必须使用相同条件。上期已经达到 100% 的组不会增长，其他组仍可入选。多个指标可以共用一份基准。
 * **交付**　使用报告基准时，输出自动保留 `quote_wide`。在 `check --pin`、`mica_check` 或 Rust 的 `ReportSpec.per_group` 里核对 `reference.groups` 和 `reference.sha256`。内联时摘要覆盖等号后实际传入的报告字节，空白也算在内。把它与独立核准的副本比对。完整结果保留基准摘要、组数、可选的来源回执和上榜项的实际门槛。Rust 构造列门槛时用 `reference: None`、`prior: None`。
@@ -694,7 +708,7 @@ jsonl.above(.growth_rate, ratio(1, 2))' < examples/files-grown.jsonl
 
 结果为 `[{"key":"js","count":2,"sum":10240,"thresholds":{"sum":6144}}]`。
 
-* **比较范围**　`.sum` 和 `.mean` 要求相同的求和列，`indicator` 要求相同的命中条件。单独比较普通 `.count` 时，只要行筛选条件一致，就可以使用附带其他求和列的报告。普通 `totals` 输入缺少原始行的条件。要在合并时用 `same_metric($prior)`，请提供[已核准的生产程序与分段回执](#合并后按原始键对照基准)。
+* **比较范围**　`.sum` 和 `.mean` 要求相同的求和列，`.max` 要求两边都对同一列取最大值，`indicator` 要求相同的命中条件。单独比较普通 `.count` 时，只要行筛选条件一致，就可以使用附带其他求和列的报告。普通 `totals` 输入缺少原始行的条件。要在合并时用 `same_metric($prior)`，请提供[已核准的生产程序与分段回执](#合并后按原始键对照基准)。
 * **筛选条件**　两边需要相同的列、比较符、类型和绑定后的值。脚本中独立筛选条件的先后顺序可以不同。`> 12` 和 `>= 13` 按不同规则处理。若有意把用量与配额相比，或两期在脚本中按不同日期筛行，用 `per_group($prior)` 并自行核准差异。两期明细齐备时可以[一次扫描比较两期明细](#一次扫描比较两期明细)。
 * **交付**　在 `check --pin`、`mica_check` 或完整报告的对应 `per_group` 项里核对 `reference.same_metric` 为 `true`，Rust 用 `GroupReference.same_metric`。转发 `quote_wide` 编号时保留精确值。若两边都误选同一项目，条件仍相同。宿主还须独立核对项目、来源、期间、单位、输入约束和[核准的请求编号](#提交前记录请求编号)。
 
@@ -1701,7 +1715,7 @@ Rust 的 `ReportSpec.group_by` 和 `group_types` 分别列出字段名和类型�
 
 `Metric::Count` 按行计数。`limit` 用 `GroupLimit::Top(k)` 表示数字名额，指定键时为 `Top(1)`。`GroupLimit::WithTies(k)` [保留末位并列组](#保留末位并列组)，`GroupLimit::RejectSplitTies(k)` [在并列跨过名额时停止](#固定名额遇到并列时停止)，`GroupLimit::All` 要求[列全达标组](#交付所有达标组)。`select` 和 CI 脚本返回 `None`。在[原始清单](examples/files.jsonl)上，按扩展名求和取前三和取前四的报告逐字节相同。新增第四种符合条件的扩展名后，取前四的规则才会多交出一项。
 
-通过 CLI 或 MCP 提交前，用 `mica check` 或 `mica_check` 核对同一份脚本的行筛选条件、分组键、求和列 `value` 或 [`indicator` 条件](#按命中占比排名)、组门槛、`limit` 和 `wait`。单项报告检查 `count_by` 或 `sum_by` 及 `min_total`。同时计数与求和时检查 `group_by`、`rank_by` 和可选的 `count_if`、`min_count`、`min_sum`、`min_mean`、`min_growth_rate` 和 `require_sum`。Rust 的 `Metric::CountAndSum` 包含求和列、[排名优先级](#按两项排序)、计数条件和各项下界，此时 `min_total` 为 `None`。在 `ReportSpec.require_sum` 核对合计范围，在 `ReportSpec.per_group` 核对[每组的门槛列](#每组有自己的门槛)。`match_conditions()` 说明输入约束和哪些行计入 `matched`，用 `report_spec()` 检查 `count_if` 或 `Metric::Indicator` 中的条件。
+通过 CLI 或 MCP 提交前，用 `mica check` 或 `mica_check` 核对同一份脚本的行筛选条件、分组键、取值列 `value` 或 [`indicator` 条件](#按命中占比排名)、组门槛、`limit` 和 `wait`。单独计数或求和时检查 `count_by` 或 `sum_by` 及 `min_total`。取最大值时检查 `max_by`、`min_peak` 和 `max_peak`。同时计数与求和时检查 `group_by`、`rank_by` 和可选的 `count_if`、`min_count`、`min_sum`、`min_mean`、`min_growth_rate` 和 `require_sum`。Rust 的 `Metric::CountAndSum` 包含求和列、[排名优先级](#按两项排序)、计数条件和各项下界，此时 `min_total` 为 `None`。在 `ReportSpec.require_sum` 核对合计范围，在 `ReportSpec.per_group` 核对[每组的门槛列](#每组有自己的门槛)。`match_conditions()` 说明输入约束和哪些行计入 `matched`，用 `report_spec()` 检查 `count_if` 或 `Metric::Indicator` 中的条件。
 
 使用数字名额时，运行后要用完整摘要确认 `groups` 是否等于每份名单的长度。检查 `top`，或在[分别排名](#分别按次数和合计排名)时检查 `top.count` 和 `top.sum`。`--top-only` 缺少组数。若任务始终是按同一列筛选、求和取前三，可直接用[已有函数](examples/sum_three.py)。
 
@@ -2609,7 +2623,7 @@ account = confirmed_items(reply, job, receipt)[0]["key"]
 
 这份答复为 `"[2]"`，取回的账号为 `"9007199254740992"`。在 [Node](examples/review.mjs) 中用 `reviewByKeys(approved, job, [{account: 9007199254740992n}])`。在 [Rust](src/request.rs) 中用 `let (answer, digest) = approved.review_by_keys(&job, &[json!({"account": 9007199254740992_i64})])?;`。把 `answer` 和 `digest` 原样传给 `resolve` 的答复及 `--review-sha256`。三种宿主都在本地查找，仍用位置答复和原有的 `job:` 复核。
 
-* **字段**　每个对象恰好包含报告中 `count_by`、`sum_by` 或 `group_by` 声明的所有分组字段。字段顺序任意。对于 `[.team,.tool]`，`{"tool":"b,c","team":"a"}` 只匹配 `["a","b,c"]`，不会选中 `["a,b","c"]`。合并分段后按最终报告的字段名选择。可以[保留原分组字段](#保留原分组字段)。按 `key` 或 `key1`、`key2` 等位置字段选择前，先核对[上游字段顺序](#检查分段汇总的交接)。
+* **字段**　每个对象恰好包含报告中 `count_by`、`sum_by`、`max_by` 或 `group_by` 声明的所有分组字段。字段顺序任意。对于 `[.team,.tool]`，`{"tool":"b,c","team":"a"}` 只匹配 `["a","b,c"]`，不会选中 `["a,b","c"]`。合并分段后按最终报告的字段名选择。可以[保留原分组字段](#保留原分组字段)。按 `key` 或 `key1`、`key2` 等位置字段选择前，先核对[上游字段顺序](#检查分段汇总的交接)。
 * **类型**　文本保留原样。指定整数键时用有符号 64 位范围内的整数。Node 接受安全整数和 `BigInt`，大整数从原始十进制文本直接构造 `BigInt`。`quote_wide` 的数字字符串只在解读报告中声明为整数的列时自动转换。查找函数无法恢复已舍入的账号。
 * **完整选择**　目标按集合处理，答复按名单顺序排列。找不到任一项、键重复、字段或类型不符都会停止。空数组仍需满足[选择限制](#限制最终选中的条目)。原件要保留到[核对确认回执](#用确认回执省去再次读取)或读回完成任务。若已选定名单位置，直接用位置更简单。
 
@@ -3545,9 +3559,9 @@ MICA
 sh scripts/verify.sh source
 ```
 
-日常检查只加载一次[文档回归](tests/readme.py)。每个 `--next` 开始下一组 unittest 检查，保留各组结果和计时。某组失败就停止后续分组。宿主按原题顺序核对结果。各个独立的答题检查进程分别使用临时目录。Python 逐字节核对 30 对长短计划，Mica 复核编号、题目唯一性和每类脚本节省的字节数。另用 Python 独立答案核对 91 组输入。字节差额不能推算模型费用。
+日常检查只加载一次[文档回归](tests/readme.py)。每个 `--next` 开始下一组 unittest 检查，保留各组结果和计时。某组失败就停止后续分组。宿主按原题顺序核对结果。每份回答使用独立的临时目录。Python 逐字节核对 30 对长短计划，Mica 复核编号、题目唯一性和每类脚本节省的字节数。另用 Python 独立答案核对 91 组输入。字节差额不能推算模型费用。
 
-[计划对照](tests/readme.py)用 `check --scripts`。[固定对照](examples/contrasts.py)、短写、成对答案和排名上限用 [`run --scripts`](#一次核对和运行多份脚本) 分别取结果。给提交的答案评分时仍逐份运行。使用 Python 3.12 或更高版本时，可在日常命令前设置 `MICA_TEST_DURATIONS=1`，让 `unittest` 逐项列出每组用时。
+[计划对照](tests/readme.py)用 `check --scripts`。[固定对照](examples/contrasts.py)、短写、成对答案和排名上限用 [`run --scripts`](#一次核对和运行多份脚本) 分别取结果。[答题检查器](examples/check_answer.py)核准每份练习答案后，用 `run --inputs` 一次处理它的多份样例，文档回归另选样例逐份运行对照。19 个命令示例中，每个测试内相同的选项和退出码组合首次通过独立进程，重复时复用同一个 Python 入口，输入和输出各自独立。设置 `MICA_TEST_SERIAL=1` 时，19 个示例全部使用独立命令。使用 Python 3.12 或更高版本时，可在日常命令前设置 `MICA_TEST_DURATIONS=1`，让 `unittest` 逐项列出每组用时。
 
 [完整题面](examples/question.py)和[短题面](examples/brief.py)在同一解释器内走各自的命令行参数解析，逐字节检查全部 40 份输出。每种选项组合另起一次进程复核。设 `MICA_TEST_SERIAL=1` 时还会用独立命令核对全部 40 份。
 

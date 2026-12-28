@@ -215,6 +215,12 @@ pub struct SelectionSpec<'a> {
 pub enum Metric<'a> {
     Count,
     Sum(&'a str),
+    /// Largest signed observation in each matching group.
+    Max {
+        value: &'a str,
+        min_peak: Option<GroupBound<i64>>,
+        max_peak: Option<GroupUpperBound<i64>>,
+    },
     CountAndSum {
         value: &'a str,
         /// One ranking, a tie-break order, or independent count and sum rankings.
@@ -283,7 +289,7 @@ pub struct ReportSpec<'a> {
     /// Upper share limits use the same totals over all current groups.
     pub max_count_share: Option<GroupUpperBound<MeanBound>>,
     pub max_sum_share: Option<GroupUpperBound<MeanBound>>,
-    /// Lower bound for a single measure. Joint bounds are in [Metric].
+    /// Lower bound for count or sum alone. Peak and joint bounds are in [Metric].
     pub min_total: Option<GroupBound<i64>>,
     /// Upper bounds filter completed groups before the ranking cutoff.
     pub max_count: Option<GroupUpperBound<i64>>,
@@ -571,6 +577,13 @@ impl Program {
                         min_sum: *min_sum,
                         min_mean: *min_mean,
                     },
+                },
+                plan::Aggregate::Max {
+                    value, min_peak, ..
+                } => Metric::Max {
+                    value,
+                    min_peak: *min_peak,
+                    max_peak: columns.bounds().max_peak,
                 },
                 _ => value.map_or(Metric::Count, Metric::Sum),
             },
@@ -7999,6 +8012,114 @@ jsonl.equals(.project, $project)"#;
         // No earlier success or failure may leave identifiers in a later scan.
         assert_eq!(web.matched(&rows[..])?, 2);
         assert_eq!(select.run_with_integers(&rows[..], QuoteWide)?, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn maximum_of_observed_values() -> Result<()> {
+        use serde_json::{json, Value};
+        assert_eq!(
+            serde_json::from_value::<GroupField>(json!("max"))?,
+            GroupField::Max
+        );
+        let source = "jsonl.equals(.state,\"ok\")\njsonl.max_by(.id:int,.n,all)";
+        let a = br#"{"state":"ok","id":9,"n":-9}
+{"state":"ok","id":12,"n":-9223372036854775808}
+{"state":"ok","id":10,"n":-3}
+{"state":"ok","id":2,"n":9223372036854775807}"#;
+        let b = br#"{"state":"ok","id":2,"n":9223372036854775807}
+{"state":"ok","id":9,"n":-3}
+{"state":"no","id":10,"n":8}"#;
+        let run = |p: &Program, parts: [&[u8]; 2]| -> Result<Value> {
+            Ok(serde_json::from_slice(&p.run_parts(
+                parts.map(InputPart::new),
+                JsonIntegers::Numbers,
+            )?)?)
+        };
+        let p = Program::compile(source)?;
+        let out = run(&p, [a, b])?;
+        assert_eq!(out, run(&p, [b, a])?);
+        assert_eq!(out["matched"], 6);
+        assert_eq!(
+            out["top"],
+            json!([
+                {"key":2,"max":i64::MAX},{"key":9,"max":-3},{"key":10,"max":-3},{"key":12,"max":i64::MIN}
+            ])
+        );
+        let skipped = br#"{"state":"no","id":9,"n":100}"#;
+        assert_eq!(run(&p, [skipped, skipped])?["top"], json!([]));
+        assert!(p.run(br#"{"state":"no","id":9}"#.as_slice()).is_err());
+        let range = format!("{source}\njsonl.above(.max,$min)\njsonl.at_most(.max,$cap)");
+        let t = Template::compile(&range.replace("all)", "with_ties(1))"))?;
+        assert!(t.bind(&["min=-3", "cap=-3"]).is_err());
+        let bound = t.bind(&["min=-4", "cap=-3"])?;
+        assert_eq!(
+            bound.report_spec().unwrap().metric,
+            Metric::Max {
+                value: "n",
+                min_peak: Some(GroupBound::Above(-4)),
+                max_peak: Some(GroupUpperBound::AtMost(-3)),
+            }
+        );
+        assert_eq!(
+            run(&bound, [a, b])?["top"],
+            json!([{"key":9,"max":-3},{"key":10,"max":-3}])
+        );
+        let reject = Program::compile(&source.replace("all)", "reject_split_ties(2))"))?;
+        let err = run(&reject, [a, b]).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<SplitTie>().unwrap().primary,
+            GroupField::Max
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn compare_group_maxima_before_cutoff() -> Result<()> {
+        use serde_json::{json, Value};
+        let data = br#"{"k":"a","p":1,"n":9,"cap":10}
+{"k":"a","p":1,"n":-9,"cap":10}
+{"k":"a","p":2,"n":9,"cap":10}
+{"k":"b","p":1,"n":-3,"cap":-2}
+{"k":"b","p":2,"n":-2,"cap":-2}
+{"k":"b","p":2,"n":-8,"cap":-2}"#;
+        let source = "jsonl.equals(.p,2)\njsonl.max_by(.k,.n,1)";
+        let prior = "jsonl.above(.max,same_metric(.p==1))";
+        let compare = Program::compile(&format!("{source}\n{prior}"))?;
+        let result: Value = serde_json::from_slice(&compare.run(data.as_slice())?)?;
+        assert_eq!(
+            result["top"],
+            json!([{"key":"b","max":-2,"thresholds":{"max":-3}}])
+        );
+        assert_eq!(result["prior_matched"], 3);
+        let missing = format!(
+            "{}\n{}",
+            std::str::from_utf8(data)?,
+            r#"{"k":"c","p":2,"n":-100}"#
+        );
+        assert!(compare.run(missing.as_bytes()).is_err());
+        let limited = Program::compile(&format!("{source}\njsonl.below(.max,per_group(.cap))"))?;
+        let out: Value = serde_json::from_slice(&limited.run(data.as_slice())?)?;
+        assert_eq!(
+            out["top"],
+            json!([{"key":"a","max":9,"thresholds":{"max":10}}])
+        );
+        for step in [
+            "jsonl.at_least(.sum,1)",
+            "jsonl.require_range(.sum,0,10)",
+            "jsonl.at_least(share(.max),1)",
+            "jsonl.require_range(top(.max),0,10)",
+            "jsonl.above(.max,9223372036854775807)",
+            "jsonl.below(.max,-9223372036854775808)",
+            "jsonl.above(.max,same_metric(.p==1))\njsonl.at_least(.prior_count,1)",
+        ] {
+            assert!(
+                Program::compile(&format!("{source}\n{step}")).is_err(),
+                "{step}"
+            );
+        }
+        assert!(Program::compile("jsonl.sum_by(.k,.n,1)\njsonl.at_least(.max,0)").is_err());
+        assert!(Program::compile("jsonl.group_by(.k,.n,.max,1)").is_err());
         Ok(())
     }
 

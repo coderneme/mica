@@ -134,7 +134,7 @@ def review_job_reply(row, answer):
 
 
 def _key_columns(summary):
-    layouts = [summary[k] for k in ("sum_by", "count_by", "group_by") if k in summary]
+    layouts = [summary[k] for k in ("sum_by", "count_by", "max_by", "group_by") if k in summary]
     if len(layouts) != 1:
         raise ValueError("expected one grouping")
     layout, = layouts

@@ -187,6 +187,7 @@ impl<'a> Fields<'a> {
             }
             Aggregate::Count { .. } => GroupOrder::One(GroupField::Count),
             Aggregate::Sum { .. } => GroupOrder::One(GroupField::Sum),
+            Aggregate::Max { .. } => GroupOrder::One(GroupField::Max),
         };
         let required = RequiredRows::new(&cols.filters, |field, slot| match field.kind {
             Kind::Int => numbers.require(field, slot),
@@ -211,6 +212,13 @@ impl<'a> Fields<'a> {
         };
 
         (fields, order)
+    }
+
+    fn value_role(&self) -> &'static str {
+        match self.thresholds.cols.aggregate {
+            Aggregate::Max { .. } => "max",
+            _ => "sum",
+        }
     }
 }
 
@@ -316,7 +324,10 @@ impl<'de> Visitor<'de> for &mut Fields<'_> {
                     }
                 }
                 if addend && amount.replace(n).is_some() {
-                    return Err(M::Error::custom("duplicate sum field"));
+                    return Err(M::Error::custom(format_args!(
+                        "duplicate {} field",
+                        self.value_role()
+                    )));
                 }
                 continue;
             }
@@ -359,10 +370,21 @@ impl<'de> Visitor<'de> for &mut Fields<'_> {
         self.numbers.finish::<M::Error>()?;
         self.targets.finish::<M::Error>()?;
         let amount = match self.value {
-            Some(field) => amount.ok_or_else(|| missing("sum", field))?,
+            Some(field) => amount.ok_or_else(|| missing(self.value_role(), field))?,
             None => 1,
         };
         Ok((key, population, amount, contribution))
+    }
+}
+
+// Only observed groups are emitted. Starting at zero would invent a
+// larger observation for a group of refunds, including a lone i64::MIN.
+#[derive(Clone, Copy)]
+struct Peak(i64);
+
+impl Default for Peak {
+    fn default() -> Self {
+        Self(i64::MIN)
     }
 }
 
@@ -418,6 +440,7 @@ fn checked_sum(sum: i128, cols: &Columns) -> Result<i64> {
 enum Total {
     Count { count: u32 },
     Sum { sum: i64 },
+    Max { max: i64 },
     Both { count: u32, sum: i64 },
 }
 
@@ -438,6 +461,10 @@ impl Total {
             (Self::Sum { sum }, Aggregate::Sum { filter, .. }) => {
                 filter.min_total.is_none_or(|min| min.matches(sum))
                     && bounds.max_sum.is_none_or(|max| max.matches(sum))
+            }
+            (Self::Max { max }, Aggregate::Max { min_peak, .. }) => {
+                min_peak.is_none_or(|min| min.matches(max))
+                    && bounds.max_peak.is_none_or(|cap| cap.matches(max))
             }
             (
                 Self::Both { count, sum },
@@ -469,6 +496,7 @@ impl Total {
                 (i64::from(count), 1)
             }
             (Self::Sum { sum } | Self::Both { sum, .. }, GroupField::Sum) => (sum, 1),
+            (Self::Max { max }, GroupField::Max) => (max, 1),
             (Self::Both { count, sum }, GroupField::Mean) => (sum, count),
             _ => unreachable!("checked ranking uses a measure present in the group"),
         }
@@ -492,7 +520,7 @@ impl Thresholds<'_> {
         if self.cols.bounds().min_prior_count.is_some() {
             self.prior_count = Some(match total {
                 Total::Count { count } | Total::Both { count, .. } => count,
-                Total::Sum { .. } => unreachable!("checked prior count source"),
+                Total::Sum { .. } | Total::Max { .. } => unreachable!("checked prior count source"),
             });
         }
         for (i, rule) in self.cols.per_group.iter().enumerate() {
@@ -1554,6 +1582,14 @@ pub(super) fn summarize(
                     sum: checked_sum(n, cols)?,
                 })
             },
+        ),
+        Aggregate::Max { .. } => reduce(
+            reader,
+            cols,
+            plan,
+            out,
+            |peak: &mut Peak, value, _| peak.0 = peak.0.max(value),
+            |Peak(max)| Ok(Total::Max { max }),
         ),
         Aggregate::Group { measures, .. } => {
             let finish = |count, sum| {

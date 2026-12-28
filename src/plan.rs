@@ -595,6 +595,8 @@ fn add<T>(items: &mut Vec<Condition<T>>, test: Condition<T>, op: &str, n: usize)
 pub enum GroupField {
     Count,
     Sum,
+    /// Largest observed value. Not a rank field of a count-and-sum report.
+    Max,
     /// Sum divided by the number of matching rows, compared exactly.
     Mean,
 }
@@ -604,6 +606,7 @@ impl GroupField {
         match self {
             Self::Count => ".count",
             Self::Sum => ".sum",
+            Self::Max => ".max",
             Self::Mean => ".mean",
         }
     }
@@ -1047,6 +1050,10 @@ impl GroupOrder {
     fn check_single(self, message: &'static str) -> Result<()> {
         let (a, b) = self.sort_fields().context(message)?;
         ensure!(
+            a.field() != GroupField::Max && b.is_none_or(|f| f.field() != GroupField::Max),
+            "group_by does not supply .max"
+        );
+        ensure!(
             b.is_none_or(|f| f.field() != a.field()),
             "duplicate reference ranking field"
         );
@@ -1207,6 +1214,12 @@ pub enum Aggregate {
         #[serde(flatten)]
         filter: SingleFilter,
     },
+    Max {
+        max_by: GroupColumns,
+        value: Box<str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        min_peak: Option<GroupBound<i64>>,
+    },
     Group {
         group_by: GroupColumns,
         #[serde(flatten)]
@@ -1226,6 +1239,7 @@ impl Aggregate {
         match self {
             Self::Count { count_by, .. } => (count_by, None),
             Self::Sum { sum_by, value, .. } => (sum_by, Some(value)),
+            Self::Max { max_by, value, .. } => (max_by, Some(value)),
             Self::Group {
                 group_by, measures, ..
             } => (
@@ -1263,14 +1277,16 @@ impl Aggregate {
     pub fn single_filter(&self) -> Option<&SingleFilter> {
         match self {
             Self::Count { filter, .. } | Self::Sum { filter, .. } => Some(filter),
-            Self::Group { .. } => None,
+            Self::Group { .. } | Self::Max { .. } => None,
         }
     }
 
     fn set_key(&mut self, key: Box<str>) {
         match self {
             Self::Count { filter, .. } | Self::Sum { filter, .. } => filter.only_key = Some(key),
-            Self::Group { .. } => unreachable!("only count_value and sum_value select a key"),
+            Self::Group { .. } | Self::Max { .. } => {
+                unreachable!("only count_value and sum_value select a key")
+            }
         }
     }
 }
@@ -1299,6 +1315,8 @@ pub(crate) struct ComparisonBounds {
     pub max_count: Option<GroupUpperBound<i64>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_sum: Option<GroupUpperBound<i64>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_peak: Option<GroupUpperBound<i64>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_mean: Option<GroupUpperBound<MeanBound>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -1343,7 +1361,10 @@ impl ComparisonBounds {
     }
 
     pub(crate) fn has_maxima(&self) -> bool {
-        self.max_count.is_some() || self.max_sum.is_some() || self.max_mean.is_some()
+        self.max_count.is_some()
+            || self.max_sum.is_some()
+            || self.max_peak.is_some()
+            || self.max_mean.is_some()
     }
 }
 
@@ -2206,8 +2227,9 @@ impl Columns {
             } => match field {
                 GroupField::Count => min_count,
                 GroupField::Sum => min_sum,
-                GroupField::Mean => unreachable!("means have a separate exact bound"),
+                GroupField::Mean | GroupField::Max => unreachable!("not a count or sum"),
             },
+            Aggregate::Max { min_peak, .. } => min_peak,
             Aggregate::Count { filter, .. } | Aggregate::Sum { filter, .. } => {
                 &mut filter.min_total
             }
@@ -2260,7 +2282,7 @@ impl Columns {
                 );
             };
             ensure!(
-                col.text == ".sum" && !matches!(self.aggregate, Aggregate::Count { .. }),
+                col.text == ".sum" && matches!(self.aggregate, Aggregate::Sum { .. } | Aggregate::Group { .. }),
                 "line {}, argument {first}: check .sum on every group, or use top(...) or selected(...) for a count, sum, share or combined mean", col.line
             );
             ensure!(
@@ -2275,7 +2297,7 @@ impl Columns {
                     ..
                 } => min_count.is_some() || min_sum.is_some() || min_mean.is_some(),
                 Aggregate::Sum { filter, .. } => filter.min_total.is_some(),
-                Aggregate::Count { .. } => unreachable!(),
+                Aggregate::Count { .. } | Aggregate::Max { .. } => unreachable!(),
             };
             ensure!(
                 !filtered && self.per_group.is_empty() && self.comparison.is_none(),
@@ -2293,6 +2315,7 @@ impl Columns {
         let expected = match self.aggregate {
             Aggregate::Count { .. } => ".count",
             Aggregate::Sum { .. } => ".sum",
+            Aggregate::Max { .. } => ".max",
             Aggregate::Group { .. } if matches!(order, Some(GroupOrder::GrowthRate(_))) => {
                 ".count, .sum, .mean, .excess or .growth_rate"
             }
@@ -2356,9 +2379,14 @@ impl Columns {
                 .check_measures(Some(params))
                 .map_err(|e| anyhow::anyhow!("line {n}: {e}"));
         }
+        let computed = if col.text == ".max" && matches!(self.aggregate, Aggregate::Max { .. }) {
+            Some(GroupField::Max)
+        } else {
+            GroupField::parse(col.text)
+        };
         ensure!(
-            !upper || GroupField::parse(col.text).is_some(),
-            "line {n}, argument {first}: {op} needs a computed .count, .sum, .mean or share"
+            !upper || computed.is_some(),
+            "line {n}, argument {first}: {op} needs a computed .count, .sum, .mean, .max or share"
         );
         if col.text == ".prior_count" {
             ensure!(
@@ -2402,9 +2430,10 @@ impl Columns {
             *slot = Some(GroupBound::new(op == "jsonl.above", minimum));
             return Ok(());
         }
-        let field = match (&self.aggregate, GroupField::parse(col.text)) {
+        let field = match (&self.aggregate, computed) {
             (Aggregate::Count { .. }, Some(GroupField::Count)) => GroupField::Count,
             (Aggregate::Sum { .. }, Some(GroupField::Sum)) => GroupField::Sum,
+            (Aggregate::Max { .. }, Some(GroupField::Max)) => GroupField::Max,
             (_, Some(GroupField::Mean)) if self.aggregate.count_if().is_some() => {
                 bail!("line {n}, argument {first}: {MEAN_WITH_COUNT_IF}")
             }
@@ -2485,7 +2514,8 @@ impl Columns {
         } else {
             ensure!(
                 minimum.matches(i64::MAX),
-                ".sum cannot exceed the signed 64-bit maximum"
+                "{} cannot exceed the signed 64-bit maximum",
+                field.name()
             );
         }
         Ok(())
@@ -2765,6 +2795,15 @@ impl Predicates {
                     value: fields
                         .get(*value, second, "value to sum", Kind::Int)?
                         .into_boxed_str(),
+                },
+                *last,
+                second + 1,
+            ),
+            ("jsonl.max_by", [col, value, last]) => (
+                Aggregate::Max {
+                    max_by: key(col)?,
+                    value: fields.get(*value, second, "value to maximize", Kind::Int)?.into_boxed_str(),
+                    min_peak: None,
                 },
                 *last,
                 second + 1,
@@ -3131,7 +3170,7 @@ fn pipeline(source: &str, lookup: Lookup<'_>, params: &mut Parameters) -> Result
                 }));
             }
         }
-        bail!("missing jsonl.count_by, jsonl.count_value, jsonl.sum_by, jsonl.sum_value, jsonl.group_by or jsonl.select");
+        bail!("missing jsonl.count_by, jsonl.count_value, jsonl.sum_by, jsonl.sum_value, jsonl.max_by, jsonl.group_by or jsonl.select");
     }
     let first = 2; // Argument 1 is the named stream.
     let mut names = Vec::new();

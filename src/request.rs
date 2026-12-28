@@ -845,6 +845,11 @@ await llm.analyze("positions")"#;
         }
         check(job.clone(), "reply", json!("text"));
         check(job.clone(), "sum_by", json!("team"));
+        check(job.clone(), "max_by", json!("team"));
+        let mut peaks = job.clone();
+        peaks["summary"].as_object_mut().unwrap().remove("count_by");
+        peaks["summary"]["max_by"] = json!(["team", "tool"]);
+        assert_eq!(t.review_by_keys(&peaks, &keys)?.0, "[2]");
         check(
             job.clone(),
             "top",
