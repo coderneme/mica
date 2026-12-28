@@ -119,6 +119,7 @@ fn tools_for_review<'a>(source: &str, open: impl FnOnce() -> &'a [u8]) -> Result
         metric: Metric::Sum("units"),
         require_sum: None,
         require_groups: None,
+        group_keys_sha256: None,
         require_top: &[],
         require_pairs: BTreeMap::new(),
         pair_before_filter: false,

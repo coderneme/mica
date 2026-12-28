@@ -302,6 +302,7 @@ fn check_rule(rule: &Map<String, Value>, receiver: &Columns, keys: &[Selected]) 
                     | "require_ranges"
                     | "require_sum"
                     | "require_groups"
+                    | "group_keys_sha256"
                     | "equals"
                     | "equals_int"
                     | "above"
@@ -414,6 +415,26 @@ impl Saved {
             count == u64::from(self.matched),
             "partial counts disagree with matched rows"
         );
+        if let Some(expected) = self.rule.get("group_keys_sha256") {
+            // The receiver may use positional aliases. Recheck the inventory
+            // with the producer's field names before forwarding any rows.
+            let source = reference::decode_columns(
+                self.rule
+                    .get("group_by")
+                    .context("missing partial group_by")?,
+            )?;
+            let encoded = seen
+                .into_iter()
+                .map(|key| stream::reference_key(key, &source))
+                .collect::<Result<Vec<_>>>()?;
+            stream::check_group_keys(
+                &GroupColumns::indexed(source),
+                encoded.iter().map(String::as_str),
+                expected
+                    .as_str()
+                    .context("invalid partial group keys SHA-256")?,
+            )?;
+        }
         writeln!(out, "[\"rows\",{}]", self.groups)?;
         Ok(())
     }

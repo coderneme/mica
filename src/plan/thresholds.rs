@@ -308,6 +308,7 @@ impl Columns {
             max_peak: None,
             max_mean: None,
             require_groups: None,
+            group_keys_sha256: None,
             require_top: Vec::new(),
             require_selected: Vec::new(),
         };

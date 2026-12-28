@@ -409,6 +409,33 @@ With four slots the list includes all four tools. Set `slots=3` and the command 
 * This counts qualifying keys. A two-list `separate` report counts each eligible key once. For `changes`, it counts keys with a nonzero change across both directions, including with `"union"`. For full coverage of two lists, consider [`all`](#return-every-qualifying-group). To check **which** records arrived, use an [approved inventory](#check-an-approved-inventory). Two different key sets can have the same size.
 * `check`, `mica_check` and full reports carry `require_groups` with `min` and `max`. The program uses `quote_wide`. A violation stops delivery even with `--top-only`, before saving a job or requesting a reply. In Rust inspect `ReportSpec.require_groups`. Add `require_groups: None` to existing struct literals when no such check is expected.
 
+### Check which groups qualify
+
+A reviewer has approved exactly `build`, `lint` and `test` for follow-up and wants to see the two largest totals. Count positive charges and keep tools with at least four units. In [usage.jsonl](examples/usage.jsonl), swap the 5 units on `test` with the 2 units on `format, lint`. Even the full report for a two-place ranking stays byte-for-byte identical. The third qualifying tool has changed.
+
+```sh
+keys=$(python3 - <<'PY'
+import hashlib, json
+
+approved = ["build", "lint", "test"]
+rows = [(json.dumps({"tool": k}, sort_keys=True, ensure_ascii=False,
+                    separators=(",", ":")) + "\n").encode("utf-8") for k in approved]
+print(hashlib.sha256(b"".join(sorted(rows))).hexdigest())
+PY
+)
+./target/release/mica run --top-only --arg "keys=$keys" -e '
+jsonl.at_least(.units, 1)
+jsonl.sum_by(.tool, .units, 2)
+jsonl.at_least(.sum, 4)
+jsonl.require_group_keys($keys)' < examples/usage.jsonl
+```
+
+The original prints `[{"key":"build","sum":10},{"key":"lint","sum":9}]`. The swap now stops delivery before a waiting job can be created. Use this check when you know the **exact set** independently. An extra key or a missing key fails the check. If any subset is acceptable, [request all groups](#return-every-qualifying-group) and check membership in the host.
+
+* Put `jsonl.require_group_keys` after the last group filter. It checks the distinct keys counted by [`groups`](#check-the-number-of-qualifying-groups) across all input parts before the cutoff. `separate` counts each key once. `changes` includes only keys with a nonzero change, in either direction. The digest binds membership. To verify scores, ranking order or the bytes of the input, check those separately.
+* Use the [inventory encoding](#check-an-approved-inventory) with one object per approved key, including all grouping fields sorted by name. For `[.team,.id:int]` use e.g. `{"id":9007199254740993,"team":"a,b"}` and a newline. Use exact decimal integers even on `quote_wide` inputs. Sort lines as UTF-8 bytes. The empty set hashes zero bytes. For partials use each script's own field names and check each segment separately from the merged result.
+* Supply a quoted SHA-256 or a text parameter. `check`, `mica_check` and full summaries include `group_keys_sha256`. This check uses `quote_wide`. Rust hosts can inspect `ReportSpec.group_keys_sha256` and add `group_keys_sha256: None` to older literals. Mica encodes and sorts the qualifying keys only when asked. With [short session replies](#keep-the-group-count-with-a-short-ranking), keep the approved program digest in the host.
+
 ### Return every qualifying group
 
 To review every tool with positive net usage, replace the numeric limit with `all`. Sum charges and refunds first, then apply the minimum.
@@ -1705,6 +1732,7 @@ let approved = ReportSpec {
     metric: Metric::Sum("units"),
     require_sum: None,
     require_groups: None,
+    group_keys_sha256: None,
     require_top: &[],
     require_pairs: BTreeMap::new(),
     pair_before_filter: false,

@@ -268,6 +268,8 @@ pub struct ReportSpec<'a> {
     pub require_sum: Option<IntegerBounds>,
     /// Qualifying keys after group filters, before tie handling and truncation.
     pub require_groups: Option<IntegerBounds>,
+    /// Expected inventory of distinct qualifying keys before the cutoff.
+    pub group_keys_sha256: Option<&'a InputSha256>,
     /// Ranges checked on the delivered list after ties and deduplication.
     pub require_top: &'a [TopRange],
     /// If nonempty, each checked identity must occur once per period in the same group.
@@ -592,6 +594,7 @@ impl Program {
             min_total: columns.aggregate.single_filter().and_then(|f| f.min_total),
             require_sum: columns.require_sum.as_deref().copied(),
             require_groups: columns.bounds().require_groups,
+            group_keys_sha256: columns.bounds().group_keys_sha256.as_ref(),
             require_top: &columns.bounds().require_top,
             per_group: &columns.per_group,
             min_prior_count: columns.bounds().min_prior_count,
@@ -6738,6 +6741,14 @@ jsonl.at_least(.count,2)"#;
         assert_eq!(merge(src, &first, &last)?["top"], json!([]));
         assert_eq!(merge(src, &first, &empty)?["groups"], 1);
         assert_eq!(merge(src, &empty, &empty)?["groups"], 0);
+        let pin = InputSha256::of(b"{\"k\":\"cart\"}\n");
+        let mut checked = first.clone();
+        checked["group_keys_sha256"] = json!(pin);
+        assert_eq!(merge(src, &checked, &checked)?["groups"], 1);
+        let mut renamed = checked.clone();
+        renamed["top"][0]["key"] = json!("cart2");
+        let error = merge(src, &checked, &renamed).unwrap_err();
+        assert!(format!("{error:#}").contains("qualifying group keys"));
         for bad in [
             src.replace(".key,", ".key:int,"),
             src.replace("ratio(7,10)", "70"),
@@ -8809,6 +8820,116 @@ jsonl.count_by([.stage, .tool], all)"#,
             raw.counts(br#"{"k":"x","groups":3000}"#.as_slice())?.groups,
             1
         );
+        Ok(())
+    }
+
+    #[test]
+    fn approved_group_keys_before_cutoff() -> Result<()> {
+        use serde_json::{json, Value};
+        let unguarded = "jsonl.at_least(.units,1)\njsonl.sum_by(.tool,.units,2)\njsonl.at_least(.sum,4)\njsonl.require_range(.groups,3,3)";
+        let src = format!("{unguarded}\njsonl.require_group_keys($expected:text)");
+        let plan = Template::compile(&src)?;
+        let approved =
+            InputSha256::of(b"{\"tool\":\"build\"}\n{\"tool\":\"lint\"}\n{\"tool\":\"test\"}\n");
+        let alternate = InputSha256::of(
+            b"{\"tool\":\"build\"}\n{\"tool\":\"format, lint\"}\n{\"tool\":\"lint\"}\n",
+        );
+        let data = include_str!("../examples/usage.jsonl");
+        let swapped = data.replace(r#""units":2,"#, r#""units":5,"#).replace(
+            r#""units":5,"duration_ms":40"#,
+            r#""units":2,"duration_ms":40"#,
+        );
+        let base = Program::compile(unguarded)?;
+        assert_eq!(base.run(data.as_bytes())?, base.run(swapped.as_bytes())?);
+        assert!(base.report_spec().unwrap().group_keys_sha256.is_none());
+        let rule = plan.bind(&[&format!("expected={approved}")])?;
+        assert_eq!(
+            rule.report_spec().unwrap().group_keys_sha256,
+            Some(&approved)
+        );
+        let result: Value = serde_json::from_slice(&rule.run(data.as_bytes())?)?;
+        assert_eq!(result["group_keys_sha256"], json!(approved));
+        assert_eq!(result["groups"], 3);
+        assert_eq!(
+            result["top"],
+            json!([{"key":"build","sum":10},{"key":"lint","sum":9}])
+        );
+        for error in [
+            rule.run(swapped.as_bytes()).unwrap_err(),
+            rule.counts(swapped.as_bytes()).unwrap_err(),
+            rule.matched(swapped.as_bytes()).unwrap_err(),
+        ] {
+            assert!(format!("{error:#}").contains("qualifying group keys"));
+        }
+        let other = plan.bind(&[&format!("expected={alternate}")])?;
+        assert_eq!(other.counts(swapped.as_bytes())?.groups, 3);
+        assert!(other.run(data.as_bytes()).is_err());
+        // A group may span files. Only its finished total determines membership.
+        let (first, rest) = data.split_once('\n').unwrap();
+        let merged = rule.run_parts(
+            [rest.as_bytes(), first.as_bytes()].map(InputPart::new),
+            JsonIntegers::Numbers,
+        )?;
+        assert_eq!(
+            serde_json::from_slice::<Value>(&merged)?["top"],
+            result["top"]
+        );
+        let mut changed = swapped.splitn(2, '\n');
+        assert!(rule
+            .run_parts(
+                changed.by_ref().map(|s| InputPart::new(s.as_bytes())),
+                JsonIntegers::Numbers
+            )
+            .is_err());
+        assert!(plan.bind(&["expected=bad"]).is_err());
+        for invalid in [
+            "jsonl.require_group_keys($keys)\njsonl.count_by(.k,1)",
+            "jsonl.count_by(.k,1)\njsonl.require_group_keys()",
+            "jsonl.count_by(.k,1)\njsonl.require_group_keys(.k)",
+            "jsonl.count_by(.k,1)\njsonl.require_group_keys($keys:int)",
+            "jsonl.count_by(.k,1)\njsonl.require_group_keys($keys)\njsonl.require_group_keys($keys)",
+            "jsonl.count_by(.k,1)\njsonl.require_group_keys($keys)\njsonl.above(.count,1)",
+        ] {
+            assert!(Template::compile(invalid).is_err(), "{invalid}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn group_inventory_uses_typed_names() -> Result<()> {
+        let data = br#"{"z":"9","account":9007199254740993,"v":3}
+{"z":"a,b","account":-2,"v":4}
+{"z":"9","account":9007199254740993,"v":1}"#;
+        let expected = InputSha256::of(
+            b"{\"account\":-2,\"z\":\"a,b\"}\n{\"account\":9007199254740993,\"z\":\"9\"}\n",
+        );
+        for key in ["[.z,.account:int]", "[.account:int,.z]"] {
+            let src = format!("r = jsonl.read(run)\ng = jsonl.group_by(r,{key},.v,separate,1)\nh = jsonl.require_group_keys(g,\"{expected}\")\nreturn report(run,h)");
+            let rule = Program::compile(&src)?;
+            assert_eq!(rule.counts(data.as_slice())?.groups, 2);
+            let quoted = String::from_utf8(rule.run(data.as_slice())?)?;
+            assert!(quoted.contains("\"9007199254740993\""));
+            let renamed =
+                Program::compile(&src.replace(".z,", ".label,").replace(".z]", ".label]"))?;
+            let input = std::str::from_utf8(data)?.replace("\"z\"", "\"label\"");
+            assert!(renamed.run(input.as_bytes()).is_err());
+        }
+        let empty = InputSha256::of(b"");
+        let rule = Program::compile(&format!(
+            "jsonl.count_by(.z,1)\njsonl.above(.count,3)\njsonl.require_group_keys(\"{empty}\")"
+        ))?;
+        assert_eq!(rule.counts(data.as_slice())?.groups, 0);
+        // An input inventory checks raw keys, even those omitted by the filter.
+        let raw = b"{\"z\":\"c\"}\n{\"z\":\"a\"}\n";
+        let inputs = InputSha256::of(b"{\"z\":\"a\"}\n{\"z\":\"c\"}\n");
+        let one = InputSha256::of(b"{\"z\":\"a\"}\n");
+        let template = Template::compile("jsonl.require_unique(.z:text,inventory($raw))\njsonl.equals(.z,\"a\")\njsonl.count_by(.z,1)\njsonl.require_group_keys($eligible)")?;
+        let bind = |all, eligible| {
+            template.bind(&[&format!("raw={all}"), &format!("eligible={eligible}")])
+        };
+        assert_eq!(bind(&inputs, &one)?.counts(raw.as_slice())?.groups, 1);
+        assert!(bind(&inputs, &inputs)?.run(raw.as_slice()).is_err());
+        assert!(bind(&one, &one)?.run(raw.as_slice()).is_err());
         Ok(())
     }
 

@@ -454,6 +454,7 @@ pub struct RequiredSelection {
 enum DigestTarget {
     Selection,
     Inventory,
+    GroupKeys,
 }
 
 impl DigestTarget {
@@ -461,6 +462,7 @@ impl DigestTarget {
         let name = match self {
             Self::Selection => "selection",
             Self::Inventory => "inventory",
+            Self::GroupKeys => "qualifying group keys",
         };
         value.parse().map_err(|error: &str| {
             anyhow::anyhow!("line {line}, argument {position}: {name} SHA-256: {error}")
@@ -1104,6 +1106,24 @@ pub struct GroupIndex {
 }
 
 impl GroupColumns {
+    // Reuse one field order for parsing rows and writing named inventories.
+    // Source declarations and decoded partial layouts validate duplicates.
+    fn indexed(mut columns: Vec<Selected>) -> Self {
+        if columns.len() == 1 {
+            return Self::Single(columns.pop().unwrap());
+        }
+        let mut by_name = (0..columns.len()).collect::<Vec<_>>();
+        by_name.sort_unstable_by(|&a, &b| columns[a].field.cmp(&columns[b].field));
+        Self::Many(Arc::new(GroupIndex { columns, by_name }))
+    }
+
+    pub(crate) fn by_name(&self) -> &[usize] {
+        match self {
+            Self::Single(_) => &[0],
+            Self::Many(index) => &index.by_name,
+        }
+    }
+
     pub fn columns(&self) -> &[Selected] {
         match self {
             Self::Single(column) => std::slice::from_ref(column),
@@ -1336,6 +1356,8 @@ pub(crate) struct ComparisonBounds {
     pub max_mean: Option<GroupUpperBound<MeanBound>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub require_groups: Option<IntegerBounds>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group_keys_sha256: Option<crate::InputSha256>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub require_top: Vec<TopRange>,
     #[serde(
@@ -1811,20 +1833,16 @@ impl Fields<'_> {
             columns.len() > 1,
             "line {n}, argument {position}: use .name for a single grouping field"
         );
-        let mut by_name = (0..columns.len()).collect::<Vec<_>>();
-        by_name.sort_unstable_by(|&a, &b| columns[a].field.cmp(&columns[b].field));
-        for pair in by_name.windows(2) {
-            let name = &columns[pair[0]].field;
-            if name == &columns[pair[1]].field {
+        let group = GroupColumns::indexed(columns);
+        for pair in group.by_name().windows(2) {
+            let name = &group.columns()[pair[0]].field;
+            if name == &group.columns()[pair[1]].field {
                 let later = pair[0].max(pair[1]);
                 let n = list.fields().nth(later).map_or(n, |arg| arg.line);
                 bail!("line {n}, argument {position}: duplicate grouping field .{name}");
             }
         }
-        Ok(GroupColumns::Many(Arc::new(GroupIndex {
-            columns,
-            by_name,
-        })))
+        Ok(group)
     }
 
     // A selector is fixed at compile time. Parameter contents are always
@@ -2264,8 +2282,20 @@ impl Columns {
         lookup: Lookup<'_>,
         params: &mut Parameters,
     ) -> Result<()> {
-        // Assert the same pre-cutoff count exposed as summary.groups.
-        // This never filters out a departing group, even for a union.
+        // Both assertions cover the keys counted by summary.groups. Neither
+        // can filter out a departing key, even for a two-period union.
+        if op == "jsonl.require_group_keys" {
+            let [digest] = args else {
+                bail!("line {n}: jsonl.require_group_keys needs one SHA-256");
+            };
+            ensure!(
+                self.bounds().group_keys_sha256.is_none(),
+                "line {n}: duplicate jsonl.require_group_keys"
+            );
+            let expected = DigestTarget::GroupKeys.operand(*digest, first, params)?;
+            self.comparison.get_or_insert_default().group_keys_sha256 = Some(expected);
+            return Ok(());
+        }
         if let ("jsonl.require_range", [col, min, max]) = (op, args) {
             if col.text == ".groups" {
                 ensure!(
@@ -2307,9 +2337,10 @@ impl Columns {
         }
         ensure!(
             self.bounds().require_groups.is_none()
+                && self.bounds().group_keys_sha256.is_none()
                 && self.bounds().require_top.is_empty()
                 && self.bounds().require_selected.is_empty(),
-            "line {n}: group filters must precede jsonl.require_range on the final ranking"
+            "line {n}: group filters must precede jsonl.require_range or jsonl.require_group_keys on the final ranking"
         );
         if op == "jsonl.require_range" {
             let [col, min, max] = args else {
@@ -2626,7 +2657,10 @@ impl Predicates {
         params: &mut Parameters,
     ) -> Result<Option<(Columns, GroupLimit)>> {
         ensure!(
-            !matches!(op, "jsonl.at_most" | "jsonl.below"),
+            !matches!(
+                op,
+                "jsonl.at_most" | "jsonl.below" | "jsonl.require_group_keys"
+            ),
             "line {n}: {op} needs a completed group, apply it after aggregation"
         );
         let fields = Fields {
@@ -3193,6 +3227,7 @@ fn pipeline(source: &str, lookup: Lookup<'_>, params: &mut Parameters) -> Result
                                 | "jsonl.at_most"
                                 | "jsonl.below"
                                 | "jsonl.require_range"
+                                | "jsonl.require_group_keys"
                         ),
                         "line {next}: statement after aggregation"
                     );
@@ -3329,6 +3364,7 @@ fn pipeline(source: &str, lookup: Lookup<'_>, params: &mut Parameters) -> Result
                 | "jsonl.above"
                 | "jsonl.at_most"
                 | "jsonl.below"
+                | "jsonl.require_group_keys"
                 | "jsonl.require_range",
                 [input, rest @ ..],
             ) if src == input.text => {

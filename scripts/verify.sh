@@ -108,6 +108,7 @@ case "$mode" in
             tests::inventory_of_typed_identities tests::check_inventory_contract \
             tests::maximum_of_observed_values tests::compare_group_maxima_before_cutoff \
             tests::require_groups_before_the_cutoff tests::group_count_range_contracts \
+            tests::approved_group_keys_before_cutoff tests::group_inventory_uses_typed_names \
             plan::tests::ranking_lists_have_two_distinct_measures tests::rank_ties_before_truncation tests::separate_rankings_share_checked_groups \
             tests::group_upper_bounds_before_ranking tests::check_upper_bounds_when_binding \
             tests::ascending_rankings_keep_exact_scores_and_key_order \
@@ -235,6 +236,7 @@ if [ "$extended" = false ]; then
         Acceptance.test_mcp_tools_and_invalid_source Acceptance.test_peak_summary Acceptance.test_failure_rate \
         Acceptance.test_inline_inputs Acceptance.test_script_list_handoff Acceptance.test_manifest_ownership \
         Acceptance.test_ranking_session Acceptance.test_group_count_before_wait \
+        Acceptance.test_group_keys_before_wait \
         Acceptance.test_forward_report_bytes \
         Acceptance.test_manifest_all_or_nothing Acceptance.test_parts_rank_globally Acceptance.test_approved_parts_list \
         Acceptance.test_parts_verified_before_delivery Acceptance.test_run_stdout Acceptance.test_run_requires_local_result \

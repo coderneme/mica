@@ -119,6 +119,9 @@ const checks = {
   partial_node_reader(payload) {
     const [pin, jobs] = payload
     const input = partialInput(pin, jobs)
+    const swapped = JSON.parse(JSON.stringify(jobs))
+    swapped[0].summary.top[0].key = "9007199254740994"
+    assert.throws(() => partialInput(pin, swapped), /qualifying group keys/)
     for (const range of [{min:1,max:1}, {min:2,max:2049}, null, [2,2]]) {
       const [p, parts] = JSON.parse(JSON.stringify([pin, jobs]))
       p.plan.require_groups = range

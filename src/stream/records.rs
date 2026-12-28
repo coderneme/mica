@@ -1828,6 +1828,9 @@ fn reduce<T: Default + Copy>(
         _ => None,
     };
     let mut groups = 0;
+    let rules = cols.bounds();
+    // Borrow keys from the group table only when the host needs an inventory.
+    let mut qualifying = rules.group_keys_sha256.as_ref().map(|_| Vec::new());
     let totals = fixed.iter().map(|(key, &n)| (key, n, None)).chain(
         variable
             .iter()
@@ -1876,15 +1879,20 @@ fn reduce<T: Default + Copy>(
         };
         if rankings.offer(item, cols, limit) {
             groups += 1;
+            if let Some(keys) = &mut qualifying {
+                keys.push(key.as_str());
+            }
         }
     }
     let change_counts = match &rankings {
         Rankings::Changes { counts, .. } => Some(*counts),
         _ => None,
     };
-    let rules = cols.bounds();
     if let Some(bounds) = rules.require_groups {
         bounds.check_groups(groups)?;
+    }
+    if let (Some(expected), Some(keys)) = (&rules.group_keys_sha256, qualifying) {
+        keys::check_group_keys(cols.aggregate.fields().0, keys, expected.as_str())?;
     }
     let top = rankings.finish(limit, groups)?;
     let mut top_totals = None;

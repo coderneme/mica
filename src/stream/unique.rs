@@ -17,6 +17,19 @@ fn key<'a>(bytes: &'a [u8], offsets: &[u32], n: u32) -> &'a [u8] {
     &bytes[offsets[i - 1] as usize..offsets[i] as usize]
 }
 
+// Input identities and qualifying groups use the same canonical JSONL.
+// Sort slot numbers only. Each line already includes its trailing LF.
+pub(super) fn inventory_matches(bytes: &[u8], offsets: &[u32], expected: &str) -> Result<bool> {
+    let line = |&n: &u32| key(bytes, offsets, n);
+    let mut order: Vec<u32> = (1..=u32::try_from(offsets.len() - 1)?).collect();
+    order.sort_unstable_by(|a, b| line(a).cmp(line(b)));
+    let mut hash = Sha256::new();
+    for n in &order {
+        hash.update(line(n));
+    }
+    Ok(format!("{:x}", hash.finalize()) == expected)
+}
+
 pub(super) struct Unique {
     parts: Vec<Vec<u8>>,
     bytes: Vec<u8>,
@@ -137,15 +150,8 @@ impl Unique {
         // the canonical lines directly from the combined, scan-local index.
         drop(self.seen);
         drop(self.parts);
-        let line = |&n: &u32| key(&self.bytes, &self.offsets, n);
-        let mut order: Vec<u32> = (1..=u32::try_from(self.offsets.len() - 1)?).collect();
-        order.sort_unstable_by(|a, b| line(a).cmp(line(b)));
-        let mut hash = Sha256::new();
-        for n in &order {
-            hash.update(line(n));
-        }
         ensure!(
-            format!("{:x}", hash.finalize()) == inventory.expected.as_str(),
+            inventory_matches(&self.bytes, &self.offsets, inventory.expected.as_str())?,
             "jsonl.require_unique: inventory SHA-256 mismatch"
         );
         Ok(())

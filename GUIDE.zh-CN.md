@@ -409,6 +409,33 @@ jsonl.require_range(.groups, 1, $slots)' < examples/usage.jsonl
 * 这里统计达标键的数量。`separate` 的两份名单共用一批达标键，每个键只算一次。`changes` 只数两边有非零变化的键，使用 `"union"` 时也一样。要把两份名单列全，可用 [`all`](#交付所有达标组)。不同的键集可以有相同的大小，要核对**具体有哪些记录**，请用[预先批准的标识清单](#核对预先批准的标识清单)。
 * `check`、`mica_check` 和完整报告在 `require_groups` 中列出 `min` 和 `max`。程序采用 `quote_wide`。不满足约束时，即使用 `--top-only` 也会停止交付，不保存任务或请求回复。Rust 宿主检查 `ReportSpec.require_groups`。原先用结构体字面量构造预期的代码，若无需这项检查，请补上 `require_groups: None`。
 
+### 核对哪些组达标
+
+宿主已核准 `build`、`lint`、`test` 三组跟进，只想先看用量最高的两组。只计正用量，合计至少 4 个单位才达标。把[用量日志](examples/usage.jsonl)中 `test` 的 5 和 `format, lint` 的 2 调换，取前两名时连完整报告都逐字节相同，达标的第三组却变了。
+
+```sh
+keys=$(python3 - <<'PY'
+import hashlib, json
+
+approved = ["build", "lint", "test"]
+rows = [(json.dumps({"tool": k}, sort_keys=True, ensure_ascii=False,
+                    separators=(",", ":")) + "\n").encode("utf-8") for k in approved]
+print(hashlib.sha256(b"".join(sorted(rows))).hexdigest())
+PY
+)
+./target/release/mica run --top-only --arg "keys=$keys" -e '
+jsonl.at_least(.units, 1)
+jsonl.sum_by(.tool, .units, 2)
+jsonl.at_least(.sum, 4)
+jsonl.require_group_keys($keys)' < examples/usage.jsonl
+```
+
+原始输入输出 `[{"key":"build","sum":10},{"key":"lint","sum":9}]`。调换用量后会在创建等待任务之前停止交付。适用于宿主事先独立确定了**确切名单**的情况，多一组或少一组都会报错。如果允许核准清单的任意子集，可[交付所有达标组](#交付所有达标组)，由宿主逐项核对。
+
+* 把 `jsonl.require_group_keys` 放在最后一道组筛选之后。它合并全部输入，在截榜前核对 [`groups`](#检查达标组数) 统计的所有达标键。`separate` 同一个键只记一次，`changes` 包括两个方向所有非零变化的键。摘要约束名单成员，分数、排名顺序和原始输入字节仍须另行核对。
+* 按[标识清单的编码规则](#核对预先批准的标识清单)，每个获准键写一个对象，全部分组字段按字段名排序。例如 `[.team,.id:int]` 的一行可写成 `{"id":9007199254740993,"team":"a,b"}` 加换行。即使用 `quote_wide` 读取，清单中的整数也要写成精确的十进制数字。按整行 UTF-8 字节排序。空清单对空字节串求摘要。合并分段时，分别按生产和接收脚本各自的字段名核准单段和合并结果。
+* 参数可用引号括起的 SHA-256 或文本参数。`check`、`mica_check` 和完整报告列出 `group_keys_sha256`。启用后采用 `quote_wide`。Rust 宿主查看 `ReportSpec.group_keys_sha256`，原结构体字面量补 `group_keys_sha256: None`。仅启用时才为核对名单编码达标键并排序。使用[会话短榜](#在会话中保留排名和组数)时，宿主应保留已核准的程序摘要。
+
 ### 交付所有达标组
 
 如果宿主要逐一复核净用量为正的工具，用 `all` 替代数字名额。先把退款算入净额，再筛选达标组。
@@ -1705,6 +1732,7 @@ let approved = ReportSpec {
     metric: Metric::Sum("units"),
     require_sum: None,
     require_groups: None,
+    group_keys_sha256: None,
     require_top: &[],
     require_pairs: BTreeMap::new(),
     pair_before_filter: false,

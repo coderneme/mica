@@ -38,6 +38,7 @@ Leave off `--top-only` for the full report. It tells you how many rows matched a
 | --- | --- |
 | A number for a decision | [Check whether a slow call also incurred a charge](examples/paid-check.mica) with `Program::matched` |
 | Number of qualifying groups | [Filter group totals](GUIDE.md#which-groups-qualify-for-review) and read `groups` or use Rust's `Program::counts` |
+| Same group count, different keys | [Check the approved set](GUIDE.md#check-which-groups-qualify) after filtering, including keys below the cutoff |
 | Totals by account or build number | [Group by integer keys](GUIDE.md#group-by-integer-keys) to preserve adjacent wide IDs and break ties by numeric value |
 | Net usage per project and tool | [Group by multiple fields](GUIDE.md#group-by-multiple-fields) and check each component of the key |
 | Every qualifying group | Use [`all`](GUIDE.md#return-every-qualifying-group) to require the complete list. An oversized report fails before delivery |

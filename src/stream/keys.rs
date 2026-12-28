@@ -1,6 +1,6 @@
 //! Group components stay typed until the table lookup. The table owns one
 //! string per distinct group. Its byte order is also the tie-break order.
-use crate::plan::{valid_key, Kind, Selected};
+use crate::plan::{valid_key, GroupColumns, Kind, Selected};
 use anyhow::{ensure, Context};
 use serde::{Serialize, Serializer};
 use serde_json::Value;
@@ -115,6 +115,40 @@ impl Serialize for Component<'_> {
             serializer.serialize_str(self.0)
         }
     }
+}
+
+// Keys enter this check once per qualifying group, independent of the order
+// of the input, the hash table, the ranking and the declared tuple layout.
+// Use the original field names and exact decimal integers, even for a
+// quote_wide report. Field names are checked ASCII identifiers.
+pub(crate) fn check_group_keys<'a>(
+    group: &GroupColumns,
+    keys: impl IntoIterator<Item = &'a str>,
+    expected: &str,
+) -> anyhow::Result<()> {
+    use serde::ser::SerializeMap;
+    let fields = group.columns();
+    let mut bytes = Vec::new();
+    let mut offsets = vec![0];
+    let mut parts = SmallVec::<[&str; 3]>::new();
+    for key in keys {
+        parts.clear();
+        parts.extend(key.split(SEPARATOR));
+        ensure!(parts.len() == fields.len(), "wrong group key width");
+        let mut writer = serde_json::Serializer::new(&mut bytes);
+        let mut row = writer.serialize_map(Some(fields.len()))?;
+        for &i in group.by_name() {
+            row.serialize_entry(&fields[i].field, &Component(parts[i]))?;
+        }
+        row.end()?;
+        bytes.push(b'\n');
+        offsets.push(u32::try_from(bytes.len())?);
+    }
+    ensure!(
+        super::unique::inventory_matches(&bytes, &offsets, expected)?,
+        "jsonl.require_group_keys: qualifying group keys SHA-256 mismatch before the cutoff"
+    );
+    Ok(())
 }
 
 // Decode only delivered keys. The caller's integer formatter also applies

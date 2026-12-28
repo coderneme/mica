@@ -3,6 +3,7 @@
 // Use full jobs from submit or show. With --from-requests the producer
 // approval is pair.from_partials. Check the consumer pin again before submit.
 import { isDeepStrictEqual } from "node:util";
+import { createHash } from "node:crypto";
 
 function exactInteger(value) {
   if (Number.isSafeInteger(value)) return true;
@@ -13,7 +14,7 @@ function exactInteger(value) {
 
 // Resolve positions once from the approved schema. A quoted integer and
 // a text label can have exactly the same JSON representation.
-function keyLayout(group, target) {
+function keyLayout(group, target, checkKeys) {
   const tuple = Array.isArray(group);
   if (tuple && group.length < 2) throw new Error("invalid grouping");
   const source = tuple ? group : [group];
@@ -32,14 +33,15 @@ function keyLayout(group, target) {
     if (name === "sum" || name === "count" || (aliases.includes(name) && name !== aliases[i])) {
       throw new Error("conflicting partial key, use positional names");
     }
-    return {name, numeric: kind === "int"};
+    return {field, name, numeric: kind === "int"};
   });
   if (target !== undefined && !original) {
     const layout = source.map((col, i) =>
       typeof col === "string" ? aliases[i] : {field: aliases[i], kind: col.kind});
     if (!isDeepStrictEqual(target, tuple ? layout : layout[0])) throw new Error("different partial keys");
   }
-  return key => {
+  const ordered = checkKeys && [...columns].sort((a, b) => a.field < b.field ? -1 : a.field > b.field ? 1 : 0);
+  return (key, inventory) => {
     const values = tuple ? key : [key];
     if (!Array.isArray(values) || values.length !== columns.length) throw new Error("invalid key width");
     const row = Object.create(null);
@@ -49,6 +51,13 @@ function keyLayout(group, target) {
         throw new Error("invalid key component");
       }
       row[name] = values[i];
+    }
+    if (inventory) {
+      // Use the producer's names even for positional forwarding. Decimal
+      // integer tokens are already checked. Never pass a wide ID to Number.
+      const members = ordered.map(({field, name, numeric}) =>
+        JSON.stringify(field) + ":" + (numeric ? String(row[name]) : JSON.stringify(row[name])));
+      inventory.push(Buffer.from("{" + members.join(",") + "}\n"));
     }
     return row;
   };
@@ -80,7 +89,8 @@ function append(lines, approval, jobs, pair) {
     throw new Error("expected one complete ranking with original observation counts");
   }
 
-  const keyFields = keyLayout(rule.group_by, pair === undefined ? undefined : pair.consumer?.plan?.group_by ?? null);
+  const checkKeys = Object.hasOwn(rule, "group_keys_sha256");
+  const keyFields = keyLayout(rule.group_by, pair === undefined ? undefined : pair.consumer?.plan?.group_by ?? null, checkKeys);
   const filtered = ["at_least", "above", "equals", "equals_int", "compare_int"].some(k => k in rule);
   const byId = new Map(jobs.map(job => [job.id, job]));
   if (!Array.isArray(requests) || !requests.length || byId.size !== jobs.length) {
@@ -108,9 +118,10 @@ function append(lines, approval, jobs, pair) {
       throw new Error("unexpected report or incomplete ranking");
     }
     const seen = new Set();
+    const inventory = checkKeys ? [] : null;
     let observations = 0;
     for (const {key, sum, count} of top) {
-      const fields = keyFields(key);
+      const fields = keyFields(key, inventory);
       // Equal arrays are distinct JS objects. Joining with commas loses boundaries.
       const identity = Array.isArray(key) ? JSON.stringify(key) : key;
       if (seen.has(identity) ||
@@ -125,6 +136,11 @@ function append(lines, approval, jobs, pair) {
       lines.push(JSON.stringify(fields));
     }
     if (observations !== matched) throw new Error("partial counts do not cover the matches");
+    if (inventory) {
+      const hash = createHash("sha256");
+      for (const line of inventory.sort(Buffer.compare)) hash.update(line);
+      if (hash.digest("hex") !== rule.group_keys_sha256) throw new Error("unexpected qualifying group keys");
+    }
   }
   if (byId.size) throw new Error("unexpected job");
 }

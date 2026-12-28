@@ -251,6 +251,8 @@ struct Report<'a> {
     limit: String,
     #[serde(default, deserialize_with = "present")]
     require_groups: Option<Named<IntegerBounds>>,
+    #[serde(default, deserialize_with = "present")]
+    group_keys_sha256: Option<String>,
     top: Vec<Named<Item>>,
     output_integers: JsonIntegers,
     input_bytes: u64,
@@ -502,6 +504,9 @@ impl Report<'_> {
             !has_count || counts == u64::from(self.matched),
             "reference counts disagree with matched rows"
         );
+        if let Some(expected) = self.group_keys_sha256 {
+            crate::stream::check_group_keys(group, values.keys().map(String::as_str), &expected)?;
+        }
         Ok(GroupReference {
             sha256: arg.sha256(raw),
             receipt: arg.receipt().cloned().map(Box::new),

@@ -22,6 +22,14 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from replay import MCP, frame
 
 
+def group_keys_sha256(*keys):
+    """Hash the host's independent list of named, typed groups."""
+    from hashlib import sha256
+    lines = [(json.dumps(key, sort_keys=True, ensure_ascii=False, separators=(",", ":"))+"\n").encode()
+             for key in keys]
+    return sha256(b"".join(sorted(lines))).hexdigest()
+
+
 def through_binary64(data):
     # Model a forwarding host that round-trips every JSON number through binary64.
     values = (json.loads(r, parse_int=lambda n: int(float(n))) for r in data.splitlines())
@@ -2590,7 +2598,9 @@ return report(run, review, reply)"""
             return b"".join((json.dumps(dict(account=k, units=v))+"\n").encode()
                             for k, v in [(a, a), (b, n)])
 
+        keys = group_keys_sha256(dict(account=a), dict(account=b))
         base = ('jsonl.max_by(.account:int,.units,all)\njsonl.require_range(.groups,2,2)\n'
+                f'jsonl.require_group_keys("{keys}")\n'
                 'jsonl.report("quote_wide")')
         previous = run(base, events(a))
         rule = """r = jsonl.read(run)
@@ -2615,6 +2625,8 @@ return report(run,larger,answer)"""
                       dict(previous, require_sum=dict(min=0, max=10)),
                       dict(previous, require_groups=dict(min=0, max=1)),
                       dict(previous, require_groups=[2, 2]),
+                      dict(previous, group_keys_sha256="0"*64),
+                      dict(previous, top=[dict(one, key=str(b+1)), two]),
                       dict(previous, top=[dict(one, max=a), two]),
                       dict(previous, top=[dict(one, sum=str(a)), two]),
                       dict(previous, top=[one]), dict(previous, limit=2)]:
@@ -4267,17 +4279,27 @@ await llm.analyze("positions")"""
             parts.append(raw)
             (self.inputs/name).write_bytes(raw)
             jobs.append(dict(id=f"part{i}", input=name, input_sha256=sha256(raw).hexdigest()))
+        keys = group_keys_sha256(dict(team="a,b", tool="c", id=q),
+                                 dict(team="a", tool="b,c", id=q),
+                                 dict(team="a,b", tool="c", id=q+1))
         writer = ('jsonl.group_by([.team,.tool,.id:int],.units,[.count,.sum],all)\n'
+                  f'jsonl.require_group_keys("{keys}")\n'
                   'jsonl.report("quote_wide")')
         reader = """r = jsonl.read(run,"quote_wide","counted")
 g = jsonl.group_by(r,[.key1,.key2,.key3:int],totals(.sum,.count),.sum,all)
 over = jsonl.at_least(g,.sum,$min)
-reply = await llm.analyze(over)
-return report(run,over,reply,"quote_wide")"""
+checked = jsonl.require_group_keys(over,$eligible)
+reply = await llm.analyze(checked)
+return report(run,checked,reply,"quote_wide")"""
         m = MCP(self.args)
         self.addCleanup(m.close)
+        eligible = {10: group_keys_sha256(),
+                    8: group_keys_sha256(dict(key1="a", key2="b,c", key3=q),
+                                         dict(key1="a,b", key2="c", key3=q+1))}
+
         def check(n, script=reader, **extra):
-            return m.tool("check", script=script, args=[f"min={n}"], from_partials=dict(script=writer),
+            return m.tool("check", script=script, args=[f"min={n}", "eligible="+eligible[n]],
+                          from_partials=dict(script=writer),
                           pin=True, **extra)
         with self.assertRaisesRegex(ValueError, "partial key in order"):
             check(10, reader.replace(".key1,.key2", ".key2,.key1"))
@@ -4305,7 +4327,10 @@ return report(run,over,reply,"quote_wide")"""
             previous = consumer["program_sha256"]
             retry = m.tool("submit", **job, request=ref["request"], program_sha256=previous)
             self.assertEqual(retry, dict(saved, created=False))
-            source = writer.replace("[.count,.sum]", ".sum").replace("jsonl.report", f"jsonl.at_least(.sum,{floor})\njsonl.report")
+            self.assertEqual(saved["summary"]["group_keys_sha256"], eligible[floor])
+            # The direct comparison uses all original rows and no segment contract.
+            source = ('jsonl.group_by([.team,.tool,.id:int],.units,.sum,all)\n'
+                      f'jsonl.at_least(.sum,{floor})\njsonl.report("quote_wide")')
             direct = json.loads(sp.check_output([*self.args, "run", "-e", source], input=b"".join(parts)))
             self.assertEqual(saved["summary"]["top"],direct["top"])
         self.assertEqual(saved["summary"]["top"],[
@@ -4331,7 +4356,9 @@ return report(run,over,reply,"quote_wide")"""
             jobs.append(dict(id=f"charges{i}", input=file, input_sha256=sha256(data).hexdigest()))
         m = MCP(self.args)
         self.addCleanup(m.close)
+        keys = group_keys_sha256(dict(account=q), dict(account=q+1))
         source = ('jsonl.group_by(.account: int,.units,.sum,all)\n'
+                  f'jsonl.require_group_keys("{keys}")\n'
                   'jsonl.require_range(.groups,2,2)\njsonl.report("quote_wide")')
         pin = m.tool("check", script=source, pin=True, requests=jobs)
         batch = [dict(job, request=receipt["request"]) for job,receipt in zip(jobs,pin["requests"],strict=True)]
@@ -5132,6 +5159,55 @@ return report(run, g, reply, "quote_wide")"""
         self.assertEqual(summary["require_groups"], dict(min=1, max=3))
         self.assertEqual(summary["top"], json.loads(ranking))
 
+    def test_group_keys_before_wait(self):
+        from hashlib import sha256
+
+        raw = (ROOT / "examples/usage.jsonl").read_bytes()
+        swapped = raw.replace(b'"units":2,', b'"units":5,').replace(
+            b'"units":5,"duration_ms":40', b'"units":2,"duration_ms":40')
+        expected = group_keys_sha256(dict(tool="test"), dict(tool="lint"), dict(tool="build"))
+        other = group_keys_sha256(dict(tool="lint"), dict(tool="format, lint"), dict(tool="build"))
+        base = ("jsonl.at_least(.units,1)\njsonl.sum_by(.tool,.units,2)\n"
+                "jsonl.at_least(.sum,4)\njsonl.require_range(.groups,3,3)")
+        cmd = [*self.args, "run"]
+        full = sp.check_output([*cmd, "-e", base], input=raw)
+        self.assertEqual(sp.check_output([*cmd, "-e", base], input=swapped), full)
+        guard = base + "\njsonl.require_group_keys($keys)"
+        args = ["keys="+expected]
+        bad = sp.run([*cmd, "--top-only", "--arg", args[0], "-e", guard], input=swapped, capture_output=True)
+        self.assertEqual((bad.returncode, bad.stdout), (1, b""))
+        self.assertIn(b"qualifying group keys", bad.stderr)
+        jobs = []
+        for name, data in [("original", raw), ("changed", swapped)]:
+            path = self.inputs / (name+".jsonl")
+            path.write_bytes(data)
+            jobs.append(dict(id=name, input=path.name, input_sha256=sha256(data).hexdigest()))
+        script = guard + '\nawait llm.analyze("positions")'
+        fields = ".tool:text,.units:int"
+        opts = ["check", "-e", script, "--fields", fields, "--pin", "--arg"]
+        good = self.cli(*opts, args[0])
+        self.assertEqual(good["plan"]["group_keys_sha256"], expected)
+        self.assertNotEqual(good["program_sha256"], self.cli(*opts, "keys="+other)["program_sha256"])
+        host = MCP(self.args)
+        self.addCleanup(host.close)
+        pin = host.tool("check", script=script, fields=fields, args=args, requests=jobs, pin=True)
+        self.assertEqual(good["program_sha256"], pin["program_sha256"])
+
+        def submit(i):
+            return host.tool("submit", **jobs[i], program_sha256=pin["program_sha256"],
+                             request=pin["requests"][i]["request"])
+
+        with self.assertRaisesRegex(ValueError, "qualifying group keys"):
+            submit(1)
+        self.assertEqual(host.tool("status")["waiting"], 0)
+        self.assertEqual(submit(0)["state"], "waiting")
+        host.close()
+        ticket = pin["requests"][0]
+        saved = self.cli("show", ticket["id"], "--request", ticket["request"])
+        self.assertEqual(saved["summary"]["group_keys_sha256"], expected)
+        self.assertEqual(saved["summary"]["top"], json.loads(full)["top"])
+        self.assertIn("job not found", self.cli("show", "changed", code=1)["error"])
+
     def test_ranking_session(self):
         from hashlib import sha256
         from report_session import read_report, report_session
@@ -5183,7 +5259,8 @@ return report(run, g, reply, "quote_wide")"""
         moves = b"".join(pack(dict(k=k, p=p, n=v)) for k,p,v in
                          [("a", 1, 5), ("a", 2, 5), ("b", 1, 2), ("c", 2, 3)])
         rule = ('jsonl.equals(.p,2)\njsonl.group_by(.k,.n,changes(.sum,same_metric(.p==1),"union"),1)'
-                '\njsonl.require_range(.groups,2,2)')
+                '\njsonl.require_range(.groups,2,2)\njsonl.require_group_keys("' +
+                group_keys_sha256(dict(k="b"), dict(k="c")) + '")')
         with report_session([*self.args, "run", "--scripts"], rankings=True) as send:
             changes = send("changes", moves, script=rule)
             self.assertEqual(changes["groups"], 2)
