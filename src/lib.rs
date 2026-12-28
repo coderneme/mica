@@ -40,8 +40,9 @@ pub mod cli {
     pub mod plan {
         pub use crate::plan::{
             arguments, arguments_with_reports, check, checked_arguments, compile, compile_local,
-            prepare, prepare_after, prepare_from_partials, prepare_preserving_matches,
-            scan_partials, trusted_arguments, Arguments, Local, Plan, Prepared, DEFAULT, LIMIT,
+            ordered_plan, prepare, prepare_after, prepare_from_partials,
+            prepare_preserving_matches, scan_partials, trusted_arguments, Arguments, Local, Plan,
+            Prepared, DEFAULT, LIMIT,
         };
     }
     pub mod stream {

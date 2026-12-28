@@ -110,7 +110,17 @@ impl Predicates {
     // Positions are final only once all roles (including private bounds,
     // row requirements and the measure) have been registered. The compiled
     // layout is shared across bindings. Only scalar values can be rebound.
-    pub(super) fn indexed(mut self, measure: Option<&CountIf>) -> Result<Self> {
+    pub(super) fn indexed(self, measure: Option<&CountIf>) -> Result<Self> {
+        if self.required.is_none()
+            && self.row.compare_int.is_empty()
+            && !matches!(measure, Some(CountIf::CompareInt(_)))
+        {
+            return Ok(self);
+        }
+        self.index_fields(measure)
+    }
+
+    fn index_fields(mut self, measure: Option<&CountIf>) -> Result<Self> {
         self.check_pairs(&self.row, "row filter")?;
         for (i, row) in self.required_rows().iter().enumerate() {
             self.check_pairs(row, format_args!("jsonl.require_row #{}", i + 1))?;

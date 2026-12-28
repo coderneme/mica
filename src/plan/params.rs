@@ -375,9 +375,13 @@ impl Parameters {
     }
 
     fn apply(&self, local: &mut Local, args: &Arguments<'_>) -> Result<()> {
-        if !self.needs_binding(args) {
-            return Ok(());
+        if self.needs_binding(args) {
+            self.bind_arguments(local, args)?;
         }
+        Ok(())
+    }
+
+    fn bind_arguments(&self, local: &mut Local, args: &Arguments<'_>) -> Result<()> {
         for (name, uses) in &self.uses {
             let Some(value) = args.get(name.as_str()) else {
                 let first = &uses[0];
@@ -809,7 +813,7 @@ impl SharedTemplate {
             return Ok(Rc::clone(&self.local));
         }
         let mut local = self.local.as_ref().clone();
-        self.params.apply(&mut local, args)?;
+        self.params.bind_arguments(&mut local, args)?;
         Ok(Rc::new(local))
     }
 }

@@ -320,14 +320,18 @@ impl Upstream {
                 })
             });
         }
-        let mut checked = if pin {
-            json!({
-                (key): program::describe(script, &values, &upstream, output, None)?,
-                "consumer": program::describe(source, args, &next, integers, requests)?,
-            })
+        let mut checked = json!({});
+        if pin {
+            checked[key] = plan::ordered_plan(&program::describe(
+                script, &values, &upstream, output, None,
+            )?)?;
+            checked["consumer"] =
+                plan::ordered_plan(&program::describe(source, args, &next, integers, requests)?)?;
         } else {
-            json!({(key):upstream,"output_integers":output,"plan":next})
-        };
+            checked[key] = plan::ordered_plan(&upstream)?;
+            checked["output_integers"] = json!(output);
+            checked["plan"] = plan::ordered_plan(&next)?;
+        }
         if matches!(self, Self::Select(s) if s.preserve_matches) {
             checked["preserves_matches"] = Value::Bool(true);
         }
@@ -777,15 +781,15 @@ fn execute(cli: Cli, integers: JsonIntegers) -> Result<Option<Value>> {
                     false,
                 )?;
                 let checked = if pin {
-                    json!(program::describe(
+                    plan::ordered_plan(&program::describe(
                         &source,
                         &args,
                         &local,
                         integers,
-                        jobs.as_deref()
-                    )?)
+                        jobs.as_deref(),
+                    )?)?
                 } else {
-                    json!(local)
+                    plan::ordered_plan(&local)?
                 };
                 local.output_integers(integers).encode(&checked)?
             };

@@ -91,5 +91,22 @@ fn program_digest_keeps_exact_wide_bounds() -> Result<()> {
         assert_eq!(wire["require_ranges"][0]["min"], "-9007199254740993");
         assert_eq!(wire["require_ranges"][0]["max"], "9007199254740993");
     }
+    // Compare with direct serialization before applying either output
+    // mode. The CLI must sort the same keys without rounding a bound.
+    for source in [
+        rule,
+        quoted.as_str(),
+        "jsonl.require_range(.n,-9223372036854775808,9223372036854775807)\njsonl.select(.n:int)",
+        r#"jsonl.equals(.team,"甲\"组")
+jsonl.group_by(.k,.n,.count,all,count_if(.n > .budget))"#,
+    ] {
+        let local = Program::compile(source)?.local;
+        let expected = serde_json::to_value(&local)?;
+        let ordered = plan::ordered_plan(&local)?;
+        assert_eq!(ordered, expected);
+        for mode in [Numbers, QuoteWide] {
+            assert_eq!(mode.encode(&ordered)?, mode.encode(&expected)?);
+        }
+    }
     Ok(())
 }

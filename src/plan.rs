@@ -1594,6 +1594,14 @@ pub enum Local {
     Rows(Selection),
 }
 
+// Keep the sorted object keys used in CLI checks and plan diagnostics.
+// Reuse the pin encoder for typed plans and their descriptions. All
+// integers fit i64 or u64, so reading them back here preserves their value
+// before the caller applies the requested output format.
+pub fn ordered_plan(value: &impl Serialize) -> Result<serde_json::Value> {
+    Ok(serde_json::from_str(&JsonIntegers::Numbers.encode(value)?)?)
+}
+
 impl Local {
     // Compare typed, bound plans before any JSON number formatting. The
     // serialized fields are for diagnostics only, never for acceptance.
@@ -1601,8 +1609,8 @@ impl Local {
         if self == approved {
             return Ok(());
         }
-        let actual = serde_json::to_value(self)?;
-        let expected = serde_json::to_value(approved)?;
+        let actual = ordered_plan(self)?;
+        let expected = ordered_plan(approved)?;
         if let (Some(a), Some(b)) = (actual.as_object(), expected.as_object()) {
             // Prefer the differing operation over its implicit integer format.
             for field in a.keys().chain(b.keys()) {

@@ -41,14 +41,16 @@ struct Check<'a, T> {
 
 struct Checks<'a, T> {
     role: &'static str,
-    slots: SmallVec<[Check<'a, T>; 1]>,
+    // Grow only during setup. Every row then uses the same contiguous
+    // slots, including scans with zero or one field of this type.
+    slots: Vec<Check<'a, T>>,
 }
 
 impl<'a, T> Checks<'a, T> {
     fn new(role: &'static str) -> Self {
         Self {
             role,
-            slots: SmallVec::new(),
+            slots: Vec::new(),
         }
     }
 
@@ -2586,6 +2588,21 @@ jsonl.sum_value(.name, .n, "a, b")"#;
 {"bytes":-2,"extension":"ignore"}"#;
         let v = run(&SCRIPT.replace("1024", "-1"), data).unwrap();
         assert_eq!(v["top"], serde_json::json!([{"key":"构建","count":2}]));
+        // The amount is also a comparison operand. A later, filtered
+        // record cannot reuse or overwrite an earlier row's limit.
+        let rule =
+            "jsonl.equals(.team,\"a\")\njsonl.above(.bytes,.cap)\njsonl.sum_by(.team,.bytes,1)";
+        let good = r#"{"cap":3,"team":"a","bytes":4}"#;
+        for tail in [
+            r#"{"team":"b","bytes":5}"#,
+            r#"{"team":"b","bytes":5,"cap":3,"\u0063ap":4}"#,
+        ] {
+            let err = run(rule, &format!("{good}\n{tail}")).unwrap_err();
+            assert!(err.to_string().contains("row 2"), "{err:#}");
+        }
+        let next = r#"{"team":"a","bytes":9,"cap":10}"#;
+        let report = run(rule, &format!("{good}\n{next}")).unwrap();
+        assert_eq!(report["top"], serde_json::json!([{"key":"a","sum":4}]));
         // Both selected fields are required even for a filtered row.
         for bad in [
             r#"{"bytes":0}"#,

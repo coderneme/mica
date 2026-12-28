@@ -170,7 +170,7 @@ pub fn check_scripts(input: impl Read, integers: JsonIntegers, pin: bool) -> Res
         }
         let output = local.output_integers(integers);
         // Match the object key order of a standalone CLI check.
-        let plan = output.encode(&serde_json::to_value(&*local)?)?;
+        let plan = output.encode(&plan::ordered_plan(&*local)?)?;
         items.push(Checked {
             id: &job.id,
             plan: RawValue::from_string(plan)?,
