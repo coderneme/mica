@@ -18,6 +18,7 @@ EXAMPLE = ROOT / "examples/ci.jsonl"
 
 
 sys.path.insert(0, str(ROOT / "examples"))
+sys.path.insert(0, str(ROOT / "scripts"))
 from replay import MCP, frame
 
 
@@ -8140,17 +8141,50 @@ await llm.analyze()"""
             session.close()
 
     def test_junit_import(self):
+        import errno
+        from io import BytesIO
+        from xml.parsers.expat import ExpatError
+
         cmd = [sys.executable, ROOT/"scripts/import_junit.py", "--home", self.home]
         data = (ROOT/"examples/junit.xml").read_bytes()
         first = sp.run(cmd+["fresh.jsonl"], input=data, capture_output=True, check=True)
-        self.assertEqual(json.loads(first.stdout)["rows"], 4)
-        self.assertNotIn("stack trace", (self.inputs/"fresh.jsonl").read_text())
+        self.assertEqual(json.loads(first.stdout), {"input":"fresh.jsonl", "rows":4})
+        self.assertEqual(first.stderr, b"")
+
+        def snapshot():
+            return {p.name: p.read_bytes() for p in self.inputs.iterdir()}
+
+        saved = snapshot()
+        self.assertNotIn(b"stack trace", saved["fresh.jsonl"])
         summary = self.cli("submit", "from-xml", "fresh.jsonl")["summary"]
         self.assertEqual(summary["top"], [{"signature":"Cart::stock","count":2,"duration_ms":1066}])
-        for name, source in [("fresh.jsonl", data), ("../no.jsonl", data),
-                             ("bad.jsonl", b"<testsuite><testcase>"), ("bad.jsonl", b"<!DOCTYPE a><a/>")]:
-            self.assertNotEqual(sp.run(cmd+[name], input=source, capture_output=True).returncode, 0)
-        self.assertFalse((self.inputs/"bad.jsonl").exists())
+
+        def rejected(name, source, code, reason):
+            result = sp.run(cmd+[name], input=source, capture_output=True)
+            self.assertEqual((result.returncode, result.stdout), (code, b""), result.stderr)
+            self.assertIn(reason.encode(), result.stderr)
+            self.assertNotIn(b"Traceback", result.stderr)
+            self.assertEqual(snapshot(), saved)
+
+        # Keep an independent CLI invocation for each exit status. Only the
+        # reviewed daily list reuses Python for additional XML rejections.
+        rejected("fresh.jsonl", data, 1, f"[Errno {errno.EEXIST}]")
+        rejected("../no.jsonl", data, 2, "use one plain name ending in .jsonl")
+        self.assertFalse((self.home/"no.jsonl").exists())
+        for source, error, reason in [
+            (b"<testsuite><testcase>", ValueError, "missing or invalid testcase name"),
+            (b"<!DOCTYPE a><a/>", ValueError, "DTD and custom entities are unsupported"),
+            # A valid case has already been written to the temporary file.
+            (b'<testsuite><testcase name="first"/>', ExpatError, "no element found"),
+        ]:
+            with self.subTest(reason=reason):
+                if self.reuse_empty:
+                    from import_junit import main
+                    with self.assertRaisesRegex(error, reason):
+                        main(["--home", str(self.home), "bad.jsonl"], stdin=BytesIO(source))
+                    self.assertEqual(snapshot(), saved)
+                else:
+                    rejected("bad.jsonl", source, 1, reason)
 
     def test_socket_restart(self):
         # Distinguish a host that disallows binding UNIX sockets from a runtime failure.

@@ -108,11 +108,11 @@ def input_budget(home, directory):
     return limit - used
 
 
-def main():
+def main(argv=None, *, stdin=None):
     p = ArgumentParser(description=__doc__)
     p.add_argument("--home", type=Path, default=Path(".mica"))
     p.add_argument("filename")
-    args = p.parse_args()
+    args = p.parse_args(argv)
     directory = args.home / "inputs"
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,73}\.jsonl", args.filename):
         p.error("use one plain name ending in .jsonl")
@@ -129,7 +129,7 @@ def main():
             raise ValueError("inputs busy, retry after scans or maintenance finish") from exc
         available = input_budget(args.home, directory)
         with tempfile.NamedTemporaryFile(dir=directory, prefix=".import-") as out:
-            n = convert(sys.stdin.buffer, out, available)
+            n = convert(sys.stdin.buffer if stdin is None else stdin, out, available)
             out.flush()
             os.fsync(out.fileno())
             # Link publishes a complete file only if the destination does not exist.
