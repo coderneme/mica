@@ -2956,7 +2956,9 @@ Finish    100 done  /  0 waiting
 
 [Read the demo](examples/replay.py) · [Recorded output](evidence/replay.txt) · [Check the recovery test](tests/acceptance.py)
 
-The demo creates a temporary database and 100 job IDs from one tiny fixture. The four slots are the initial grant. The calling thread scans that single file once. The demo removes its input copy, saves 37 replies and closes the server's standard input. After a clean exit, it starts a second process and checks **which IDs** commit on replay. The temporary directory is cleaned up on exit.
+The demo creates a temporary database and 100 job IDs from one tiny fixture. The four slots are the initial grant. The calling thread scans that single file once. The demo removes its input copy, saves 37 replies and closes the server's standard input.
+
+The client allows five seconds in total for the reply pipe to close and the server to exit. It rejects extra output after the last reply or a nonzero exit status. After a clean exit, it starts a second process and checks **which IDs** commit on replay. The temporary directory is cleaned up on exit.
 
 See [100 independent reports](#100-independent-reports) to check that each reply reaches the right job.
 

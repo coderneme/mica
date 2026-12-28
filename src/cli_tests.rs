@@ -152,6 +152,17 @@ fn plain_invocations_match_clap() {
     }
     // A mutually exclusive input must not cancel an explicit requirement.
     for tail in [
+        "serve extra",
+        "show",
+        "show one two",
+        "check file --fields a --fields b",
+        "check --scripts --fields a",
+        "check --scripts --arg x=1",
+        "check file --arg --pin",
+        "run --scripts --arg x=1",
+        "run file --arg x=1 --fields a",
+        "run file --arg x=1 --session --inputs",
+        "run file --arg x=1 --arg",
         "check --scripts --same-arg n=1",
         "check --scripts --preserve-matches",
         "check --scripts --from-quote-wide-ints",
@@ -169,6 +180,29 @@ fn plain_invocations_match_clap() {
         assert!(Cli::plain(&args).is_none(), "{tail}");
         assert!(Cli::try_parse_from(&args).is_err(), "{tail}");
     }
+    for tail in [
+        "serve",
+        "--home home serve --quote-wide-ints",
+        "show one",
+        "--home home --quote-wide-ints show one",
+        "check file --fields .x:int --arg x=-1 --pin",
+        "check --pin -e code --arg x=1 --fields .x:int",
+        "run --session file --arg x=1 --receipts",
+        "run file --arg x=1 --inputs",
+    ] {
+        let args = std::iter::once("mica")
+            .chain(tail.split_ascii_whitespace())
+            .map(OsString::from)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            Cli::plain(&args).unwrap(),
+            Cli::try_parse_from(&args).unwrap(),
+            "{tail}"
+        );
+    }
+    let guarded = ["mica", "show", "one", "--request", "pinned"].map(OsString::from);
+    assert!(Cli::plain(&guarded).is_none());
+    assert!(Cli::try_parse_from(&guarded).is_ok());
     for name in ["check", "run"] {
         for prefix in [vec!["mica", name], vec!["mica", "--home", "私有", name]] {
             let args = |tail: &[&str]| {
@@ -195,6 +229,16 @@ fn plain_invocations_match_clap() {
                 args(&["--code", "按字节", flag]),
                 args(&["-e", "jsonl.count_by(.k, 1)"]),
                 args(&["--code", "按字节"]),
+                args(&["-e", "one", "--arg", "x=1"]),
+                args(&[
+                    flag,
+                    "one",
+                    "--arg",
+                    "x=9007199254740993",
+                    "--arg",
+                    "y=中 = 文",
+                ]),
+                args(&["one", "--arg", "x=1", "--arg", "x=2"]),
             ] {
                 let plain = Cli::plain(&argv).unwrap();
                 assert_eq!(plain, Cli::try_parse_from(&argv).unwrap());
@@ -222,8 +266,11 @@ fn plain_invocations_match_clap() {
             }
             let mut bad_code = args(&["-e"]);
             bad_code.push(path.clone());
+            let mut bad_arg = args(&["one", "--arg"]);
+            bad_arg.push(path.clone());
             for argv in [
                 bad_code,
+                bad_arg,
                 args(&[]),
                 args(&["--help"]),
                 args(&[flag]),
@@ -239,7 +286,7 @@ fn plain_invocations_match_clap() {
                 args(&["--quote-wide-ints", "--scripts", "one"]),
                 args(&["--quote-wide-ints", wrong, "one"]),
                 args(&["one", "--program-sha256", "abc"]),
-                args(&["-e", "one", "--arg", "x=1"]),
+                args(&["-e", "one", "--arg", "--help"]),
             ] {
                 assert!(Cli::plain(&argv).is_none());
             }

@@ -1010,9 +1010,15 @@ impl Run {
     // A file or inline program can be approved once for all inputs.
     // For --scripts each item carries its own program approval. Let clap
     // handle conflicts, duplicates and anything outside these common forms.
-    fn plain(script: Script, mode: Option<&OsString>, flags: &[OsString]) -> Option<Self> {
+    fn plain(
+        script: Script,
+        values: Values,
+        mode: Option<&OsString>,
+        flags: &[OsString],
+    ) -> Option<Self> {
         let mut run = Self {
             script,
+            values,
             ..Default::default()
         };
         let mut flags = mode.into_iter().chain(flags);
@@ -1078,6 +1084,13 @@ impl Cli {
             command,
         };
         let flag = match name.to_str()? {
+            "serve" if args.is_empty() => return Some(cli(Command::Stored(Stored::Serve))),
+            "show" if args.len() == 1 && value(&args[0]) => {
+                return Some(cli(Command::Stored(Stored::Show {
+                    id: args[0].to_str()?.to_owned(),
+                    request: None,
+                })));
+            }
             "check" => "--pin",
             "run" => "--top-only",
             _ => return None,
@@ -1109,12 +1122,32 @@ impl Cli {
             }
             _ => return None,
         };
+        // Each argument belongs to a single source. Keep its exact bytes
+        // and order for the regular binding and approval checks.
+        let mut values = Values::default();
+        let mut fields = None;
+        let mut rest = rest;
+        while let [key, arg, tail @ ..] = rest {
+            if script.scripts || !value(arg) {
+                break;
+            }
+            match key.to_str()? {
+                "--arg" => values.pairs.push(arg.to_str()?.to_owned()),
+                "--fields" if name == "check" && fields.is_none() => {
+                    fields = Some(arg.to_str()?.to_owned());
+                }
+                _ => break,
+            }
+            rest = tail;
+        }
         if (project || name == "check") && !rest.is_empty() {
             return None;
         }
         let command = if name == "check" {
             Command::Check(Check {
                 script,
+                values,
+                fields,
                 pin: project,
                 ..Default::default()
             })
@@ -1124,19 +1157,25 @@ impl Cli {
             }
             Command::Run(Run {
                 script,
+                values,
                 top_only: true,
                 ..Default::default()
             })
         } else {
-            Command::Run(Run::plain(script, mode, rest)?)
+            Command::Run(Run::plain(script, values, mode, rest)?)
         };
         Some(cli(command))
     }
 }
 
+#[cold]
+fn parse_full(args: Vec<OsString>) -> Cli {
+    Cli::parse_from(args)
+}
+
 fn run() -> Result<()> {
     let args: Vec<_> = std::env::args_os().collect();
-    let cli = Cli::plain(&args).unwrap_or_else(|| Cli::parse_from(args));
+    let cli = Cli::plain(&args).unwrap_or_else(|| parse_full(args));
     let integers = if cli.quote_wide_ints {
         JsonIntegers::QuoteWide
     } else {

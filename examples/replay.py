@@ -6,10 +6,12 @@ The input is synthetic. No account, network or model is involved.
 import json
 import os
 from pathlib import Path
+import select
 import shutil
 import signal
 import subprocess as sp
 import tempfile
+import time
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -69,8 +71,17 @@ class MCP:
         if crash:
             self.p.kill()
         self.p.stdin.close()
+        deadline = time.monotonic() + 5
         try:
-            code = self.p.wait(timeout=5)
+            # Wait for EOF on the reply pipe before polling the exit status.
+            # Both waits share one deadline. Never buffer an unsolicited reply.
+            if not crash and not self.p.stdout.closed:
+                ready = select.poll()
+                ready.register(self.p.stdout, select.POLLIN)
+                ready.poll(5000)
+            code = self.p.wait(timeout=max(0, deadline - time.monotonic()))
+            if not crash and not self.p.stdout.closed and self.p.stdout.read(1):
+                raise RuntimeError("unexpected output after last response")
         except sp.TimeoutExpired:
             self.p.kill()
             self.p.wait()
