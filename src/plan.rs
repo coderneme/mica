@@ -454,7 +454,33 @@ pub struct RequiredSelection {
 enum DigestTarget {
     Selection,
     Inventory,
-    GroupKeys,
+    GroupKeys(KeyScope),
+}
+
+#[derive(Clone, Copy)]
+enum KeyScope {
+    All,
+    Increases,
+    Decreases,
+}
+
+/// Independently approved sets of changed keys, before either cutoff.
+#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
+pub struct ChangeKeys {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub increases: Option<crate::InputSha256>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decreases: Option<crate::InputSha256>,
+}
+
+impl KeyScope {
+    fn slot(self, bounds: &mut ComparisonBounds) -> &mut Option<crate::InputSha256> {
+        match self {
+            Self::All => &mut bounds.group_keys_sha256,
+            Self::Increases => &mut bounds.change_keys_sha256.get_or_insert_default().increases,
+            Self::Decreases => &mut bounds.change_keys_sha256.get_or_insert_default().decreases,
+        }
+    }
 }
 
 impl DigestTarget {
@@ -462,7 +488,9 @@ impl DigestTarget {
         let name = match self {
             Self::Selection => "selection",
             Self::Inventory => "inventory",
-            Self::GroupKeys => "qualifying group keys",
+            Self::GroupKeys(KeyScope::All) => "qualifying group keys",
+            Self::GroupKeys(KeyScope::Increases) => "increases",
+            Self::GroupKeys(KeyScope::Decreases) => "decreases",
         };
         value.parse().map_err(|error: &str| {
             anyhow::anyhow!("line {line}, argument {position}: {name} SHA-256: {error}")
@@ -1358,6 +1386,8 @@ pub(crate) struct ComparisonBounds {
     pub require_groups: Option<IntegerBounds>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub group_keys_sha256: Option<crate::InputSha256>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub change_keys_sha256: Option<Box<ChangeKeys>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub require_top: Vec<TopRange>,
     #[serde(
@@ -2282,18 +2312,31 @@ impl Columns {
         lookup: Lookup<'_>,
         params: &mut Parameters,
     ) -> Result<()> {
-        // Both assertions cover the keys counted by summary.groups. Neither
-        // can filter out a departing key, even for a two-period union.
+        // These checks cannot filter out a departing key, even for a union.
         if op == "jsonl.require_group_keys" {
-            let [digest] = args else {
-                bail!("line {n}: jsonl.require_group_keys needs one SHA-256");
+            let (scope, digest, position) = match args {
+                [digest] => (KeyScope::All, *digest, first),
+                [side, digest] => {
+                    let scope = match side.text {
+                        ".increases" => KeyScope::Increases,
+                        ".decreases" => KeyScope::Decreases,
+                        _ => bail!("line {}, argument {first}: expected .increases or .decreases", side.line),
+                    };
+                    ensure!(
+                        matches!(self.rank_source, Some(RankSource::Changes)),
+                        "line {}, argument {first}: {} requires changes(...)",
+                        side.line, side.text
+                    );
+                    (scope, *digest, first + 1)
+                }
+                _ => bail!("line {n}: jsonl.require_group_keys needs one SHA-256, optionally preceded by .increases or .decreases"),
             };
+            let pin = scope.slot(self.comparison.get_or_insert_default());
             ensure!(
-                self.bounds().group_keys_sha256.is_none(),
-                "line {n}: duplicate jsonl.require_group_keys"
+                pin.is_none(),
+                "line {n}: duplicate jsonl.require_group_keys for the same list"
             );
-            let expected = DigestTarget::GroupKeys.operand(*digest, first, params)?;
-            self.comparison.get_or_insert_default().group_keys_sha256 = Some(expected);
+            *pin = Some(DigestTarget::GroupKeys(scope).operand(digest, position, params)?);
             return Ok(());
         }
         if let ("jsonl.require_range", [col, min, max]) = (op, args) {
@@ -2338,6 +2381,7 @@ impl Columns {
         ensure!(
             self.bounds().require_groups.is_none()
                 && self.bounds().group_keys_sha256.is_none()
+                && self.bounds().change_keys_sha256.is_none()
                 && self.bounds().require_top.is_empty()
                 && self.bounds().require_selected.is_empty(),
             "line {n}: group filters must precede jsonl.require_range or jsonl.require_group_keys on the final ranking"

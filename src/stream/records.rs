@@ -1065,6 +1065,12 @@ struct ChangeCounts {
     decreases: usize,
 }
 
+enum Candidate {
+    Ordinary,
+    Increase,
+    Decrease,
+}
+
 // Choose the representation once per scan. In particular, the normal
 // top-K path retains neither a second list nor any rational sort keys.
 enum Rankings<'a> {
@@ -1120,12 +1126,10 @@ impl<'a> Rankings<'a> {
     }
 
     // Count each group that met all criteria, including those below K.
-    fn offer(&mut self, item: Item<'a>, cols: &Columns, limit: GroupLimit) -> bool {
+    fn offer(&mut self, item: Item<'a>, cols: &Columns, limit: GroupLimit) -> Option<Candidate> {
         match self {
             Self::ByChange(source, ranking) => {
-                let Some((scored, _)) = item.scored(cols, *source) else {
-                    return false;
-                };
+                let (scored, _) = item.scored(cols, *source)?;
                 ranking.offer(scored, limit);
             }
             Self::Changes {
@@ -1133,15 +1137,15 @@ impl<'a> Rankings<'a> {
                 decreases,
                 counts,
             } => {
-                let Some((scored, increased)) = item.scored(cols, RankSource::Changes) else {
-                    return false;
-                };
+                let (scored, increased) = item.scored(cols, RankSource::Changes)?;
                 if increased {
                     counts.increases += 1;
                     increases.offer(scored, limit);
+                    return Some(Candidate::Increase);
                 } else {
                     counts.decreases += 1;
                     decreases.offer(scored, limit);
+                    return Some(Candidate::Decrease);
                 }
             }
             Self::One(only) => only.offer(item, limit),
@@ -1150,7 +1154,7 @@ impl<'a> Rankings<'a> {
                 sum.offer(item, limit);
             }
         }
-        true
+        Some(Candidate::Ordinary)
     }
 
     fn finish(&mut self, limit: GroupLimit, groups: usize) -> Result<Ranked<'_>> {
@@ -1831,6 +1835,13 @@ fn reduce<T: Default + Copy>(
     let rules = cols.bounds();
     // Borrow keys from the group table only when the host needs an inventory.
     let mut qualifying = rules.group_keys_sha256.as_ref().map(|_| Vec::new());
+    let sides = rules.change_keys_sha256.as_deref();
+    let mut rising = sides
+        .and_then(|s| s.increases.as_ref())
+        .map(|pin| (pin, Vec::new()));
+    let mut falling = sides
+        .and_then(|s| s.decreases.as_ref())
+        .map(|pin| (pin, Vec::new()));
     let totals = fixed.iter().map(|(key, &n)| (key, n, None)).chain(
         variable
             .iter()
@@ -1877,9 +1888,18 @@ fn reduce<T: Default + Copy>(
             thresholds,
             score: (),
         };
-        if rankings.offer(item, cols, limit) {
+        if let Some(candidate) = rankings.offer(item, cols, limit) {
             groups += 1;
             if let Some(keys) = &mut qualifying {
+                keys.push(key.as_str());
+            }
+            // Use the exact comparison already made for the ranking.
+            let side = match candidate {
+                Candidate::Increase => &mut rising,
+                Candidate::Decrease => &mut falling,
+                Candidate::Ordinary => continue,
+            };
+            if let Some((_, keys)) = side {
                 keys.push(key.as_str());
             }
         }
@@ -1893,6 +1913,12 @@ fn reduce<T: Default + Copy>(
     }
     if let (Some(expected), Some(keys)) = (&rules.group_keys_sha256, qualifying) {
         keys::check_group_keys(cols.aggregate.fields().0, keys, expected.as_str())?;
+    }
+    for (name, side) in [(".increases", rising), (".decreases", falling)] {
+        if let Some((pin, keys)) = side {
+            keys::check_group_keys(cols.aggregate.fields().0, keys, pin.as_str())
+                .with_context(|| format!("jsonl.require_group_keys on {name}"))?;
+        }
     }
     let top = rankings.finish(limit, groups)?;
     let mut top_totals = None;

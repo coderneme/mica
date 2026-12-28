@@ -883,6 +883,29 @@ DATA
 * **名额。** 固定的组门槛作用于本期值。跳过未变化的组，`groups` 统计截取前有变化的合格组数。要判断是否遗漏，用完整报告核对 `limit` 和各方向的总数。若 `change_counts.increases` 大于 `top.increases.length`，增加名单就有遗漏。减少名单同样核对 `decreases`。两个方向各取 K 项，按差额绝对值从大到小排列，同分时按键升序。使用 [`reject_split_ties`](#固定名额遇到并列时停止) 时，任一方向拆开并列组，或合并后的报告超过 8 KiB，两份名单都不交付。只需一个方向或要限定最小变化量时用 [`excess`](#按超出门槛的差额排名) 或 [`headroom`](#按剩余额度排名)。
 * **核准。** 上例的完整报告和检查计划包含 `rank_by: {"changes":"sum"}`，`per_group` 中有 `bound: {"different":"period"}` 与 `prior: {"text":"old"}`。Rust 核对 `GroupOrder::Changes` 和 `ReferenceBound::Different`。可以让两份名单一起等候文本答复。按位置答复和整份名单的范围检查要求单一排名。
 
+### 分别核对增减名单
+
+宿主批准 `build` 和 `test` 超出预算，预计 `lint` 和 `format` 低于预算。把下面的 33 和 27 互换，两边的榜首、组数、合计和发生变化的工具名单都一样，超额用量却给了另一项工具。
+
+```sh
+up=$(printf '%s\n' '{"tool":"build"}' '{"tool":"test"}' | shasum -a 256 | cut -c1-64)
+down=$(printf '%s\n' '{"tool":"format"}' '{"tool":"lint"}' | shasum -a 256 | cut -c1-64)
+./target/release/mica run --top-only --arg "up=$up" --arg "down=$down" -e '
+jsonl.group_by(.tool, .amount, changes(.sum, per_group(.budget)), 1)
+jsonl.require_group_keys(.increases, $up)
+jsonl.require_group_keys(.decreases, $down)' <<'DATA'
+{"tool":"build","amount":45,"budget":30}
+{"tool":"lint","amount":15,"budget":30}
+{"tool":"test","amount":33,"budget":30}
+{"tool":"format","amount":27,"budget":30}
+DATA
+```
+
+榜单显示 `build` 增加 15、`lint` 减少 15。互换两笔较小的用量后，Mica 在交付或等待复核前报错。把检查放在最后一道组筛选之后，可单独检查一侧，也可检查两侧。每一侧都要与宿主独立核准的**截榜前完整名单**一致。沿用[达标键编码](#核对哪些组达标)，空名单取零字节的摘要。
+
+* 只有 `changes` 支持这两种写法。沿用排名时算出的精确差额判定方向，均值也一样。未变化的组不进入任何一侧。在 `"union"` 中，负余额离开名单后回到零，算作增加。
+* `check`、`mica_check` 和完整报告在 `change_keys_sha256` 中列出要求核对的方向及其摘要。单参数写法仍核对两个方向的合并名单。若决策依赖每组金额，需另行核准。Rust 宿主可看 `ReportSpec.change_keys_sha256`，原结构体字面量补 `change_keys_sha256: None`。
+
 ### 对照全部合格组
 
 两个资源池的每次调用仍分别耗时 10 和 100 毫秒。分给慢池的调用变多了，所有调用的平均耗时变了多少？
@@ -1733,6 +1756,7 @@ let approved = ReportSpec {
     require_sum: None,
     require_groups: None,
     group_keys_sha256: None,
+    change_keys_sha256: None,
     require_top: &[],
     require_pairs: BTreeMap::new(),
     pair_before_filter: false,

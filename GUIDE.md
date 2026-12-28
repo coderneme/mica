@@ -883,6 +883,29 @@ DATA
 * **Cutoff.** Fixed group bounds apply to current values. Equal results drop out. `groups` counts changed groups before truncation. Use the full report to check `limit` and the counts on each side. If `change_counts.increases` exceeds `top.increases.length`, the list omits some increases. Check `decreases` independently. Each direction gets its own limit. Rank by largest magnitude, then key. A [split tie](#stop-if-a-tie-crosses-the-cutoff) under `reject_split_ties` in either direction or a combined report over 8 KiB stops both lists. For a single list or a minimum change use [`excess`](#rank-by-the-amount-over-a-threshold) or [`headroom`](#rank-by-remaining-capacity).
 * **Approval.** The example's full report and checked plan include `rank_by: {"changes":"sum"}` and `per_group` with `bound: {"different":"period"}` and `prior: {"text":"old"}`. Rust exposes `GroupOrder::Changes` and `ReferenceBound::Different`. A text review can wait on both lists. Positions and whole-list bounds need one list.
 
+### Check which groups increased or decreased
+
+The host approved extra units for `build` and `test`. It expects `lint` and `format` to come in under budget. Swapping 33 and 27 below leaves the leaders, counts, totals and the set of changed tools intact. It gives the extra units to the wrong tool.
+
+```sh
+up=$(printf '%s\n' '{"tool":"build"}' '{"tool":"test"}' | shasum -a 256 | cut -c1-64)
+down=$(printf '%s\n' '{"tool":"format"}' '{"tool":"lint"}' | shasum -a 256 | cut -c1-64)
+./target/release/mica run --top-only --arg "up=$up" --arg "down=$down" -e '
+jsonl.group_by(.tool, .amount, changes(.sum, per_group(.budget)), 1)
+jsonl.require_group_keys(.increases, $up)
+jsonl.require_group_keys(.decreases, $down)' <<'DATA'
+{"tool":"build","amount":45,"budget":30}
+{"tool":"lint","amount":15,"budget":30}
+{"tool":"test","amount":33,"budget":30}
+{"tool":"format","amount":27,"budget":30}
+DATA
+```
+
+The ranking shows `build` (+15) and `lint` (−15). Swap the two smaller amounts and Mica stops before delivery or review. Supply either direction or both after the last group filter. Each check requires the **exact set** for that direction before truncation, using the same [key encoding](#check-which-groups-qualify). Hash zero bytes for an empty set. The host must know the expected keys independently.
+
+* Only `changes` accepts these two selectors. Mica uses the exact signed difference from ranking, including for means. An unchanged group belongs to neither set. With `"union"`, a negative balance that disappears increases to zero.
+* `check`, `mica_check` and full summaries show only the requested digests under `change_keys_sha256`. The single-argument check still covers both directions together. Check individual amounts separately when they matter. Rust hosts can read `ReportSpec.change_keys_sha256` and add `change_keys_sha256: None` to existing literals.
+
 ### Compare all eligible groups
 
 Each pool still takes 10 or 100 ms per call. More calls went to the slower pool. Did the mean across all calls change?
@@ -1733,6 +1756,7 @@ let approved = ReportSpec {
     require_sum: None,
     require_groups: None,
     group_keys_sha256: None,
+    change_keys_sha256: None,
     require_top: &[],
     require_pairs: BTreeMap::new(),
     pair_before_filter: false,

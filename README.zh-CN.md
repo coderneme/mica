@@ -39,6 +39,7 @@ cargo build --release --locked --bin mica
 | 决策所需的命中数 | 用 `Program::matched` [判断慢调用是否同时产生了费用](examples/paid-check.mica) |
 | 达标组数 | [先分组再筛选](GUIDE.zh-CN.md#哪些组达到复核门槛)，读取 `groups` 或 Rust 的 `Program::counts` |
 | 组数没变，达标对象换了 | 筛组后[核对全部达标键](GUIDE.zh-CN.md#核对哪些组达标)，包括榜外的组 |
+| 工具没变，超预算的对象换了 | 截榜前[分别核对增减名单](GUIDE.zh-CN.md#分别核对增减名单) |
 | 按账户号或构建号汇总 | [按整数键分组](GUIDE.zh-CN.md#按整数键分组)，保留相邻大整数并按数值打破平局 |
 | 每个项目中各工具的净用量 | [按多个字段分组](GUIDE.zh-CN.md#按多个字段分组)，逐项核对数组中的键值 |
 | 全部达标组的名单 | 用 [`all`](GUIDE.zh-CN.md#交付所有达标组) 要求列全。摘要超限时停止交付 |

@@ -130,7 +130,8 @@ const checks = {
     }
     assert.throws(() => partialInput(pin, jobs.slice(1)))
     assert.throws(() => partialInput(pin, [jobs[0],jobs[0]]))
-    for (const name of ["max_sum", "max_count", "max_mean", "min_sum_share", "min_count_share", "max_sum_share", "max_count_share", "require_top"]) {
+    for (const name of ["max_sum", "max_count", "max_mean", "min_sum_share", "min_count_share",
+                        "max_sum_share", "max_count_share", "require_top", "change_keys_sha256"]) {
       const [p, js] = JSON.parse(JSON.stringify([pin, jobs]))
       p.plan[name] = name.includes("share") ? {numerator:1,denominator:2} : 10
       for (const j of js) j.summary[name] = p.plan[name]

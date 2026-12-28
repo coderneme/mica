@@ -624,13 +624,13 @@ impl Use {
                     }
                     return Ok(());
                 }
-                (Slot::Digest(DigestTarget::GroupKeys), Query::Records(cols)) => {
+                (Slot::Digest(target @ DigestTarget::GroupKeys(scope)), Query::Records(cols)) => {
                     let pin = cols
                         .comparison
                         .as_mut()
-                        .and_then(|c| c.group_keys_sha256.as_mut())
+                        .and_then(|c| scope.slot(c).as_mut())
                         .context("parameter has no matching group keys requirement")?;
-                    *pin = DigestTarget::GroupKeys.parse(value, n, pos)?;
+                    *pin = target.parse(value, n, pos)?;
                     return Ok(());
                 }
                 (Slot::Key, Query::Records(cols)) => {
@@ -663,7 +663,7 @@ impl Use {
                         .inventory_sha256
                         .as_mut()
                         .context("parameter has no matching inventory")?,
-                    DigestTarget::GroupKeys => bail!("group keys require a report"),
+                    DigestTarget::GroupKeys(_) => bail!("group keys require a report"),
                 };
                 *pin = target.parse(value, n, pos)?;
                 return Ok(());

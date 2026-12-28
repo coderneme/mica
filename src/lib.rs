@@ -18,9 +18,9 @@ pub use input::{InputPart, InputSha256, MAX_PARTS};
 pub use integers::JsonIntegers;
 pub use parts::{PartList, PartialList};
 pub use plan::{
-    ColumnOp, ColumnTest, Condition, CountIf, FieldError, GroupBound, GroupField, GroupLimit,
-    GroupOrder, GroupReference, GroupThreshold, GroupUpperBound, InputBound, InputRange,
-    IntegerBounds, Kind as FieldType, MeanBound, PriorValue, ReferenceBound, ReplyMode,
+    ChangeKeys, ColumnOp, ColumnTest, Condition, CountIf, FieldError, GroupBound, GroupField,
+    GroupLimit, GroupOrder, GroupReference, GroupThreshold, GroupUpperBound, InputBound,
+    InputRange, IntegerBounds, Kind as FieldType, MeanBound, PriorValue, ReferenceBound, ReplyMode,
     RequiredSelection, RowRequirement, Selected as SelectionField, SortField, TopRange,
 };
 pub use request::{ExpectedRequest, ReportTemplate, RequestPlan};
@@ -270,6 +270,8 @@ pub struct ReportSpec<'a> {
     pub require_groups: Option<IntegerBounds>,
     /// Expected inventory of distinct qualifying keys before the cutoff.
     pub group_keys_sha256: Option<&'a InputSha256>,
+    /// Optional inventories for the two directions of a changes ranking.
+    pub change_keys_sha256: Option<&'a ChangeKeys>,
     /// Ranges checked on the delivered list after ties and deduplication.
     pub require_top: &'a [TopRange],
     /// If nonempty, each checked identity must occur once per period in the same group.
@@ -595,6 +597,7 @@ impl Program {
             require_sum: columns.require_sum.as_deref().copied(),
             require_groups: columns.bounds().require_groups,
             group_keys_sha256: columns.bounds().group_keys_sha256.as_ref(),
+            change_keys_sha256: columns.bounds().change_keys_sha256.as_deref(),
             require_top: &columns.bounds().require_top,
             per_group: &columns.per_group,
             min_prior_count: columns.bounds().min_prior_count,
@@ -3189,6 +3192,105 @@ jsonl.group_by(.k,.n,changes(.count,per_group(.base)),1,count_if(.kind == "paid"
             r["top"]["decreases"][0]["delta"],
             json!({"numerator":-1,"denominator":"18446744060824649730"})
         );
+        Ok(())
+    }
+
+    #[test]
+    fn change_keys_before_both_cutoffs() -> Result<()> {
+        use serde_json::{json, Value};
+        let base = "jsonl.group_by(.tool,.amount,changes(.sum,per_group(.budget),\"overall\"),1)";
+        let input = br#"{"tool":"build","amount":45,"budget":30}
+{"tool":"lint","amount":15,"budget":30}
+{"tool":"test","amount":33,"budget":30}
+{"tool":"format","amount":27,"budget":30}"#;
+        let other = std::str::from_utf8(input)?
+            .replace(r#""test","amount":33"#, r#""test","amount":27"#)
+            .replace(r#""format","amount":27"#, r#""format","amount":33"#);
+        let up = InputSha256::of(b"{\"tool\":\"build\"}\n{\"tool\":\"test\"}\n");
+        let down = InputSha256::of(b"{\"tool\":\"format\"}\n{\"tool\":\"lint\"}\n");
+        let combined = InputSha256::of(b"{\"tool\":\"build\"}\n{\"tool\":\"format\"}\n{\"tool\":\"lint\"}\n{\"tool\":\"test\"}\n");
+        let all = format!(
+            r#"{base}
+jsonl.require_group_keys("{combined}")"#
+        );
+        let original = Program::compile(&all)?;
+        assert_eq!(
+            original.run(input.as_slice())?,
+            original.run(other.as_bytes())?
+        );
+        let code = format!("{all}\njsonl.require_group_keys(.increases,$up)\njsonl.require_group_keys(.decreases,$down:text)");
+        let tpl = Template::compile(&code)?;
+        let rule = tpl.bind(&[&format!("down={down}"), &format!("up={up}")])?;
+        let spec = rule.report_spec().unwrap();
+        let pins = spec.change_keys_sha256.unwrap();
+        assert_eq!(pins.increases.as_ref(), Some(&up));
+        assert_eq!(pins.decreases.as_ref(), Some(&down));
+        assert_eq!(spec.group_keys_sha256, Some(&combined));
+        let result: Value = serde_json::from_slice(&rule.run(input.as_slice())?)?;
+        assert_eq!(
+            result["change_keys_sha256"],
+            json!({"increases":up,"decreases":down})
+        );
+        assert_eq!(result["groups"], 4);
+        for error in [
+            rule.run(other.as_bytes()).unwrap_err(),
+            rule.counts(other.as_bytes()).unwrap_err(),
+            rule.matched(other.as_bytes()).unwrap_err(),
+        ] {
+            assert!(format!("{error:#}").contains(".increases"));
+        }
+        let lower = Program::compile(&format!(
+            "{base}\njsonl.require_group_keys(.decreases,\"{down}\")"
+        ))?;
+        let parts = input.split(|b| *b == b'\n').rev().map(InputPart::new);
+        let merged: Value =
+            serde_json::from_slice(&lower.run_parts(parts, JsonIntegers::Numbers)?)?;
+        assert_eq!(merged["change_keys_sha256"], json!({"decreases":down}));
+        assert!(format!("{:#}", lower.run(other.as_bytes()).unwrap_err()).contains(".decreases"));
+        assert!(tpl.bind(&[&format!("up={up}"), "down=invalid"]).is_err());
+        for bad in [
+            "jsonl.sum_by(.tool,.amount,1)\njsonl.require_group_keys(.decreases,$down)".into(),
+            format!("{base}\njsonl.require_group_keys(.sum,$keys)"),
+            format!("{base}\njsonl.require_group_keys(.increases,$keys:int)"),
+            format!("{code}\njsonl.require_group_keys(.decreases,$other)"),
+            format!("{code}\njsonl.above(.count,2)"),
+        ] {
+            assert!(Template::compile(&bad).is_err(), "{bad}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn change_keys_follow_exact_scores() -> Result<()> {
+        // The two fractions round to the same binary64 value. The integer
+        // keys would also collide if a host parsed them as binary64.
+        let up = InputSha256::of(b"{\"id\":9007199254740993}\n");
+        let down = InputSha256::of(b"{\"id\":9007199254740992}\n");
+        let empty = InputSha256::of(b"");
+        let src = format!(
+            r#"jsonl.group_by(.id:int,totals(.n,.d),changes(.mean,per_group(ratio(.old,.d))),1)
+jsonl.require_group_keys(.increases,"{up}")
+jsonl.require_group_keys(.decreases,"{down}")"#
+        );
+        let rows = br#"{"id":9007199254740993,"n":9007199254740993,"old":9007199254740992,"d":2}
+{"id":9007199254740992,"n":9007199254740992,"old":9007199254740993,"d":2}
+{"id":1,"n":2,"old":2,"d":2}"#;
+        let rule = Program::compile(&src)?;
+        assert_eq!(rule.counts(rows.as_slice())?.groups, 2);
+        let first = rows.split(|&b| b == b'\n').next().unwrap();
+        assert!(rule.run(first).is_err());
+        let one = Program::compile(&src.replace(&down.to_string(), &empty.to_string()))?;
+        assert_eq!(one.counts(first)?.groups, 1);
+        // A departed negative balance increases to zero. A new debt decreases.
+        let union = format!(
+            r#"jsonl.equals(.period,2)
+jsonl.group_by(.id:int,.v,changes(.sum,same_metric(.period == 1),"union"),1)
+jsonl.require_group_keys(.increases,"{up}")
+jsonl.require_group_keys(.decreases,"{down}")"#
+        );
+        let data = br#"{"id":9007199254740993,"v":-1,"period":1}
+{"id":9007199254740992,"v":-1,"period":2}"#;
+        assert_eq!(Program::compile(&union)?.counts(data.as_slice())?.groups, 2);
         Ok(())
     }
 
@@ -6763,6 +6865,7 @@ jsonl.at_least(.count,2)"#;
         for (name, value) in [
             ("matched", json!(1)),
             ("min_sum", json!(1)),
+            ("change_keys_sha256", json!({"increases": pin})),
             ("limit", json!(2)),
             ("indicator", json!({"above":{"field":"ms","value":80}})),
             ("top", json!([{"key":"cart","count":2,"sum":3}])),

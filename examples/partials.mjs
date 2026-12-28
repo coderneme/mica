@@ -85,7 +85,8 @@ function append(lines, approval, jobs, pair) {
       !fields.every(k => ["count", "sum", "mean"].includes(k)) ||
       (typeof rule.value !== "string" && !rule.indicator) ||
       ["count_if", "totals", "min_count", "min_sum", "min_mean", "min_count_share", "min_sum_share",
-       "max_count_share", "max_sum_share", "max_count", "max_sum", "max_mean", "per_group", "require_top"].some(k => k in rule)) {
+       "max_count_share", "max_sum_share", "max_count", "max_sum", "max_mean", "per_group",
+       "require_top", "change_keys_sha256"].some(k => k in rule)) {
     throw new Error("expected one complete ranking with original observation counts");
   }
 
