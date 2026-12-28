@@ -295,7 +295,8 @@ if [ "$extended" = false ]; then
     run_group tests/storage.py Storage.test_invalid_configuration_is_atomic \
         Storage.test_admin_operations_are_cli_only
     # Three acceptance lists and the real deadline wait have independent homes.
-    # Keep batch scans, thread pools and external tools in the serial list.
+    # Only single-input batches scan on the calling thread. Keep batches
+    # with multiple inputs, nested workers and shared Node checks after the join.
     run_group tests/acceptance.py Acceptance.test_sync_and_no_failures Acceptance.test_retained_bytes \
         Acceptance.test_replay_mutation_cancel Acceptance.test_confirm_review_for_text \
         Acceptance.test_selected_mean_after_restart Acceptance.test_combined_rate_one_unit \
@@ -307,6 +308,8 @@ if [ "$extended" = false ]; then
         Acceptance.test_forward_report_bytes \
         Acceptance.test_manifest_all_or_nothing Acceptance.test_parts_rank_globally Acceptance.test_approved_parts_list \
         Acceptance.test_parts_verified_before_delivery Acceptance.test_run_stdout Acceptance.test_run_requires_local_result \
+        Acceptance.test_parts_one_wait_and_replay Acceptance.test_input_sha256 \
+        Acceptance.test_wide_integer_handoff \
         --next Acceptance.test_inline_script Acceptance.test_select Acceptance.test_top_only Acceptance.test_forwarded_release_window \
         Acceptance.test_declared_integer_handoff Acceptance.test_pinned_handoff Acceptance.test_expected_parts_request \
         Acceptance.test_preserve_review_inputs Acceptance.test_preserve_bound_handoff Acceptance.test_counted_handoff \
@@ -319,6 +322,8 @@ if [ "$extended" = false ]; then
         Acceptance.test_damaged_reference_handoff Acceptance.test_saved_reference_requires_complete_unanswered_report \
         Acceptance.test_prior_rows_handoff Acceptance.test_paired_identity_handoff Acceptance.test_prior_count_handoff \
         Acceptance.test_input_pairs_before_filter_handoff \
+        Acceptance.test_program_approval Acceptance.test_check_before_submission \
+        Acceptance.test_pinned_report Acceptance.test_bound_replay \
         --next Acceptance.test_changes_handoff Acceptance.test_overall_change_handoff Acceptance.test_excess_rank_before_wait \
         Acceptance.test_union_change_handoff \
         Acceptance.test_growth_rate_handoff Acceptance.test_excess_cutoff_handoff Acceptance.test_integer_group_handoff \
@@ -331,29 +336,31 @@ if [ "$extended" = false ]; then
         Acceptance.test_record_columns Acceptance.test_failure_streaks Acceptance.test_count_and_duration \
         Acceptance.test_duration_filter Acceptance.test_combined_filters Acceptance.test_short_queries \
         Acceptance.test_multiline_calls \
+        Acceptance.test_junit_import Acceptance.test_top_ranges_before_wait \
+        Acceptance.test_wide_integer_pages \
         --next Scheduling.test_deadline_persistence_replay_and_conflict \
         Scheduling.test_expired_replies_are_not_accepted \
         --next Acceptance.test_reviewed_decision_handoff Acceptance.test_reviewed_resume_offset \
         Acceptance.test_positions_review_after_restart Acceptance.test_positions_use_the_actual_array \
         Acceptance.test_confirm_review_after_restart Acceptance.test_review_by_keys_after_restart \
         Acceptance.test_review_by_mixed_keys Acceptance.test_selected_mean_from_partials \
-        Acceptance.test_selected_share_from_partials Acceptance.test_junit_import Acceptance.test_parts_one_wait_and_replay \
-        Acceptance.test_batch_receipts Acceptance.test_wide_integer_handoff Acceptance.test_wide_integer_pages Acceptance.test_forwarded_integers \
-        Acceptance.test_declared_integer_delivery Acceptance.test_check_before_submission Acceptance.test_group_minimum \
-        Acceptance.test_program_approval Acceptance.test_pinned_report Acceptance.test_expected_requests \
+        Acceptance.test_selected_share_from_partials \
+        Acceptance.test_batch_receipts Acceptance.test_forwarded_integers \
+        Acceptance.test_declared_integer_delivery Acceptance.test_group_minimum \
+        Acceptance.test_expected_requests \
         Acceptance.test_per_group_reference_handoff Acceptance.test_bind_approved_reference_job \
         Acceptance.test_approve_arguments_before_script_choice Acceptance.test_same_metric_handoff \
         Acceptance.test_peak_handoff \
         Acceptance.test_integer_equality Acceptance.test_exact_build_after_forwarding Acceptance.test_every_qualifying_group \
-        Acceptance.test_input_sha256 Acceptance.test_composite_groups Acceptance.test_unique_input \
+        Acceptance.test_composite_groups Acceptance.test_unique_input \
         Acceptance.test_required_rows Acceptance.test_selection_digest_before_wait Acceptance.test_joint_review \
         Acceptance.test_ranking_priority Acceptance.test_ascending_handoff Acceptance.test_group_upper_partials \
-        Acceptance.test_top_ranges_before_wait Acceptance.test_reference_caps_before_ranking Acceptance.test_cutoff_ties \
+        Acceptance.test_reference_caps_before_ranking Acceptance.test_cutoff_ties \
         Acceptance.test_reject_split_ties Acceptance.test_merged_handoff Acceptance.test_partial_node_reader \
         Acceptance.test_composite_partial_handoff Acceptance.test_original_keys_after_merge \
         Acceptance.test_pin_partial_producer Acceptance.test_covered_partial_handoff Acceptance.test_saved_partial_decision \
         Acceptance.test_joint_partial_approval Acceptance.test_checked_partial_rule Acceptance.test_partial_reference_decision \
-        Acceptance.test_scoped_count Acceptance.test_bound_replay Acceptance.test_named_count \
+        Acceptance.test_scoped_count Acceptance.test_named_count \
         Acceptance.test_batch_shares_scans_not_decisions Acceptance.test_mcp_tool_contract Acceptance.test_mcp_batch \
         Acceptance.test_analysis_per_pass Acceptance.test_selected_receipts Acceptance.test_pending_detail_cursor \
         Acceptance.test_pending_detail_bytes

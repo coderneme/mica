@@ -2956,7 +2956,7 @@ Finish    100 done  /  0 waiting
 
 [Read the demo](examples/replay.py) · [Recorded output](evidence/replay.txt) · [Check the recovery test](tests/acceptance.py)
 
-The demo creates a temporary database and 100 job IDs from one tiny fixture. The four slots are the initial grant. One worker scans that single file. The demo removes its input copy, saves 37 replies and closes the server's standard input. After a clean exit, it starts a second process and checks **which IDs** commit on replay. The temporary directory is cleaned up on exit.
+The demo creates a temporary database and 100 job IDs from one tiny fixture. The four slots are the initial grant. The calling thread scans that single file once. The demo removes its input copy, saves 37 replies and closes the server's standard input. After a clean exit, it starts a second process and checks **which IDs** commit on replay. The temporary directory is cleaned up on exit.
 
 See [100 independent reports](#100-independent-reports) to check that each reply reaches the right job.
 
@@ -3835,7 +3835,7 @@ mica_demo status
 
 Each new job commits independently. If some fail, `batch` exits with code `2` and reports per-item errors. Fix the failures and retry the manifest. Unchanged successes return `created: false`. A second submission with the same ID must preserve the input filename, file contents, script source, arguments and TTL. Argument order can change. Names and values must match exactly. Changing `k=1` to `k=01` needs a fresh ID even when the result is identical.
 
-Up to four [scan slots](src/slots.rs) are shared across processes using the same home. `worker_limit` reports the initial grant, which can be partial. Unused slots are released before scanning. `scan_workers` counts the threads started and `input_scans` counts attempted scans, including failures. If all slots are busy, the default wait is five seconds. Use the global option `--slot-wait-ms 0` to fail immediately or set up to 60,000 ms. Waiting jobs consume no slots. Other homes, client processes and model requests have separate resource needs.
+Up to four [scan slots](src/slots.rs) are shared across processes using the same home. `worker_limit` reports the initial grant, which can be partial. Unused slots are released before scanning. `scan_workers` counts the threads that perform scans. For a single filename, the calling thread scans the file and releases its slot before saving any job. This counts as one scan worker. `input_scans` counts attempted scans, including failures. If all slots are busy, the default wait is five seconds. Use the global option `--slot-wait-ms 0` to fail immediately or set up to 60,000 ms. Waiting jobs consume no slots. Other homes, client processes and model requests have separate resource needs.
 
 ### States and recovery
 

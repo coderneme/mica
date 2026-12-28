@@ -282,8 +282,11 @@ impl Store {
     }
     fn prepare_write(db: &Connection) -> Result<()> {
         storage::enforce(db)?;
-        db.execute("UPDATE jobs SET state='cancelled', expired=1, modified=unixepoch()
-                WHERE likely(state='waiting') AND expires_ms <= CAST(unixepoch('subsec') * 1000 AS INTEGER)",[])?;
+        db.prepare_cached(
+            "UPDATE jobs SET state='cancelled', expired=1, modified=unixepoch()
+             WHERE likely(state='waiting') AND expires_ms <= CAST(unixepoch('subsec') * 1000 AS INTEGER)",
+        )?
+        .execute([])?;
         Ok(())
     }
     fn persist(
@@ -349,19 +352,19 @@ impl Store {
         if positions || job.input.starts_with('[') {
             storage::enable_job_format(&tx, positions)?;
         }
-        tx.execute(
+        tx.prepare_cached(
             "INSERT INTO jobs(id,input,request,state,summary,expires_ms,input_digest)
              VALUES(?1,?2,?3,?4,?5,CAST(unixepoch('subsec') * 1000 AS INTEGER)+?6,?7)",
-            params![
-                job.id,
-                job.input,
-                key,
-                state,
-                data.summary,
-                ttl.filter(|_| data.waiting).map(|t| t as i64 * 1000),
-                data.input_digest.as_str()
-            ],
-        )?;
+        )?
+        .execute(params![
+            job.id,
+            job.input,
+            key,
+            state,
+            data.summary,
+            ttl.filter(|_| data.waiting).map(|t| t as i64 * 1000),
+            data.input_digest.as_str()
+        ])?;
         tx.commit()?;
         Ok(json!({"id":job.id,"created":true,"state":state,"request":key}))
     }
@@ -488,49 +491,64 @@ impl Store {
         let worker_limit = grants.len();
         grants.truncate(groups.len());
         let workers = grants.len();
-        let home = self.home.clone();
-        let (send, recv) = std::sync::mpsc::sync_channel(workers);
-        std::thread::scope(|scope| {
-            for (lane, grant) in grants.into_iter().enumerate() {
-                let (tx, plan, path, groups) = (send.clone(), p, home.as_path(), &groups);
-                scope.spawn(move || {
-                    let _grant = grant;
-                    for (name, indices) in groups.iter().skip(lane).step_by(workers) {
-                        let result = scan(path, name, plan, JsonIntegers::Numbers);
-                        if tx.send((indices, result)).is_err() {
-                            break;
-                        }
+        // Only the writer persists results, with a separate approval and
+        // receipt for each job in the original manifest.
+        let mut record = |store: &mut Self, indices: &[usize], result: Result<Evidence>| {
+            scans += 1;
+            for &i in indices {
+                let job = &jobs[i];
+                let receipt = match &result {
+                    Ok(data) => store
+                        .persist(job, data, program, ttl)
+                        .map_err(|e| format!("{e:#}")),
+                    Err(e) => Err(format!("{e:#}")),
+                };
+                items[i] = match receipt {
+                    Ok(r) => {
+                        created += usize::from(r["created"] == true);
+                        r
                     }
-                });
+                    Err(error) => {
+                        errors += 1;
+                        json!({"id":job.id, "error":error})
+                    }
+                };
             }
-            drop(send);
-            // The writer consumes each bounded summary once, retaining only
-            // the per-job receipts in manifest order. No cross-batch cache.
-            for (indices, result) in recv {
-                scans += 1;
-                for &i in indices {
-                    let job = &jobs[i];
-                    let receipt = match &result {
-                        Ok(data) => self
-                            .persist(job, data, program, ttl)
-                            .map_err(|e| format!("{e:#}")),
-                        Err(e) => Err(format!("{e:#}")),
-                    };
-                    items[i] = match receipt {
-                        Ok(r) => {
-                            created += usize::from(r["created"] == true);
-                            r
+        };
+        if let [(name, indices)] = groups.as_slice() {
+            // One scan has no other work to overlap. Release the slot
+            // before committing even when many jobs share this input.
+            let result = scan(&self.home, name, p, JsonIntegers::Numbers);
+            drop(grants);
+            record(self, indices, result);
+        } else {
+            let home = self.home.clone();
+            let (send, recv) = std::sync::mpsc::sync_channel(workers);
+            std::thread::scope(|scope| {
+                for (lane, grant) in grants.into_iter().enumerate() {
+                    let (tx, plan, path, groups) = (send.clone(), p, home.as_path(), &groups);
+                    scope.spawn(move || {
+                        let _grant = grant;
+                        for (name, indices) in groups.iter().skip(lane).step_by(workers) {
+                            let result = scan(path, name, plan, JsonIntegers::Numbers);
+                            if tx.send((indices, result)).is_err() {
+                                break;
+                            }
                         }
-                        Err(error) => {
-                            errors += 1;
-                            json!({"id":job.id, "error":error})
-                        }
-                    };
+                    });
                 }
-            }
-        });
-        Ok(json!({"created":created, "errors":errors, "items":items,
-            "worker_limit":worker_limit, "scan_workers":workers, "input_scans":scans}))
+                drop(send);
+                for (indices, result) in recv {
+                    record(self, indices, result);
+                }
+            });
+        }
+        // Move the receipts into the envelope. Serializing them through
+        // json! would build another array and copy every request string.
+        let mut batch = json!({"created":created, "errors":errors,
+            "worker_limit":worker_limit, "scan_workers":workers, "input_scans":scans});
+        batch["items"] = Value::Array(items);
+        Ok(batch)
     }
     fn saved_job(row: &rusqlite::Row<'_>) -> Result<Value> {
         let mut job = json!({

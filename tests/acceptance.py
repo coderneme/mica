@@ -8487,6 +8487,24 @@ await llm.analyze()"""
                          [item["request"] for item in first["items"]])
         self.assertEqual(client.tool("show", id="c")["expires_at_ms"], saved["expires_at_ms"])
 
+        # A shared scan must still check each request against its own job.
+        pinned = [dict(job, request=receipt["request"])
+                  for job, receipt in zip(jobs, retry["items"], strict=True)]
+        pinned[1]["request"] = pinned[0]["request"]
+        verified = client.tool("batch", jobs=pinned, ttl_seconds=600)
+        self.assertEqual((verified["created"], verified["errors"], verified["input_scans"]), (0, 1, 1))
+        self.assertEqual(verified["items"], [retry["items"][0],
+                                             dict(id="a", error="request does not match this job"),
+                                             retry["items"][2]])
+
+        # A scan failure applies to every alias, in manifest order.
+        self.fixture.write_bytes(b'{"status":"failed","signature":"x","duration_ms":3,"note":"\xff"}\n')
+        invalid = client.tool("batch", jobs=jobs, ttl_seconds=600)
+        self.assertEqual((invalid["created"], invalid["errors"], invalid["input_scans"]), (0, 3, 1))
+        self.assertEqual([r["id"] for r in invalid["items"]], ["c", "a", "b"])
+        self.assertTrue(all("invalid record at row 1" in r["error"] for r in invalid["items"]))
+        self.assertEqual(scan_files(), locks)
+
         self.fixture.write_bytes(EXAMPLE.read_bytes() * 2)
         changed = client.tool("batch", jobs=[jobs[0], {"id": "new", "input": "ci.jsonl"}],
                               ttl_seconds=600)
