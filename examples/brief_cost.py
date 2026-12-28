@@ -38,7 +38,10 @@ print(json.dumps([dict(key=k, sum=s[k]) for k in sorted(s, key=lambda k: (-s[k],
 
 
 def receive(raw, expected):
-    rows = json.loads(raw)
+    check_rows(json.loads(raw), expected)
+
+
+def check_rows(rows, expected):
     if rows != expected or any(type(r["sum"]) is not int for r in rows):
         raise ValueError("wrong ranking, fields or types")
 
@@ -55,7 +58,7 @@ def repair(cmd, data, expected):
                 feedback="invalid\n", correction_bytes=len(good.encode()))
 
 
-def report(home, *, with_jq=False, map_python=map):
+def report(home, *, with_jq=False, map_python=map, rankings=None):
     instructions, questions = load_questions()
     tools = dict(TOOLS, function=HELPER)
     rows = []
@@ -72,10 +75,17 @@ def report(home, *, with_jq=False, map_python=map):
         def run_python(raw):
             return sp.check_output(cmds["python"], input=raw)
 
-        for raw, reply in zip(inputs.values(), map_python(run_python, inputs.values()), strict=True):
-            expected = answer(task, raw)["top"]
+        for (label, raw), reply in zip(inputs.items(), map_python(run_python, inputs.values()), strict=True):
+            ref = answer(task, raw)
+            expected = ref["top"]
             receive(reply, expected)
-            receive(sp.check_output(cmds["mica"], input=raw), expected)
+            if rankings is None:
+                receive(sp.check_output(cmds["mica"], input=raw), expected)
+            else:
+                ranking = rankings(f"{task}.{label}", raw, script=source["mica"])
+                if ranking["groups"] != ref["groups"]:
+                    raise ValueError(f"{task}.{label}: wrong group count")
+                check_rows(ranking["top"], expected)
             if with_jq:
                 receive(sp.check_output(cmds["jq"], input=raw), expected)
             receive(rank(BytesIO(raw), *json.loads(source["function"])), expected)

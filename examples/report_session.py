@@ -6,7 +6,7 @@ import subprocess as sp
 import tempfile
 
 
-def read_report(line, request_id, expected=None, *, select=False, summary_text=False):
+def read_report(line, request_id, expected=None, *, select=False, summary_text=False, rankings=False):
     """Match the entire reply to the host's copy of the approved request."""
     if not line.endswith(b"\n"):
         raise ValueError("incomplete Mica reply")
@@ -19,6 +19,26 @@ def read_report(line, request_id, expected=None, *, select=False, summary_text=F
         actual = (reply.pop("program_sha256", None), reply.pop("input_sha256", None))
         if actual != expected:
             raise ValueError("unexpected Mica receipt")
+    if rankings:
+        if select or summary_text or set(reply) != {"id", "groups", "top"}:
+            raise ValueError("expected a ranking with its group count")
+        n, top = reply["groups"], reply["top"]
+        if type(n) is not int or not 0 <= n <= 2048:
+            raise ValueError("invalid group count")
+        if isinstance(top, list):
+            lengths = [len(top)]
+        elif isinstance(top, dict) and all(isinstance(v, list) for v in top.values()):
+            if set(top) == {"count", "sum"}:
+                lengths = [len(v) for v in top.values()]
+            elif set(top) == {"increases", "decreases"}:
+                lengths = [sum(map(len, top.values()))]
+            else:
+                raise ValueError("unknown ranking lists")
+        else:
+            raise ValueError("missing ranking list")
+        if any(size > n or bool(size) != bool(n) for size in lengths):
+            raise ValueError("inconsistent ranking length")
+        return dict(groups=n, top=top)
     if select or summary_text:
         # Return the original UTF-8 bytes. Never reconstruct them by
         # serializing the receiver's interpretation of the numbers.
@@ -39,9 +59,13 @@ def read_report(line, request_id, expected=None, *, select=False, summary_text=F
 
 
 @contextmanager
-def report_session(command, *, approvals=None, allow_select=False, summary_text=False):
+def report_session(command, *, approvals=None, allow_select=False, summary_text=False, rankings=False):
     """For forwarded replies keep (program, input) digests by ID in the host."""
     options = ["--session"]
+    if rankings:
+        if allow_select or summary_text:
+            raise ValueError("rankings require reports without summary_text")
+        options.append("--rankings")
     if allow_select:
         options.append("--allow-select")
     if summary_text:
@@ -63,7 +87,7 @@ def report_session(command, *, approvals=None, allow_select=False, summary_text=
             proc.stdin.write(wire)
             proc.stdin.flush()
             return read_report(proc.stdout.readline(), request_id, expected,
-                               select=select, summary_text=summary_text)
+                               select=select, summary_text=summary_text, rankings=rankings)
 
         yield report
         proc.stdin.close()

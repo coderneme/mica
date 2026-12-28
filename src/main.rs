@@ -373,6 +373,9 @@ enum Command {
         /// Return each full report as the exact run output in summary_text, including its final LF.
         #[arg(long, requires = "session")]
         summary_text: bool,
+        /// Keep groups and top with the ID and any receipts, after full report validation.
+        #[arg(long, requires = "session", conflicts_with_all = ["summary_text", "allow_select"])]
+        rankings: bool,
         /// Also allow jsonl.select to return exact JSONL in the reply's jsonl string.
         #[arg(long, requires = "session")]
         allow_select: bool,
@@ -690,6 +693,7 @@ fn execute(cli: Cli, integers: JsonIntegers) -> Result<Option<Value>> {
             session,
             receipts,
             summary_text,
+            rankings,
             allow_select,
             parts,
             partials,
@@ -733,6 +737,7 @@ fn execute(cli: Cli, integers: JsonIntegers) -> Result<Option<Value>> {
                         integers,
                         receipts,
                         summary_text,
+                        rankings,
                         allow_select,
                     },
                     || slots::acquire(&cli.home, 1, wait),
@@ -799,12 +804,10 @@ fn execute(cli: Cli, integers: JsonIntegers) -> Result<Option<Value>> {
             };
             // Project only after the full summary has passed validation and size limits.
             if top_only {
-                #[derive(serde::Deserialize)]
-                struct Ranked<'a> {
-                    #[serde(borrow)]
-                    top: &'a serde_json::value::RawValue,
-                }
-                let top = serde_json::from_slice::<Ranked>(&output)?.top;
+                let top = serde_json::from_slice::<
+                    mica_runtime::cli::Ranking<&serde_json::value::RawValue>,
+                >(&output)?
+                .top;
                 println!("{top}");
             } else {
                 io::stdout().lock().write_all(&output)?;

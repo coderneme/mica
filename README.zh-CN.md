@@ -30,7 +30,7 @@ cargo build --release --locked --bin mica
 ./target/release/mica run --top-only examples/size-short.mica < examples/files.jsonl
 ```
 
-去掉 `--top-only` 可查看完整报告。`matched` 是命中行数，`groups` 减去 `top` 的长度就是没显示的组数。遇到格式错误的记录，命令会报错，不会输出部分答案。
+去掉 `--top-only` 可查看完整报告。`matched` 是命中行数，`groups` 减去 `top` 的长度就是没显示的组数。不能漏审时，可[在截榜前检查组数](GUIDE.zh-CN.md#检查达标组数)。多次决策可[在会话中保留排名和组数](GUIDE.zh-CN.md#在会话中保留排名和组数)。遇到格式错误的记录，命令会报错，不会输出部分答案。
 
 ## 运行原理
 

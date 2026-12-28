@@ -243,7 +243,8 @@ impl RowRequirement {
 
 /// Inclusive bounds. Finished sums use two integers. An input may also
 /// use the exact value of another column from the same record.
-#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct IntegerBounds<T = i64> {
     pub min: T,
     pub max: T,
@@ -253,6 +254,7 @@ pub struct IntegerBounds<T = i64> {
 enum RangeTarget {
     Input(usize),
     Sum,
+    Groups,
     List(ListIndex),
 }
 
@@ -322,6 +324,16 @@ impl IntegerBounds {
     pub fn contains(self, value: i64) -> bool {
         (self.min..=self.max).contains(&value)
     }
+
+    pub(crate) fn check_groups(self, groups: usize) -> Result<()> {
+        ensure!(
+            self.min >= 0 && self.max <= GROUP_LIMIT as i64 && self.contains(groups as i64),
+            "jsonl.require_range: {groups} qualifying groups before the cutoff, expected {}..{}",
+            self.min,
+            self.max
+        );
+        Ok(())
+    }
 }
 
 /// Applies to every input row before filtering.
@@ -370,6 +382,9 @@ impl RangeTarget {
                     "line {}, argument {position}: a complete interval needs integer bounds fixed for the whole input", arg.line
                 );
                 let Some(fields) = fields else {
+                    if let Self::Groups = self {
+                        bail!("line {}, argument {position}: .groups needs an integer bound or parameter", arg.line);
+                    }
                     if let Self::List(index) = self {
                         bail!("line {}, argument {position}: {}(.{field}) needs an integer bound or parameter", arg.line, index.scope.name());
                     }
@@ -1319,6 +1334,8 @@ pub(crate) struct ComparisonBounds {
     pub max_peak: Option<GroupUpperBound<i64>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_mean: Option<GroupUpperBound<MeanBound>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub require_groups: Option<IntegerBounds>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub require_top: Vec<TopRange>,
     #[serde(
@@ -2247,6 +2264,23 @@ impl Columns {
         lookup: Lookup<'_>,
         params: &mut Parameters,
     ) -> Result<()> {
+        // Assert the same pre-cutoff count exposed as summary.groups.
+        // This never filters out a departing group, even for a union.
+        if let ("jsonl.require_range", [col, min, max]) = (op, args) {
+            if col.text == ".groups" {
+                ensure!(
+                    self.bounds().require_groups.is_none(),
+                    "line {n}: duplicate jsonl.require_range on .groups"
+                );
+                let bounds = RangeTarget::Groups
+                    .parse("groups", [*min, *max], first + 1, None, false, params)?
+                    .constants();
+                self.check_group_limits(bounds)
+                    .with_context(|| format!("line {n}"))?;
+                self.comparison.get_or_insert_default().require_groups = Some(bounds);
+                return Ok(());
+            }
+        }
         // A current-only predicate could silently drop all departing groups.
         // Union totals account for every key after the shared row filters.
         ensure!(
@@ -2272,18 +2306,20 @@ impl Columns {
             }
         }
         ensure!(
-            self.bounds().require_top.is_empty() && self.bounds().require_selected.is_empty(),
+            self.bounds().require_groups.is_none()
+                && self.bounds().require_top.is_empty()
+                && self.bounds().require_selected.is_empty(),
             "line {n}: group filters must precede jsonl.require_range on the final ranking"
         );
         if op == "jsonl.require_range" {
             let [col, min, max] = args else {
                 bail!(
-                    "line {n}: expected a group sum or list measure and two bounds after grouping"
+                    "line {n}: expected .groups, a group sum or list measure and two bounds after grouping"
                 );
             };
             ensure!(
                 col.text == ".sum" && matches!(self.aggregate, Aggregate::Sum { .. } | Aggregate::Group { .. }),
-                "line {}, argument {first}: check .sum on every group, or use top(...) or selected(...) for a count, sum, share or combined mean", col.line
+                "line {}, argument {first}: check .groups before the cutoff, .sum on every group, or use top(...) or selected(...) for a count, sum, share or combined mean", col.line
             );
             ensure!(
                 self.require_sum.is_none(),

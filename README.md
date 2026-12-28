@@ -30,7 +30,7 @@ cargo build --release --locked --bin mica
 ./target/release/mica run --top-only examples/size-short.mica < examples/files.jsonl
 ```
 
-Leave off `--top-only` for the full report. It tells you how many rows matched and whether any groups were left out of the ranking. A malformed row stops the command before it prints an answer.
+Leave off `--top-only` for the full report. It tells you how many rows matched and whether any groups were left out of the ranking. To reject an extra qualifying group, [check the count before the cutoff](GUIDE.md#check-the-number-of-qualifying-groups). For repeated decisions [keep the count with each ranking](GUIDE.md#keep-the-group-count-with-a-short-ranking). A malformed row stops the command before it prints an answer.
 
 ## How it works
 

@@ -94,6 +94,14 @@ function append(lines, approval, jobs, pair) {
     }
     byId.delete(id);
     const {rows, matched, groups, input_bytes, top, ...criteria} = job.summary;
+    if (Object.hasOwn(rule, "require_groups")) {
+      const bounds = rule.require_groups;
+      if (!bounds || Object.keys(bounds).length !== 2 || !Number.isInteger(bounds.min) ||
+          !Number.isInteger(bounds.max) || bounds.min < 0 || bounds.max > 2048 ||
+          groups < bounds.min || groups > bounds.max) {
+        throw new Error("partial group count outside required range");
+      }
+    }
     if (!isDeepStrictEqual(criteria, rule) || !Array.isArray(top) || top.length !== groups ||
         !Number.isSafeInteger(rows) || rows < 0 || rows > 500000 || matched > rows ||
         (!filtered && rows !== matched)) {

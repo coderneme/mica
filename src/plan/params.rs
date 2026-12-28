@@ -329,6 +329,10 @@ impl Parameters {
             if let Some(bounds) = &cols.require_sum {
                 bounds.validate(".sum", false)?;
             }
+            if let Some(bounds) = cols.bounds().require_groups {
+                bounds.validate(".groups", false)?;
+                cols.check_group_limits(bounds)?;
+            }
             for (scope, ranges) in [
                 (ListScope::Top, &cols.bounds().require_top),
                 (ListScope::Selected, &cols.bounds().require_selected),
@@ -576,6 +580,17 @@ impl Use {
                     return self.set_bound(b, value);
                 }
                 (
+                    Slot::RangeMin(RangeTarget::Groups) | Slot::RangeMax(RangeTarget::Groups),
+                    Query::Records(cols),
+                ) => {
+                    let bounds = cols
+                        .comparison
+                        .as_mut()
+                        .and_then(|c| c.require_groups.as_mut())
+                        .context("parameter has no matching group count range")?;
+                    return self.set_bound(bounds, value);
+                }
+                (
                     Slot::RangeMin(RangeTarget::Sum) | Slot::RangeMax(RangeTarget::Sum),
                     Query::Records(cols),
                 ) => {
@@ -723,6 +738,7 @@ impl Prepared {
                 || cols.rank_source.is_some()
                 || cols.bounds().has_shares()
                 || cols.bounds().has_maxima()
+                || cols.bounds().require_groups.is_some()
                 || !cols.bounds().require_top.is_empty()
                 || cols.per_group.iter().any(|rule| rule.bound.is_upper())
             {

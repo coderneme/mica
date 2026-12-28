@@ -25,17 +25,12 @@ def read(name):
     return (ROOT / name).read_text(encoding="utf-8")
 
 
-def check_pool():
-    # Only independent local CLI calls. Keep the input order for diagnostics.
-    from concurrent.futures import ThreadPoolExecutor
-    return ThreadPoolExecutor(max_workers=2)
-
-
-def text_session(home):
+def walkthrough_session(home, *, rankings=False):
     from report_session import report_session
     if os.environ.get("MICA_TEST_SERIAL") == "1":
         return nullcontext()
-    return report_session([BIN, "--home", home, "run", "--scripts"], summary_text=True)
+    return report_session([BIN, "--home", home, "run", "--scripts"],
+                          rankings=rankings, summary_text=not rankings)
 
 
 @contextmanager
@@ -45,7 +40,8 @@ def python_checks():
     if os.environ.get("MICA_TEST_SERIAL") == "1":
         yield map
     else:
-        with check_pool() as pool:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=2) as pool:
             yield pool.map
 
 
@@ -71,6 +67,9 @@ class Walkthrough(unittest.TestCase):
                     self.assertIn(anchor, slugs[dest], (name, dest))
             for block in re.findall(FENCE + "json\n(.*?)\n" + FENCE, doc, re.S):
                 json.loads(block)
+            for block in re.findall(FENCE + "jsonl\n(.*?)\n" + FENCE, doc, re.S):
+                for line in block.splitlines():
+                    json.loads(line)
 
     def test_report_spec_in_guides(self):
         # Compare the approval literal with the host that Rust type-checks.
@@ -465,8 +464,8 @@ class Walkthrough(unittest.TestCase):
             if options not in seen or os.environ.get("MICA_TEST_SERIAL") == "1":
                 commands.append((cmd, expected))
             seen.add(options)
-        with check_pool() as pool:
-            outputs = pool.map(sp.check_output, (cmd for cmd, _ in commands))
+        with python_checks() as schedule:
+            outputs = schedule(sp.check_output, (cmd for cmd, _ in commands))
             for (cmd, expected), actual in zip(commands, outputs, strict=True):
                 self.assertEqual(actual, expected, cmd[2:])
 
@@ -522,8 +521,9 @@ class Walkthrough(unittest.TestCase):
         # Daily checks have no jq dependency. The optional replay also checks jq.
         for row in saved["tasks"]:
             row["exchanges"].pop("jq")
-        with tempfile.TemporaryDirectory() as tmp, python_checks() as project:
-            self.assertEqual(report(Path(tmp), map_python=project), saved)
+        with tempfile.TemporaryDirectory() as tmp, walkthrough_session(tmp, rankings=True) as rank, \
+                python_checks() as project:
+            self.assertEqual(report(Path(tmp), map_python=project, rankings=rank), saved)
 
     def test_questions(self):
         from question import GUIDE, handout
@@ -589,29 +589,44 @@ class Walkthrough(unittest.TestCase):
     def check_top_only(self, family, expected):
         from check_answer import varied_samples
         from short_queries import query
+        from sum_cost import encode
         from tasks import answer, task_inputs
 
         inputs = [(task, label, data) for task, path in task_inputs() if task.startswith(family + "-")
                   for label, data in varied_samples(task, path.read_bytes())]
         self.assertEqual(len(inputs), expected[0])
         full_bytes = list_bytes = truncated = 0
-        with tempfile.TemporaryDirectory() as tmp, check_pool() as pool:
-            def run(case):
-                task, label, data = case
-                cmd = [BIN, "--home", tmp, "run", "-e", query(task)]
-                try:
-                    full = sp.check_output(cmd, input=data)
-                    top = sp.check_output([*cmd, "--top-only"], input=data)
-                except sp.CalledProcessError as err:
-                    raise AssertionError((task, label)) from err
-                return full, top
-            for (task, label, data), (full, top) in zip(inputs, pool.map(run, inputs), strict=True):
+        with tempfile.TemporaryDirectory() as tmp, walkthrough_session(tmp) as report:
+            if report:
+                # Compare raw frames without re-encoding any received top list.
+                wire = b"".join(encode(dict(id=f"{task}.{label}", script=query(task), jsonl=data.decode()))
+                                for task, label, data in inputs)
+                proc = sp.run([BIN, "--home", tmp, "run", "--session", "--scripts", "--rankings"],
+                              input=wire, capture_output=True)
+                frames = proc.stdout.splitlines(keepends=True)
+                self.assertEqual(proc.returncode, 0, (proc.stderr, [r for r in frames if b'"error":' in r]))
+                self.assertEqual(len(frames), len(inputs))
+            for i, (task, label, data) in enumerate(inputs):
+                key = f"{task}.{label}"
+                source = query(task)
+                cmd = [BIN, "--home", tmp, "run", "-e", source]
                 ref = answer(task, data)
-                self.assertEqual(json.loads(full)["top"], ref["top"], (task, label))
-                wanted = json.dumps(ref["top"], ensure_ascii=False, separators=(",", ":"))
-                self.assertEqual(top, (wanted + "\n").encode(), (task, label))
+                wanted = encode(ref["top"])
+                try:
+                    full = report(key, data, script=source) if report else sp.check_output(cmd, input=data)
+                    if report:
+                        self.assertEqual(frames[i], encode(dict(id=key, groups=ref["groups"], top=ref["top"])), key)
+                    # Every original crosses the standalone CLI. The serial
+                    # control repeats every variant as two standalone commands.
+                    if not report or label == "original":
+                        self.assertEqual(sp.check_output([*cmd, "--top-only"], input=data), wanted, key)
+                except (sp.CalledProcessError, ValueError) as err:
+                    raise AssertionError((task, label)) from err
+                parsed = json.loads(full)
+                self.assertEqual(parsed["groups"], ref["groups"], key)
+                self.assertEqual(parsed["top"], ref["top"], key)
                 full_bytes += len(full)
-                list_bytes += len(top)
+                list_bytes += len(wanted)
                 truncated += ref["groups"] > len(ref["top"])
         self.assertEqual((len(inputs), full_bytes, list_bytes, truncated), expected)
 
@@ -816,7 +831,7 @@ jsonl.sum_by(.suite,.saved,all)"""
     def test_handoff(self):
         from handoff import receive, report
 
-        with tempfile.TemporaryDirectory() as tmp, text_session(tmp) as send, python_checks() as project:
+        with tempfile.TemporaryDirectory() as tmp, walkthrough_session(tmp) as send, python_checks() as project:
             actual = report(Path(tmp), session=send, map_python=project)
         saved = json.loads(read("evidence/handoff.json"))
         self.assertEqual(saved.pop("jq_version"), "jq-1.7.1")
@@ -859,7 +874,7 @@ jsonl.sum_by(.suite,.saved,all)"""
         from named_sum import report
 
         expected = json.loads(read("evidence/named-sum.json"))
-        with tempfile.TemporaryDirectory() as tmp, text_session(tmp) as send:
+        with tempfile.TemporaryDirectory() as tmp, walkthrough_session(tmp) as send:
             self.assertEqual(report(Path(tmp), session=send), expected)
         cases = expected["results"]
         self.assertEqual([(r["all_scopes"], r["summary"]["top"][0]["sum"]) for r in cases[:3]],

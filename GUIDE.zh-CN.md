@@ -53,7 +53,7 @@ return report(run, counts)
 [{"key":"map","sum":8192},{"key":"js","sum":6144},{"key":"css","sum":1024}]
 ```
 
-[91 组对照](tests/readme.py)的总输出从 **16,311** 减至 **4,677** 字节，数组逐项相同。其中 **30 组**还有未上榜的键。比如[工具日志](examples/usage.jsonl)里有四个工具的用量为正，按用量取前三名会漏掉 `format, lint`。要确认是否列全，请保留默认摘要，比较 `groups` 和 `top` 的长度。
+[91 组对照](tests/readme.py)的总输出从 **16,311** 减至 **4,677** 字节，数组逐项相同。其中 **30 组**还有未上榜的键。比如[工具日志](examples/usage.jsonl)里有四个工具的用量为正，按用量取前三名会漏掉 `format, lint`。要确认是否列全，可保留完整摘要，或用 [`--session --rankings`](#在会话中保留排名和组数) 比较 `groups` 和 `top` 的长度。
 
 这个选项可用于 `run` 从标准输入或[多份文件](#多份文件合计一次)读取数据，脚本可来自文件或 `-e`。单份名单没有达标组时得到 `[]`。[分别排名](#分别按次数和合计排名)或[查看增减](#同时找出增加和减少最多的组)时得到含两个数组的对象。完整摘要通过校验和大小检查后才会输出 `top`。`--manifest`、`--inputs`、`--session` 和 `--scripts` 需要保留每项的任务号，不能与此选项合用。
 
@@ -392,6 +392,22 @@ jsonl.at_least(.sum, 9)'
 * 按两项排名时两项都相等才算并列。[平均值](#按平均值排名)和[占比](#按命中占比排名)按精确分数比较。用 `separate` 或 `changes` 时两份名单各有 K 个名额，任一份拆开并列组就停止整份报告。两份名单合起来可能超过 K 个对象。
 * 用 `check` 或 `mica_check` 核对 `"limit":{"reject_split_ties":1}`。Rust 对照 `GroupLimit::RejectSplitTies(1)`。`run`、`counts` 和 `matched` 遇到跨名额并列都会失败。用 `err.downcast_ref::<mica::SplitTie>()` 读取名额和排序字段。
 * 报错时，未用 `--session` 的单次 `run` 的标准输出为空，`submit` 不创建新任务，`batch` 逐项返回错误。宿主应保留待决状态，不能把错误当作无人达标。调整名额或新增排序条件前要重新核准规则。
+
+### 检查达标组数
+
+宿主只有三个复核名额，要求所有达标工具都进入复核。[用量日志](examples/usage.jsonl)删掉最后一行，前三名仍是 `build` 10、`lint` 9 和 `test` 5。保留最后一行时，`format, lint` 也达标了。只看前三名就会漏掉第四个决定。
+
+```sh
+./target/release/mica run --top-only --arg slots=4 -e 'jsonl.at_least(.units, 1)
+jsonl.sum_by(.tool, .units, $slots)
+jsonl.require_range(.groups, 1, $slots)' < examples/usage.jsonl
+```
+
+四个名额可以列全。改成 `slots=3` 后，命令会报出四组达标，不输出排名。两处共用 `$slots` 可以保证名额和上限一致。需要检查有 51 个不同用例，同时只看单次耗时最高的三个，可在 `jsonl.max_by(.test, .elapsed_us, 3)` 后接 `jsonl.require_range(.groups, 51, 51)`。
+
+* 放在**最后一道组筛选之后**。全部输入合并后，按截榜和处理并列之前的 `groups` 检查一次。上下界都包含端点，可用 0 到 2,048 的整数或参数。下界为 1 时，空榜也会报错。分组前的 `.groups` 仍表示输入列。
+* 这里统计达标键的数量。`separate` 的两份名单共用一批达标键，每个键只算一次。`changes` 只数两边有非零变化的键，使用 `"union"` 时也一样。要把两份名单列全，可用 [`all`](#交付所有达标组)。不同的键集可以有相同的大小，要核对**具体有哪些记录**，请用[预先批准的标识清单](#核对预先批准的标识清单)。
+* `check`、`mica_check` 和完整报告在 `require_groups` 中列出 `min` 和 `max`。程序采用 `quote_wide`。不满足约束时，即使用 `--top-only` 也会停止交付，不保存任务或请求回复。Rust 宿主检查 `ReportSpec.require_groups`。原先用结构体字面量构造预期的代码，若无需这项检查，请补上 `require_groups: None`。
 
 ### 交付所有达标组
 
@@ -1688,6 +1704,7 @@ let approved = ReportSpec {
     group_types: vec![mica::FieldType::Text],
     metric: Metric::Sum("units"),
     require_sum: None,
+    require_groups: None,
     require_top: &[],
     require_pairs: BTreeMap::new(),
     pair_before_filter: false,
@@ -2515,6 +2532,26 @@ python3 examples/report_session.py
 * **转交或重试。** 重启后编号可以重复。加 `--receipts` 后，每次都要提供 `input_sha256`。固定规则在启动时提供 `--program-sha256`，变更规则时每条提供 `program_sha256`。成功回复在 `id` 和结果旁附上核对过的两项小写摘要。失败时仍只返回 `id` 和 `error`。采用结果前，把编号和两项摘要与宿主批准时独立保留的记录逐一比对。示例中两份清单都是 6 行、303 字节，误用同编号的旧回复就会放行变大的构建。这两项摘要只标明程序和输入，不能证明回复来自谁，也不检查报告内容是否被改写。使用可信通道，需要逐字节核对时可[原样转交完整报告](#原样转交完整报告)。
 * **交付。** 核对预期 `id`，默认检查 `summary` 或 `error`。宿主主动[允许选列](#在会话中转交选列结果)后，成功的选列会用 `jsonl` 替代 `summary`。规则被拒、摘要不符或行数据错误时，该编号返回错误，后续独立请求可使用新编号继续。不要把错误当作零命中。正常读到结尾时，全部成功退出 0，有拒绝项退出 2。消息结构错误、编号重复、缺少末尾换行或读写失败时停止并退出 1。此前完整回复仍有效。未收到完整回复的请求保持待核对。需要整批成功才交付时，沿用 `--inputs` 或 `--scripts` 的数组形式。
 * **范围。** 编号规则同 `--inputs`，共 1–100 个不同编号。每行编码后含末尾换行最多 256 KiB。保留 UTF-8 原文，避免先转换数字，按需[给大整数加引号](#跨语言交付大整数)。每份同步报告独立扫描，限 8 KiB。CLI 在写回复和等待下一条之前释放扫描槽，不保存任务。不支持整条流的 `--input-sha256`、`--top-only`、等待或输入清单。Rust 可直接复用 `Program` 或绑定 `Template`。需要用 MCP 保存任务时用 `mica_check` 和 `mica_submit`。
+
+### 在会话中保留排名和组数
+
+如果下一步取决于名单有没有列全，`run --session --rankings` 可一起返回任务编号、`groups` 和 `top`。下面两次的第一名相同，第二次有一个工具没有上榜。
+
+```sh
+printf '%s\n' \
+  '{"id":"a","jsonl":"{\"tool\":\"lint\",\"units\":9}\n"}' \
+  '{"id":"b","jsonl":"{\"tool\":\"lint\",\"units\":9}\n{\"tool\":\"test\",\"units\":5}\n"}' |
+  ./target/release/mica run --session --rankings -e 'jsonl.sum_by(.tool,.units,1)'
+```
+
+```jsonl
+{"id":"a","groups":1,"top":[{"key":"lint","sum":9}]}
+{"id":"b","groups":2,"top":[{"key":"lint","sum":9}]}
+```
+
+* 完整报告仍须通过全部检查并满足 8 KiB 上限。单份名单可比较 `groups` 和 `top` 的长度。希望在交付前拦下超额结果，可在脚本中[检查达标组数](#检查达标组数)。组数无法说明上游是否漏发了输入。需要总体变化、筛选条件或门槛时，请保留完整摘要。
+* 固定规则和 `--scripts` 都可用。`--receipts` 另外返回核准过的程序和输入摘要。错误不能当作空名单。交给使用双精度浮点数的宿主前请用 `quote_wide`。`--rankings` 不能与 `--allow-select`、`--summary-text` 或 `--top-only` 同用。MCP 保存的任务仍保留完整摘要。
+* 对[91 份练习输入](tests/readme.py)，使用相同的 `题号.变体` 编号，完整会话回复共 19,837 字节，排名回复共 8,840 字节。排名加两份回执后共 23,946 字节。这里计入外层字段和换行，不含请求字节，不能据此推算模型费用。
 
 ### 原样转交完整报告
 
@@ -3566,6 +3603,8 @@ sh scripts/verify.sh source
 [完整题面](examples/question.py)和[短题面](examples/brief.py)在同一解释器内走各自的命令行参数解析，逐字节检查全部 40 份输出。每种选项组合另起一次进程复核。设 `MICA_TEST_SERIAL=1` 时还会用独立命令核对全部 40 份。
 
 做[交接](examples/handoff.py)、[求和](examples/sum_cost.py)和[短题面](examples/brief_cost.py)检查时，最多两个独立的 Python 命令与一次 Mica 扫描并行。交接和[指定键求和](examples/named_sum.py)使用[报告原文](#原样转交完整报告)在会话中核对字节和摘要。交接中的错误行和每类原始输入仍逐次启动独立进程。设置 `MICA_TEST_SERIAL=1` 时，这些对照依次运行，每份报告用独立命令取得。
+
+另用 Python 独立答案逐字节核对 91 份输入的[排名回复](#在会话中保留排名和组数)，包括任务编号和达标组数。30 道原题都保留独立的 `--top-only` 调用。设置 `MICA_TEST_SERIAL=1` 时，91 份输入全部逐份独立调用完整报告和只取名单两条命令。
 
 [验收](tests/acceptance.py)前两组和一组[期限检查](tests/scheduling.py)在三个进程中并行。过期检查仍实际等待。每个验收解释器先执行一次 `init`，后续各项把空库原始字节写入各自的新临时目录。用例之间不共享运行中的数据库。宿主按清单顺序打印结果，三组都结束后再运行包含自有工作线程的最后一组。任一组失败，整轮检查就失败。在日常命令前设置 `MICA_TEST_SERIAL=1`，可让四组依次运行并逐项执行 `init`。各项用时可能重叠，比较实际等待时间请计量整条命令。
 

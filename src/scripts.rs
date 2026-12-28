@@ -243,13 +243,27 @@ pub struct SessionOptions {
     pub integers: JsonIntegers,
     pub receipts: bool,
     pub summary_text: bool,
+    pub rankings: bool,
     pub allow_select: bool,
+}
+
+// Both CLI projections read the validated summary. Keep the original
+// spelling of every integer, key and escape inside the ranking.
+#[derive(Deserialize)]
+pub struct Ranking<T> {
+    pub groups: usize,
+    pub top: T,
 }
 
 #[derive(Serialize)]
 #[serde(untagged)]
 enum Reply<'a> {
     Report(Report<'a>),
+    Ranking {
+        id: &'a str,
+        groups: usize,
+        top: Box<RawValue>,
+    },
     SummaryText {
         id: &'a str,
         summary_text: String,
@@ -280,6 +294,11 @@ impl<'a> Reply<'a> {
         options: SessionOptions,
     ) -> Result<Self> {
         match local {
+            plan::Local::Report(plan) if options.rankings => {
+                let (summary, _) = stream::read_counted(&mut raw, plan, options.integers)?;
+                let Ranking { groups, top } = serde_json::from_str(&summary)?;
+                return Ok(Self::Ranking { id, groups, top });
+            }
             plan::Local::Report(plan) if !options.summary_text => {
                 return Ok(Self::Report(scan(id, raw, plan, options.integers)?));
             }
@@ -356,6 +375,10 @@ pub fn session<G>(
     options: SessionOptions,
     mut acquire: impl FnMut() -> Result<G>,
 ) -> Result<usize> {
+    ensure!(
+        !options.rankings || !(options.allow_select || options.summary_text),
+        "--rankings only accepts synchronous reports without --summary-text"
+    );
     let mut ids = HashSet::new();
     let mut last = None;
     let mut errors = 0;

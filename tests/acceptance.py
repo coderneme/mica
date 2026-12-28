@@ -2589,7 +2589,8 @@ return report(run, review, reply)"""
             return b"".join((json.dumps(dict(account=k, units=v))+"\n").encode()
                             for k, v in [(a, a), (b, n)])
 
-        base = 'jsonl.max_by(.account:int,.units,all)\njsonl.report("quote_wide")'
+        base = ('jsonl.max_by(.account:int,.units,all)\njsonl.require_range(.groups,2,2)\n'
+                'jsonl.report("quote_wide")')
         previous = run(base, events(a))
         rule = """r = jsonl.read(run)
 g = jsonl.max_by(r,.account:int,.units,1)
@@ -2611,6 +2612,8 @@ return report(run,larger,answer)"""
         for stale in [run(base.replace("max_by", "sum_by"), events(a)),
                       dict(previous, value="refund"), dict(previous, max_by="account"),
                       dict(previous, require_sum=dict(min=0, max=10)),
+                      dict(previous, require_groups=dict(min=0, max=1)),
+                      dict(previous, require_groups=[2, 2]),
                       dict(previous, top=[dict(one, max=a), two]),
                       dict(previous, top=[dict(one, sum=str(a)), two]),
                       dict(previous, top=[one]), dict(previous, limit=2)]:
@@ -4327,7 +4330,8 @@ return report(run,over,reply,"quote_wide")"""
             jobs.append(dict(id=f"charges{i}", input=file, input_sha256=sha256(data).hexdigest()))
         m = MCP(self.args)
         self.addCleanup(m.close)
-        source = 'jsonl.group_by(.account: int,.units,.sum,all)\njsonl.report("quote_wide")'
+        source = ('jsonl.group_by(.account: int,.units,.sum,all)\n'
+                  'jsonl.require_range(.groups,2,2)\njsonl.report("quote_wide")')
         pin = m.tool("check", script=source, pin=True, requests=jobs)
         batch = [dict(job, request=receipt["request"]) for job,receipt in zip(jobs,pin["requests"],strict=True)]
         created = m.tool("batch", program_sha256=pin["program_sha256"], jobs=batch, workers=2)
@@ -5081,6 +5085,117 @@ return report(run, g, reply, "quote_wide")"""
         with self.assertRaisesRegex(ValueError, "missing grouping field"):
             client.tool("submit", id="standalone", input="original.jsonl", script=receiver, args=["n=1"])
         self.assertEqual(client.tool("status")["waiting"], 0)
+
+    def test_group_count_before_wait(self):
+        from hashlib import sha256
+
+        raw = (ROOT / "examples/usage.jsonl").read_bytes()
+        small = b"".join(raw.splitlines(keepends=True)[:-1])
+        source = 'jsonl.at_least(.units,1)\njsonl.sum_by(.tool,.units,$slots)'
+        guard = source + '\njsonl.require_range(.groups,1,$slots)'
+        cmd = [*self.args, "run", "--top-only", "--arg", "slots=3", "-e"]
+        ranking = sp.check_output([*cmd, source], input=small)
+        self.assertEqual(sp.check_output([*cmd, source], input=raw), ranking)
+        self.assertEqual(sp.check_output([*cmd, guard], input=small), ranking)
+        failure = sp.run([*cmd, guard], input=raw, capture_output=True)
+        self.assertEqual((failure.returncode, failure.stdout), (1, b""))
+        self.assertIn(b"4 qualifying groups", failure.stderr)
+
+        jobs = []
+        for name, data in [("fits", small), ("hidden", raw)]:
+            path = self.inputs / (name + ".jsonl")
+            path.write_bytes(data)
+            jobs.append(dict(id=name, input=path.name, input_sha256=sha256(data).hexdigest()))
+        review = guard + '\nawait llm.analyze("positions")'
+        opts = ["--fields", ".tool:text,.units:int", "--arg", "slots=3", "--pin"]
+        checked = self.cli("check", "-e", review, *opts)
+        self.assertEqual(checked["plan"]["require_groups"], dict(min=1, max=3))
+        self.assertNotEqual(checked["program_sha256"], self.cli(
+            "check", "-e", source + '\nawait llm.analyze("positions")', *opts)["program_sha256"])
+        host = MCP(self.args)
+        self.addCleanup(host.close)
+        pin = host.tool("check", script=review, args=["slots=3"], fields=opts[1], requests=jobs, pin=True)
+        self.assertEqual(checked["program_sha256"], pin["program_sha256"])
+
+        def submit(i):
+            return host.tool("submit", **jobs[i], program_sha256=pin["program_sha256"],
+                             request=pin["requests"][i]["request"])
+
+        with self.assertRaisesRegex(ValueError, "4 qualifying groups"):
+            submit(1)
+        self.assertIn("job not found", self.cli("show", "hidden", code=1)["error"])
+        self.assertEqual(submit(0)["state"], "waiting")
+        host.close()
+        ticket = pin["requests"][0]
+        summary = self.cli("show", ticket["id"], "--request", ticket["request"])["summary"]
+        self.assertEqual(summary["require_groups"], dict(min=1, max=3))
+        self.assertEqual(summary["top"], json.loads(ranking))
+
+    def test_ranking_session(self):
+        from hashlib import sha256
+        from report_session import read_report, report_session
+
+        n = 2**53 + 1
+        raw = b"".join((json.dumps(dict(team=k, units=v))+"\n").encode()
+                       for k, v in [('a, "b"', n), ("c", n-1)])
+        src = 'jsonl.max_by(.team,.units,1)\njsonl.report("quote_wide")'
+        cmd = [*self.args, "run", "--session", "--rankings"]
+
+        def pack(obj):
+            return (json.dumps(obj, separators=(",", ":"))+"\n").encode()
+
+        item = dict(id="peak", jsonl=raw.decode(), input_sha256=sha256(raw).hexdigest())
+        fixed = [*cmd, "-e", src]
+        top = sp.check_output([*self.args, "run", "--top-only", "-e", src], input=raw)
+        frame = sp.check_output(fixed, input=pack(item))
+        self.assertEqual(frame, b'{"id":"peak","groups":2,"top":'+top.rstrip(b"\n")+b"}\n")
+        result = read_report(through_binary64(frame), "peak", rankings=True)
+        self.assertEqual(result, dict(groups=2, top=[dict(key='a, "b"', max=str(n))]))
+        for bad in [dict(groups=True), dict(groups=0), dict(groups=2049), dict(top=None),
+                    dict(top=[]), dict(top=dict(other=[])), dict(extra=1)]:
+            with self.assertRaises(ValueError):
+                read_report(pack(dict(result, id="peak", **bad)), "peak", rankings=True)
+
+        def signed(code, name):
+            digest = self.cli("check", "-e", code, "--pin")["program_sha256"]
+            return dict(item, id=name, script=code, program_sha256=digest)
+
+        first = signed(src, "peak")
+        over = signed("jsonl.max_by(.team,.units,1)\njsonl.require_range(.groups,0,1)", "over")
+        pair = signed('jsonl.group_by(.team,.units,separate,1)\njsonl.report("quote_wide")', "pair")
+        jobs = [first, over, dict(first, id="bad", input_sha256="0"*64), pair]
+        proc = sp.run([*cmd, "--scripts", "--receipts"], input=b"".join(map(pack, jobs)), capture_output=True)
+        self.assertEqual(proc.returncode, 2)
+        lines = proc.stdout.splitlines(keepends=True)
+        self.assertEqual(len(lines), 4)
+        approvals = {j["id"]: (j["program_sha256"], j["input_sha256"]) for j in jobs}
+        self.assertEqual(read_report(lines[0], "peak", approvals["peak"], rankings=True), result)
+        self.assertIn("2 qualifying groups", json.loads(lines[1])["error"])
+        self.assertIn("mismatch", json.loads(lines[2])["error"])
+        separate = read_report(lines[3], "pair", approvals["pair"], rankings=True)
+        self.assertEqual(set(separate["top"]), {"count", "sum"})
+        with report_session([*self.args, "run", "--scripts"], rankings=True, approvals=approvals) as send:
+            self.assertEqual(send("peak", raw, script=src, program_sha256=first["program_sha256"]), result)
+
+        # Only b and c changed. The unchanged key belongs to the population,
+        # but never occupies a position in either direction of a change list.
+        moves = b"".join(pack(dict(k=k, p=p, n=v)) for k,p,v in
+                         [("a", 1, 5), ("a", 2, 5), ("b", 1, 2), ("c", 2, 3)])
+        rule = ('jsonl.equals(.p,2)\njsonl.group_by(.k,.n,changes(.sum,same_metric(.p==1),"union"),1)'
+                '\njsonl.require_range(.groups,2,2)')
+        with report_session([*self.args, "run", "--scripts"], rankings=True) as send:
+            changes = send("changes", moves, script=rule)
+            self.assertEqual(changes["groups"], 2)
+            self.assertEqual(changes["top"]["decreases"][0]["key"], "b")
+            self.assertEqual(changes["top"]["increases"][0]["key"], "c")
+            empty = send("empty", raw, script='jsonl.equals(.team,"no")\n' + src)
+            self.assertEqual(empty, dict(groups=0, top=[]))
+
+        for flags in [["--allow-select"], ["--summary-text"], ["--top-only"]]:
+            invalid = sp.run([*fixed, *flags], input=pack(item), capture_output=True)
+            self.assertEqual((invalid.returncode, invalid.stdout), (2, b""))
+        invalid = sp.run([*cmd, "-e", "jsonl.select(.team:text)"], input=pack(item), capture_output=True)
+        self.assertEqual((invalid.returncode, invalid.stdout), (1, b""))
 
     def test_top_only(self):
         home = self.home / "standalone"

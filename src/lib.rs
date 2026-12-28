@@ -30,7 +30,7 @@ pub use scripts::{check_scripts, run_scripts};
 #[doc(hidden)]
 pub mod cli {
     pub use crate::request::validate_ttl;
-    pub use crate::scripts::{session, SessionOptions};
+    pub use crate::scripts::{session, Ranking, SessionOptions};
     pub mod parts {
         pub use crate::parts::{expected_digest, note_sources, run, run_inputs, saved_input, scan};
     }
@@ -266,6 +266,8 @@ pub struct ReportSpec<'a> {
     pub metric: Metric<'a>,
     /// Check each final sum before group filters and ranking.
     pub require_sum: Option<IntegerBounds>,
+    /// Qualifying keys after group filters, before tie handling and truncation.
+    pub require_groups: Option<IntegerBounds>,
     /// Ranges checked on the delivered list after ties and deduplication.
     pub require_top: &'a [TopRange],
     /// If nonempty, each checked identity must occur once per period in the same group.
@@ -589,6 +591,7 @@ impl Program {
             },
             min_total: columns.aggregate.single_filter().and_then(|f| f.min_total),
             require_sum: columns.require_sum.as_deref().copied(),
+            require_groups: columns.bounds().require_groups,
             require_top: &columns.bounds().require_top,
             per_group: &columns.per_group,
             min_prior_count: columns.bounds().min_prior_count,
@@ -6417,9 +6420,9 @@ jsonl.at_least(.count,$minimum)",
     fn saved_partials_preserve_keys_and_net_amounts() -> Result<()> {
         use serde_json::{json, Value};
         let producer = Program::compile(
-            "jsonl.group_by([.team,.id:int],.n,.sum,all)\njsonl.report(\"quote_wide\")",
+            "jsonl.group_by([.team,.id:int],.n,.sum,all)\njsonl.require_range(.groups,1,2)\njsonl.report(\"quote_wide\")",
         )?;
-        let read = "jsonl.read(\"quote_wide\",\"counted\")\njsonl.group_by([.key1,.key2:int],totals(.sum,.count),.sum,1)\njsonl.above(.sum,0)\njsonl.report(\"quote_wide\")";
+        let read = "jsonl.read(\"quote_wide\",\"counted\")\njsonl.group_by([.key1,.key2:int],totals(.sum,.count),.sum,1)\njsonl.above(.sum,0)\njsonl.require_range(.groups,1,1)\njsonl.report(\"quote_wide\")";
         let (consumer, binding, _) = ReportTemplate::compile_from_partials(read, &producer)?
             .bind(&[], JsonIntegers::Numbers)?;
         let data = [
@@ -6444,6 +6447,7 @@ jsonl.at_least(.count,$minimum)",
         )?;
         assert_eq!(seen, ["a", "b"]);
         let result: Value = serde_json::from_slice(&out)?;
+        assert_eq!(result["require_groups"], json!({"min":1,"max":1}));
         assert_eq!(
             result["top"],
             json!([{"key":["a,b","9007199254740993"],"count":3,"sum":1}])
@@ -8716,6 +8720,95 @@ jsonl.count_by([.stage, .tool], all)"#,
         assert_eq!(run(".sum", 20, 10)?["top"], json!([d, a, b, c]));
         assert_eq!(run(".count", 1, 12)?["top"], json!([]));
         assert_eq!(run("separate", 1, 12)?["top"], json!({"count":[],"sum":[]}));
+        Ok(())
+    }
+
+    #[test]
+    fn require_groups_before_the_cutoff() -> Result<()> {
+        use serde_json::{json, Value};
+        let src = "jsonl.at_least(.units,1)\njsonl.sum_by(.tool,.units,$slots)\njsonl.require_range(.groups,$least,$slots)";
+        let t = Template::compile(src)?;
+        for bad in [["least=4", "slots=3"], ["least=-1", "slots=2"]] {
+            assert!(t.bind(&bad).is_err());
+        }
+        let rule = t.bind(&["least=1", "slots=3"])?;
+        let data = include_bytes!("../examples/usage.jsonl").as_slice();
+        let split = data
+            .split_inclusive(|&c| c == b'\n')
+            .take(7)
+            .map(<[u8]>::len)
+            .sum::<usize>();
+        let (first, last) = data.split_at(split);
+        let report: Value = serde_json::from_slice(&rule.run(first)?)?;
+        assert_eq!(report["groups"], 3);
+        assert_eq!(report["require_groups"], json!({"min":1,"max":3}));
+        assert_eq!(
+            rule.report_spec().unwrap().require_groups,
+            Some(IntegerBounds { min: 1, max: 3 })
+        );
+        for err in [
+            rule.run(data).unwrap_err(),
+            rule.counts(data).unwrap_err(),
+            rule.matched(data).unwrap_err(),
+            rule.run_parts([last, first].map(InputPart::new), JsonIntegers::Numbers)
+                .unwrap_err(),
+        ] {
+            assert!(format!("{err:#}").contains("4 qualifying groups"));
+        }
+        let small = t.bind(&["least=0", "slots=4"])?;
+        assert_eq!(small.counts(data)?.groups, 4);
+        assert_eq!(rule.counts(first)?.groups, 3);
+        let one = b"{\"tool\":\"x\",\"units\":0}";
+        assert_eq!(small.counts(one.as_slice())?.groups, 0);
+        assert!(rule.run(one.as_slice()).is_err());
+        // Bound the candidate population independently of the visible list.
+        let top = Program::compile(
+            "jsonl.max_by(.tool,.units,1)\njsonl.above(.max,2)\njsonl.require_range(.groups,3,3)",
+        )?;
+        let result: Value = serde_json::from_slice(&top.run(data)?)?;
+        assert_eq!(result["groups"], 3);
+        assert_eq!(result["top"], json!([{"key":"lint","max":9}]));
+        Ok(())
+    }
+
+    #[test]
+    fn group_count_range_contracts() -> Result<()> {
+        let src = "jsonl.count_by(.k,with_ties(1))";
+        let data = b"{\"k\":\"a\"}\n{\"k\":\"b\"}".as_slice();
+        for tail in [
+            ".groups,-1,0",
+            ".groups,1,2049",
+            ".groups,5,4",
+            ".groups,1,.cap",
+            ".groups,.min,1",
+            ".groups,0,1,\"complete\"",
+        ] {
+            assert!(
+                Template::compile(&format!("{src}\njsonl.require_range({tail})")).is_err(),
+                "{tail}"
+            );
+        }
+        let guard = "jsonl.require_range(.groups,1,2)";
+        for tail in [guard, "jsonl.at_least(.count,2)"] {
+            assert!(Program::compile(&format!("{src}\n{guard}\n{tail}")).is_err());
+        }
+        assert!(
+            Program::compile("jsonl.count_value(.k,\"a\")\njsonl.require_range(.groups,2,2)")
+                .is_err()
+        );
+        let bound = Template::compile(&format!(
+            "{src}\njsonl.require_range(.groups,2,$cap)\njsonl.require_range(top(.count),2,2)"
+        ))?;
+        assert!(bound.bind(&["cap=2049"]).is_err());
+        assert!(bound.bind(&["cap=1"]).is_err());
+        assert_eq!(bound.bind(&["cap=2"])?.counts(data)?.groups, 2);
+        // Before grouping, .groups is still an ordinary input column.
+        let raw = Program::compile("jsonl.require_range(.groups,3000,3000)\njsonl.count_by(.k,1)")?;
+        assert!(raw.report_spec().unwrap().require_groups.is_none());
+        assert_eq!(
+            raw.counts(br#"{"k":"x","groups":3000}"#.as_slice())?.groups,
+            1
+        );
         Ok(())
     }
 

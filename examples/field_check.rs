@@ -118,6 +118,7 @@ fn tools_for_review<'a>(source: &str, open: impl FnOnce() -> &'a [u8]) -> Result
         group_types: vec![FieldType::Text],
         metric: Metric::Sum("units"),
         require_sum: None,
+        require_groups: None,
         require_top: &[],
         require_pairs: BTreeMap::new(),
         pair_before_filter: false,

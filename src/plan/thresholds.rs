@@ -307,10 +307,27 @@ impl Columns {
             max_sum: None,
             max_peak: None,
             max_mean: None,
+            require_groups: None,
             require_top: Vec::new(),
             require_selected: Vec::new(),
         };
         self.comparison.as_deref().unwrap_or(&EMPTY)
+    }
+
+    // Validate each endpoint independently at compile time. An unbound
+    // parameter temporarily holds 1, so only compare endpoints after binding.
+    pub(super) fn check_group_limits(&self, bounds: IntegerBounds) -> Result<()> {
+        ensure!(
+            [bounds.min, bounds.max]
+                .into_iter()
+                .all(|v| (0..=GROUP_LIMIT as i64).contains(&v)),
+            "jsonl.require_range on .groups needs bounds from 0 to {GROUP_LIMIT}"
+        );
+        ensure!(
+            self.named_key().is_none() || bounds.min <= 1,
+            "a named key can supply at most one group"
+        );
+        Ok(())
     }
 
     pub(super) fn require_list_range(

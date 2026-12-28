@@ -249,6 +249,8 @@ struct Report<'a> {
     matched: u32,
     groups: usize,
     limit: String,
+    #[serde(default, deserialize_with = "present")]
+    require_groups: Option<Named<IntegerBounds>>,
     top: Vec<Named<Item>>,
     output_integers: JsonIntegers,
     input_bytes: u64,
@@ -369,6 +371,9 @@ impl Report<'_> {
         );
         // Only row filters and input requirements can accompany a complete
         // ranking. A hidden group or a conditional denominator changes it.
+        if let Some(Named(bounds)) = self.require_groups {
+            bounds.check_groups(self.groups)?;
+        }
         for field in self.extra.keys() {
             ensure!(
                 matches!(field.as_str(), "input_counted" | "input_integers" | "require_unique"

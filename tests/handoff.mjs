@@ -119,6 +119,12 @@ const checks = {
   partial_node_reader(payload) {
     const [pin, jobs] = payload
     const input = partialInput(pin, jobs)
+    for (const range of [{min:1,max:1}, {min:2,max:2049}, null, [2,2]]) {
+      const [p, parts] = JSON.parse(JSON.stringify([pin, jobs]))
+      p.plan.require_groups = range
+      for (const part of parts) part.summary.require_groups = range
+      assert.throws(() => partialInput(p, parts), /group count/)
+    }
     assert.throws(() => partialInput(pin, jobs.slice(1)))
     assert.throws(() => partialInput(pin, [jobs[0],jobs[0]]))
     for (const name of ["max_sum", "max_count", "max_mean", "min_sum_share", "min_count_share", "max_sum_share", "max_count_share", "require_top"]) {

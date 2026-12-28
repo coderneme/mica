@@ -53,7 +53,7 @@ Four files qualify. The counts are **js × 2, css × 1, map × 1**. Each command
 [{"key":"map","sum":8192},{"key":"js","sum":6144},{"key":"css","sum":1024}]
 ```
 
-Across [91 comparisons](tests/readme.py), output fell from **16,311** to **4,677** bytes with identical arrays. In **30 cases**, the ranking omitted at least one key. For example, four tools in the [tool log](examples/usage.jsonl) have positive usage. The top three leave out `format, lint`. To check coverage, keep the default report and compare `groups` with the length of `top`.
+Across [91 comparisons](tests/readme.py), output fell from **16,311** to **4,677** bytes with identical arrays. In **30 cases**, the ranking omitted at least one key. For example, four tools in the [tool log](examples/usage.jsonl) have positive usage. The top three leave out `format, lint`. To check coverage, keep the full report or use [`--session --rankings`](#keep-the-group-count-with-a-short-ranking) and compare `groups` with the length of `top`.
 
 Use this option with `run` reading from stdin or [several files](#one-report-across-files), with a script file or `-e`. A single empty list is `[]`. [Separate rankings](#rank-count-and-sum-separately) and [changes](#rank-increases-and-decreases-together) return an object with two arrays. Mica validates the full summary and checks its size before printing `top`. `--manifest`, `--inputs`, `--session` and `--scripts` keep job IDs and cannot be combined with `--top-only`.
 
@@ -392,6 +392,22 @@ In the [log](examples/usage.jsonl), `lint` leads 9 to 8. The command returns `[{
 * A two-measure order requires equality on both measures. Mica compares [means](#rank-by-mean) and [shares](#rank-by-share) as exact fractions. With `separate` or `changes` each list gets K slots. If either list splits a tie, the entire report fails. The two lists together can contain more than K distinct groups.
 * Check `"limit":{"reject_split_ties":1}` in `check` or `mica_check`. Rust hosts check `GroupLimit::RejectSplitTies(1)`. A split tie fails `run`, `counts` and `matched`. Read the limit and ranking fields through `err.downcast_ref::<mica::SplitTie>()`.
 * On failure a single `run` without `--session` writes nothing to stdout, `submit` creates no new job and `batch` reports each affected item as an error. Leave the decision open. Treating failure as zero qualifiers would clear the review incorrectly. Obtain host approval for any change to the limit or ranking criteria.
+
+### Check the number of qualifying groups
+
+A reviewer has three slots and must see every qualifying tool. Drop the last row from [usage.jsonl](examples/usage.jsonl) and the top three still read `build` 10, `lint` 9 and `test` 5. With the last row present, `format, lint` qualifies too. The same three results would hide a fourth decision.
+
+```sh
+./target/release/mica run --top-only --arg slots=4 -e 'jsonl.at_least(.units, 1)
+jsonl.sum_by(.tool, .units, $slots)
+jsonl.require_range(.groups, 1, $slots)' < examples/usage.jsonl
+```
+
+With four slots the list includes all four tools. Set `slots=3` and the command reports four qualifying groups and prints no ranking. Using the same bound twice ties capacity to the cutoff. To inspect only the three largest observations while checking that 51 distinct tests are present, use `jsonl.max_by(.test, .elapsed_us, 3)` followed by `jsonl.require_range(.groups, 51, 51)`.
+
+* Place this check **after the last group filter**. It checks `groups` once across all parts before truncation and tie handling. Both endpoints are inclusive integers or parameters from 0 to 2,048. A lower bound of 1 rejects an empty result. Before grouping, `.groups` refers to an input column as usual.
+* This counts qualifying keys. A two-list `separate` report counts each eligible key once. For `changes`, it counts keys with a nonzero change across both directions, including with `"union"`. For full coverage of two lists, consider [`all`](#return-every-qualifying-group). To check **which** records arrived, use an [approved inventory](#check-an-approved-inventory). Two different key sets can have the same size.
+* `check`, `mica_check` and full reports carry `require_groups` with `min` and `max`. The program uses `quote_wide`. A violation stops delivery even with `--top-only`, before saving a job or requesting a reply. In Rust inspect `ReportSpec.require_groups`. Add `require_groups: None` to existing struct literals when no such check is expected.
 
 ### Return every qualifying group
 
@@ -1688,6 +1704,7 @@ let approved = ReportSpec {
     group_types: vec![mica::FieldType::Text],
     metric: Metric::Sum("units"),
     require_sum: None,
+    require_groups: None,
     require_top: &[],
     require_pairs: BTreeMap::new(),
     pair_before_filter: false,
@@ -2515,6 +2532,26 @@ The first command returns `initial` with `summary.matched` equal to 0, then `gro
 * **Forwarding or retrying.** An ID can recur after restart. Add `--receipts` to require `input_sha256` on every request and either `--program-sha256` at startup or `program_sha256` on each script. Each success includes both verified digests in lowercase alongside `id` and the result. Errors still carry only `id` and `error`. Before using any result, compare all three identifiers with a copy kept at approval time. In the example, the original and grown inputs each have six rows and 303 bytes. An old reply under the same ID could clear the grown build. The two digests identify the program and input. They do not authenticate the reply or check changes to the summary. Use a trusted channel and [forward the exact report](#forward-the-exact-report) when its bytes matter.
 * **Delivery.** Check the expected `id`. By default expect `summary` or `error`. If the host explicitly [allows selections](#forward-selected-rows-in-a-session), a successful selection returns `jsonl` instead of `summary`. A rejected rule, changed digest or bad row produces an error for that ID. Independent requests can continue with new IDs. An error never means zero matches. A normal EOF returns status 0 for all successes or 2 for any rejected requests. A malformed envelope, duplicate ID, missing final newline or I/O failure stops the session with status 1. Earlier complete replies stand. Treat missing or incomplete replies as unresolved. For a single all-or-nothing delivery, keep the array form of `--inputs` or `--scripts`.
 * **Scope.** Use 1–100 unique IDs as for `--inputs`. Each encoded line including its newline can be up to 256 KiB. Send the original UTF-8 text before any number conversion. Use [quoted wide integers](#passing-large-integers-between-languages) where needed. Each synchronous report has its own scan and 8 KiB limit. The CLI releases its scan slot before writing and waiting for another line. It saves no jobs. `--input-sha256` for the whole stream, `--top-only`, waits and input lists are unavailable. In Rust reuse a `Program` or bind a `Template` directly. For stored jobs over MCP use `mica_check` and `mica_submit`.
+
+### Keep the group count with a short ranking
+
+When the next decision depends on whether a ranking covers all qualifying keys, `run --session --rankings` returns the request ID, `groups` and `top`. Here the winner stays the same while the second response leaves a tool out.
+
+```sh
+printf '%s\n' \
+  '{"id":"a","jsonl":"{\"tool\":\"lint\",\"units\":9}\n"}' \
+  '{"id":"b","jsonl":"{\"tool\":\"lint\",\"units\":9}\n{\"tool\":\"test\",\"units\":5}\n"}' |
+  ./target/release/mica run --session --rankings -e 'jsonl.sum_by(.tool,.units,1)'
+```
+
+```jsonl
+{"id":"a","groups":1,"top":[{"key":"lint","sum":9}]}
+{"id":"b","groups":2,"top":[{"key":"lint","sum":9}]}
+```
+
+* The full report must still pass every check and fit within 8 KiB. For a single list, compare `groups` with the length of `top`. To stop before delivery, [bound the qualifying groups](#check-the-number-of-qualifying-groups) in the script. A group count cannot tell you about unreceived input. For overall changes or the filters and bounds used, request the full summary.
+* Use a fixed rule or `--scripts`. `--receipts` adds the checked program and input digests. Keep errors distinct from empty rankings. Use `quote_wide` before sending to a binary64 host. `--rankings` cannot be combined with `--allow-select`, `--summary-text` or `--top-only`. Stored jobs over MCP retain their full summaries.
+* Across [91 practice inputs](tests/readme.py) with the same `task.variant` IDs, complete session replies used 19,837 bytes and rankings used 8,840 bytes. Adding both receipts to rankings took 23,946 bytes. These counts include envelope fields and line endings. They exclude request bytes and say nothing about model billing.
 
 ### Forward the exact report
 
@@ -3566,6 +3603,8 @@ The [plan comparisons](tests/readme.py) use `check --scripts`. The [fixed altern
 The [full](examples/question.py) and [short](examples/brief.py) handout commands use their own argument parsers in the resident interpreter. The walkthrough checks every byte for all 40 invocations, then runs one separate CLI process for each distinct option combination. `MICA_TEST_SERIAL=1` repeats all 40 as independent commands.
 
 The [handoff](examples/handoff.py), [sum](examples/sum_cost.py) and [brief](examples/brief_cost.py) checks run up to two independent Python commands alongside one Mica scan. The handoff and [named sum](examples/named_sum.py) checks use [report text](#forward-the-exact-report) to compare bytes and digests in a session. Rejected rows and the original handoff inputs still go through standalone processes. `MICA_TEST_SERIAL=1` runs these comparisons in sequence with standalone reports.
+
+Across 91 practice inputs, the walkthrough also checks each [ranking reply](#keep-the-group-count-with-a-short-ranking) byte for byte against Python, including its ID and group count. It keeps standalone `--top-only` calls for all 30 original tasks. `MICA_TEST_SERIAL=1` runs the full and projected commands separately on all 91 inputs.
 
 The first two [acceptance](tests/acceptance.py) lists run alongside the two [deadline checks](tests/scheduling.py) in three processes. The expiry test still waits for the real deadline. Each acceptance interpreter runs `init` once and copies the empty database bytes into a fresh temporary home for each subsequent case. No test shares a live database. The host prints results in list order and waits for all three processes to finish their checks before running the last list, which includes tests with their own workers. Any failed list fails the check. Set `MICA_TEST_SERIAL=1` on the daily command to run all four lists in sequence with a separate `init` per case. Timings can overlap. Measure the entire command to compare elapsed time.
 

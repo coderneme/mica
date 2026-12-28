@@ -301,6 +301,7 @@ fn check_rule(rule: &Map<String, Value>, receiver: &Columns, keys: &[Selected]) 
                     | "require_rows"
                     | "require_ranges"
                     | "require_sum"
+                    | "require_groups"
                     | "equals"
                     | "equals_int"
                     | "above"
@@ -364,6 +365,11 @@ impl Saved {
                 && (u64::from(self.rows)..=stream::MAX_INPUT).contains(&self.input_bytes),
             "invalid partial report counts"
         );
+        if let Some(bounds) = self.rule.get("require_groups") {
+            Named::<IntegerBounds>::deserialize(bounds)?
+                .0
+                .check_groups(self.groups)?;
+        }
         let filtered = ["above", "at_least", "equals", "equals_int", "compare_int"]
             .iter()
             .any(|k| self.rule.contains_key(*k));

@@ -1882,8 +1882,11 @@ fn reduce<T: Default + Copy>(
         Rankings::Changes { counts, .. } => Some(*counts),
         _ => None,
     };
-    let top = rankings.finish(limit, groups)?;
     let rules = cols.bounds();
+    if let Some(bounds) = rules.require_groups {
+        bounds.check_groups(groups)?;
+    }
+    let top = rankings.finish(limit, groups)?;
     let mut top_totals = None;
     let mut selected_limits = None;
     if !rules.require_top.is_empty() || !rules.require_selected.is_empty() {
