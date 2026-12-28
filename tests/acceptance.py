@@ -8437,6 +8437,12 @@ await llm.analyze()"""
         self.assertEqual(session.tool("pending", after="b")["items"], [])
         self.assertIsNotNone(session.tool("show", id="b")["expires_at_ms"])
         self.assertEqual(session.rpc("tools/list", {})["tools"], listing)
+        # Short replies after a large schema must not retain bytes from
+        # either the previous response or the current request.
+        self.assertEqual(session.rpc("ping", {}), {})
+        with self.assertRaisesRegex(ValueError, "unexpected argument or type"):
+            session.tool("status", extra="ignored")
+        self.assertEqual(session.rpc("ping", {}), {})
 
     def test_mcp_batch(self):
         jobs = [{"id": k, "input": "ci.jsonl"} for k in ("c", "a", "b")]

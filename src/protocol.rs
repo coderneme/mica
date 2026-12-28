@@ -262,9 +262,10 @@ fn tools() -> Value {
                     property(key)
                 };
             }
-            json!({"name":tool.name, "description":tool.description,
-               "inputSchema":{"type":"object", "properties":props,
-                              "required":tool.required, "additionalProperties":false}})
+            let mut item = json!({"name":tool.name, "description":tool.description,
+               "inputSchema":{"type":"object", "required":tool.required, "additionalProperties":false}});
+            item["inputSchema"]["properties"] = props;
+            item
         })
         .collect()
 }
@@ -555,7 +556,11 @@ fn dispatch(
         }
         "ping" => json!({}),
         _ if *phase != Phase::Ready => return Some(error(id, -32002, "initialize first")),
-        "tools/list" => json!({"tools":tools()}),
+        "tools/list" => {
+            let mut result = json!({});
+            result["tools"] = tools();
+            result
+        }
         "tools/call" => {
             let Some(name) = params["name"].as_str() else {
                 return Some(error(id, -32602, "missing tool name"));
@@ -565,23 +570,29 @@ fn dispatch(
             };
             let empty = json!({});
             let args = params.get("arguments").unwrap_or(&empty);
-            match invoke(store, preflight, tool, args) {
-                Ok(v) => json!({"content":[{"type":"text","text":v}],"isError":false}),
-                Err(e) => {
-                    json!({"content":[{"type":"text","text":format!("{e:#}")}],"isError":true})
-                }
-            }
+            let (text, failed) = match invoke(store, preflight, tool, args) {
+                Ok(text) => (text, false),
+                Err(e) => (format!("{e:#}"), true),
+            };
+            let mut result = json!({"content":[{"type":"text"}],"isError":failed});
+            result["content"][0]["text"] = Value::String(text);
+            result
         }
         _ => return Some(error(id, -32601, "method not found")),
     };
-    Some(json!({"jsonrpc":"2.0","id":id,"result":result}))
+    // Move the completed result into the envelope. Passing it through
+    // json! would copy every property and the full report text again.
+    let mut reply = json!({"jsonrpc":"2.0","id":id});
+    reply["result"] = result;
+    Some(reply)
 }
 
 pub fn serve(store: &mut Store, mut reader: impl BufRead, mut writer: impl Write) -> Result<()> {
     let mut phase = Phase::default();
     let mut preflight = Preflight::default();
+    let mut line = Vec::new();
     loop {
-        let mut line = Vec::new();
+        line.clear();
         let n = reader
             .by_ref()
             .take(MAX_FRAME + 1)
@@ -595,8 +606,12 @@ pub fn serve(store: &mut Store, mut reader: impl BufRead, mut writer: impl Write
             Err(_) => Some(error(&Value::Null, -32700, "invalid JSON")),
         };
         if let Some(r) = reply {
-            serde_json::to_writer(&mut writer, &r)?;
-            writer.write_all(b"\n")?;
+            // The request has been consumed. Reuse its buffer and flush
+            // one complete reply before waiting for another request.
+            line.clear();
+            serde_json::to_writer(&mut line, &r)?;
+            line.push(b'\n');
+            writer.write_all(&line)?;
             writer.flush()?;
         }
     }

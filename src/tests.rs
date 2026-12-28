@@ -182,6 +182,21 @@ fn counted_rows_survive_every_read_boundary() -> Result<()> {
         let reply = program.run_verified(left.chain(right), &digest, JsonIntegers::Numbers)?;
         assert_eq!(reply, expected, "split at byte {split}");
     }
+    // A malformed byte in an unused field must not hide an earlier error
+    // or turn the next row into a continuation of this one.
+    let bad = b"{\"k\":\"b\",\"n\":9,\"note\":\"\xff\"}\n[\"rows\",2]\n";
+    for (first, message) in [
+        ("{\"k\":\"甲\",\"n\":8}\n", "invalid record at row 2"),
+        ("{\"k\":\"甲\"}\n", "invalid record at row 1"),
+        ("[\"rows\",0]\n", "unexpected data after final row count"),
+    ] {
+        let input = [first.as_bytes(), bad].concat();
+        for split in 1..=input.len() {
+            let (left, right) = input.split_at(split);
+            let err = program.run(left.chain(right)).unwrap_err();
+            assert_eq!(err.to_string(), message, "split at byte {split}");
+        }
+    }
     Ok(())
 }
 

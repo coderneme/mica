@@ -429,12 +429,17 @@ fn keep_best<T>(items: &mut Vec<T>, limit: usize, cmp: impl Fn(&T, &T) -> Orderi
     items.sort_unstable_by(cmp);
 }
 
+enum Line<'a> {
+    Text(&'a str),
+    Bytes(&'a [u8]),
+}
+
 // Borrow complete lines while the reader owns them. Only a split
 // or unterminated line needs a separate, bounded buffer.
 fn read_lines(
     input: &mut dyn Read,
     scratch: &mut Vec<u8>,
-    line: &mut dyn FnMut(&[u8]) -> Result<()>,
+    line: &mut dyn FnMut(Line<'_>) -> Result<()>,
 ) -> Result<()> {
     let mut reader = BufReader::with_capacity(32768, input);
     loop {
@@ -445,6 +450,9 @@ fn read_lines(
         if bytes.is_empty() {
             return Ok(());
         }
+        // Check a whole window at once. A split code point or a bad
+        // later row must not change which record fails first.
+        let text = std::str::from_utf8(bytes).ok();
         let mut rest = bytes;
         let mut start = 0;
         while !rest.is_empty() {
@@ -452,7 +460,11 @@ fn read_lines(
             if bytes[end - 1] != b'\n' {
                 break;
             }
-            line(&bytes[start..end])?;
+            // Both offsets follow a newline or start the buffer.
+            line(match text {
+                Some(s) => Line::Text(&s[start..end]),
+                None => Line::Bytes(&bytes[start..end]),
+            })?;
             start = end;
         }
         // Consume only the complete lines. The bounded read below must
@@ -465,7 +477,7 @@ fn read_lines(
                 .by_ref()
                 .take((ROW_LIMIT + 1) as u64)
                 .read_until(b'\n', scratch)?;
-            line(scratch)?;
+            line(Line::Bytes(scratch))?;
         }
     }
 }
@@ -483,7 +495,11 @@ fn visit(
     source.each(&mut |input| {
         let before = rows;
         let mut ended = false;
-        read_lines(input, &mut scratch, &mut |line| {
+        read_lines(input, &mut scratch, &mut |record| {
+            let line = match record {
+                Line::Text(text) => text.as_bytes(),
+                Line::Bytes(bytes) => bytes,
+            };
             let n = line.len();
             bytes += n as u64;
             ensure!(
@@ -514,10 +530,13 @@ fn visit(
                 rows <= u64::from(MAX_ROWS),
                 "input budget exceeded on row {rows}"
             );
-            // Skipping an unused JSON string skips its UTF-8 check. Validate
-            // the entire row once, then let the decoder borrow its strings.
-            let text = std::str::from_utf8(line)
-                .with_context(|| format!("invalid record at row {rows}"))?;
+            // The decoder may skip unused strings. Split lines or windows
+            // with invalid UTF-8 still need a complete check in row order.
+            let text = match record {
+                Line::Text(text) => text,
+                Line::Bytes(bytes) => std::str::from_utf8(bytes)
+                    .with_context(|| format!("invalid record at row {rows}"))?,
+            };
             row(text, rows)
         })?;
         if counted {
