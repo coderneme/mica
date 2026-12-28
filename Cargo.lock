@@ -303,18 +303,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "mica-engine"
+version = "0.23.0"
+dependencies = [
+ "anyhow",
+ "hashbrown",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2",
+ "smallvec",
+]
+
+[[package]]
 name = "mica-runtime"
 version = "0.23.0"
 dependencies = [
  "anyhow",
  "clap",
- "hashbrown",
  "libc",
+ "mica-engine",
  "rusqlite",
  "serde",
  "serde_json",
  "sha2",
- "smallvec",
 ]
 
 [[package]]

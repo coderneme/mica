@@ -62,7 +62,11 @@ Start with a failing example or a measurement. Name the data that must survive, 
 sh scripts/verify.sh source
 ```
 
-Keep library regression cases in [src/tests.rs](src/tests.rs). The library loads that module only for tests, so editing an assertion can reuse the release CLI. Run a single case with `cargo test --offline --locked --lib -- --exact tests::saved_conditional_counts_keep_zero_and_net_totals`. Run the full daily checks before submitting.
+The [engine package](engine/Cargo.toml) builds [the compiler and scanner](src/lib.rs) independently of the CLI. This lets Cargo compile the engine while it builds SQLite. Hosts still depend on `mica-runtime` at the repository root. Its [library entry point](src/runtime.rs) re-exports the same types used by the CLI.
+
+Put library regression cases in [src/tests.rs](src/tests.rs). They compile against the same library interface that hosts use. Editing an assertion can reuse both the engine and release CLI. Keep checks that need private state [inside the engine](src/engine_tests.rs).
+
+Run `cargo test --offline --locked --lib -- --exact tests::saved_conditional_counts_keep_zero_and_net_totals` from the workspace root to check one case. The default workspace includes both libraries. Selecting only `-p mica-runtime` skips internal engine tests, and selecting only `-p mica-engine` skips host API tests. Run the full daily checks before submitting.
 
 To check the build after editing the language, run `cargo build --offline --locked --release --example control` from the repository root. The [control package](examples/control/Cargo.toml) shares the lockfile and output directory. It should reuse the existing control after a runtime-only edit. Keep the CLI build separate.
 
@@ -83,7 +87,9 @@ Please submit only material you have the right to share. Unless you explicitly s
 [三行样例](examples/peak_batch.py)揭示了另一个局限。即使保留了全部分组，按次数或累计耗时排名的摘要也无法回答哪次失败最慢。[新脚本](examples/peak.mica)保留了最大值。可以试试它还漏掉了哪些证据，并估算保存这些信息需要增加多少字节。
 
 - 使用合成样例，记录环境、命令、预期值和实际值。不要公开真实日志、模型提示词、凭据、机器路径或任务数据库。
-- 库的回归用例放在 [src/tests.rs](src/tests.rs)。只有测试构建会加载这个模块，单改断言可以复用已构建的发布版 CLI。用 `cargo test --offline --locked --lib -- --exact tests::saved_conditional_counts_keep_zero_and_net_totals` 单跑一项，提交前仍跑完整日常检查。
+- [引擎包](engine/Cargo.toml)独立构建[编译器和扫描器](src/lib.rs)，Cargo 可以同时编译引擎和 SQLite。宿主继续依赖仓库根目录的 `mica-runtime`，它的[库入口](src/runtime.rs)重新导出 CLI 使用的同一组类型。
+- 库的回归用例放在 [src/tests.rs](src/tests.rs)，通过宿主使用的库接口检查结果。单改断言可以复用引擎和发布版 CLI。需要访问私有状态的检查保留在[引擎内部](src/engine_tests.rs)。
+- 从工作区根目录用 `cargo test --offline --locked --lib -- --exact tests::saved_conditional_counts_keep_zero_and_net_totals` 单跑一项。工作区默认包含两个库。只选 `-p mica-runtime` 会跳过引擎内部测试，只选 `-p mica-engine` 会跳过宿主接口测试。提交前仍跑完整日常检查。
 - 修改语言实现后，可在仓库根目录运行 `cargo build --offline --locked --release --example control`。[对照程序](examples/control/Cargo.toml)共用锁文件和输出目录。只改运行时源码时，应能复用原有对照程序。请单独构建 CLI。
 - [同步库](GUIDE.zh-CN.md#在-rust-进程内运行)应能关闭默认的 `cli` 功能。改动依赖后，用 `cargo build --offline --locked --release -p mica-runtime --lib --no-default-features` 构建。日常源码检查会核对这棵依赖树。发布配置对随附的 SQLite 按体积优化。从仓库根目录运行 Cargo，应用[任务库的模块配置](GUIDE.zh-CN.md#内置-sqlite)。调整时要测量干净构建时间，并验证保存任务和内存内报告。
 - 修改脚本、调度或恢复行为时，覆盖正常值、边界值和越界失败，并确认已有结论仍可读取。CLI 与 MCP 的行为应保持一致。

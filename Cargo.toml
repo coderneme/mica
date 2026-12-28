@@ -1,20 +1,28 @@
 [package]
 name = "mica-runtime"
-version = "0.23.0"
-rust-version = "1.89"
-edition = "2021"
-license = "Apache-2.0"
+version.workspace = true
+rust-version.workspace = true
+edition.workspace = true
+license.workspace = true
 publish = false
 description = "Small, typed scripts over JSONL for agents"
 
 [workspace]
-members = ["examples/control"]
-default-members = [".", "examples/control"]
+members = ["engine", "examples/control"]
+default-members = [".", "engine", "examples/control"]
+
+[workspace.package]
+version = "0.23.0"
+rust-version = "1.89"
+edition = "2021"
+license = "Apache-2.0"
 
 [workspace.dependencies]
 anyhow = "1"
+libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
+sha2 = "0.10"
 
 [features]
 default = ["cli"]
@@ -22,6 +30,9 @@ default = ["cli"]
 # enable just cli-base with default features off.
 cli = ["cli-base", "rusqlite/bundled"]
 cli-base = ["dep:clap", "dep:rusqlite"]
+
+[lib]
+path = "src/runtime.rs"
 
 [[bin]]
 name = "mica"
@@ -31,19 +42,24 @@ required-features = ["cli-base"]
 [dependencies]
 anyhow.workspace = true
 clap = { version = "4.5", features = ["derive"], optional = true }
-hashbrown = { version = "0.14.5", default-features = false, features = ["inline-more"] }
-libc = "0.2"
+libc.workspace = true
+mica-engine = { path = "engine" }
 rusqlite = { version = "0.32.1", optional = true }
 serde.workspace = true
 serde_json.workspace = true
-sha2 = "0.10"
-smallvec = "1"
+sha2.workspace = true
 
 [dev-dependencies]
 rusqlite = { version = "0.32.1", features = ["trace"] }
 
 [profile.release]
 lto = "thin"
+strip = true
+
+# Limit optimization of the CLI and its final link. The engine keeps
+# the regular release level for compiling and executing scripts.
+[profile.release.package.mica-runtime]
+opt-level = 2
 strip = true
 
 # Optimize bundled SQLite for size. Keep the regular release settings

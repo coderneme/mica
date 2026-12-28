@@ -33,6 +33,10 @@ check_dependencies() {
     # Inspect the graph a library consumer builds. Tests can use SQLite.
     deps=$(cargo tree --locked --offline -p mica-runtime --no-default-features \
         --edges normal,build --prefix none --format '{p}')
+    if ! printf '%s\n' "$deps" | grep -q '^mica-engine '; then
+        echo 'Missing language engine in the embedded library' >&2
+        return 1
+    fi
     if printf '%s\n' "$deps" | grep -E '^(clap|rusqlite|libsqlite3-sys) ' >&2; then
         echo 'Unexpected CLI dependency in the embedded library' >&2
         return 1
@@ -63,7 +67,8 @@ case "$mode" in
         cargo test --locked --bin mica "$@" -- --ignored --exact protocol::tests::slow_client_does_not_block_other_sessions
     else
         # Name the daily cases so new integration tests cannot join by discovery.
-        cargo test --locked --lib --bin mica --example decision --example field_check "$@" -- --exact --test-threads=4 \
+        cargo test --locked --lib --bin mica --example decision --example field_check \
+            -p mica-engine -p mica-runtime "$@" -- --exact --test-threads=4 \
             tests::reuse_on_independent_inputs tests::reports_and_waits rejected_change_keeps_previous_rule \
             tests::short_review_waits_for_the_checked_report tests::short_review_rejects_live_rows_and_extra_steps \
             tests::rank_once_across_parts tests::parts_keep_boundaries_and_share_identity_checks tests::approved_list_binds_names_order_and_bytes \
