@@ -64,9 +64,9 @@ def node_checks():
 
 
 class Acceptance(unittest.TestCase):
-    # Only the reviewed daily lists opt in. Snapshot the first empty store
-    # after init exits, before any fixtures, jobs or connections exist.
-    reuse_empty = False
+    # Reuse is opt-in for the reviewed daily lists. A snapshot holds only
+    # the bytes of the first empty store after init exits.
+    daily_reuse = False
     empty_db = None
     shared_node = None
 
@@ -81,10 +81,11 @@ class Acceptance(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.home = Path(self.tmp.name)
         self.args = [EXE, "--home", self.home]
+        self._send_inline = None
         self.inputs = self.home / "inputs"
         if self.empty_db is None:
             init = self.cli("init")
-            if self.reuse_empty:
+            if self.daily_reuse:
                 self.assertEqual(init, dict(home=str(self.home), inputs=str(self.inputs)))
                 self.assertEqual(set(self.home.iterdir()), {self.inputs, self.home / "jobs.sqlite"})
                 self.assertEqual(list(self.inputs.iterdir()), [])
@@ -94,6 +95,23 @@ class Acceptance(unittest.TestCase):
             (self.home / "jobs.sqlite").write_bytes(self.empty_db)
         self.fixture = self.inputs / "ci.jsonl"
         shutil.copyfile(EXAMPLE, self.fixture)
+
+    def inline(self, script, data, *options, select=False):
+        """Run a successful local comparison and return its exact output bytes."""
+        # Only successful, plain calls in one test share a session. CLI
+        # options and the serial reference always get a fresh process.
+        if options or not self.daily_reuse:
+            return sp.check_output([*self.args, "run", "-e", script, *options], input=data)
+        if self._send_inline is None:
+            from report_session import report_session
+
+            stack = ExitStack()
+            self.addCleanup(stack.close)
+            self._send_inline = stack.enter_context(report_session(
+                [*self.args, "run", "--scripts"], allow_select=True, summary_text=True))
+            self._inline_seq = 0
+        self._inline_seq += 1
+        return self._send_inline(f"case-{self._inline_seq}", data, script=script, select=select)
 
     def cli(self, *args, code=0):
         p = sp.run([*self.args, *args], capture_output=True, timeout=15)
@@ -1377,14 +1395,14 @@ return report(run, review, reply)'''
 
         first, second = bill(12, -8), bill(-8, 12)
         previous = "jsonl.at_least(.cycle, 202611)\njsonl.sum_by(.tool, .units, 1)"
-        self.assertEqual(run(previous, first), run(previous, second))
+        self.assertEqual(self.inline(previous, first), self.inline(previous, second))
         query = previous.replace("at_least", "equals")
         named = """rows = jsonl.read(run)
 cycle = jsonl.equals(rows, .cycle, $period: int)
 ranking = jsonl.sum_by(cycle, .tool, .units, 1)
 return report(run, ranking)"""
         for data, leader, units in [(first, "build", 12), (second, "lint", 9)]:
-            raw = run(query, data)
+            raw = self.inline(query, data)
             self.assertEqual(run(named, data, "--arg", "period=202611"), raw)
             answer = json.loads(raw)
             self.assertEqual(answer["top"], [dict(key=leader, sum=units)])
@@ -2924,7 +2942,7 @@ return report(run, review, reply)"""
         adjusted = b"".join((json.dumps(row)+"\n").encode() for row in rows)
 
         def run(code, data):
-            return json.loads(through_binary64(sp.check_output([*self.args, "run", "-e", code], input=data)))
+            return json.loads(through_binary64(self.inline(code, data)))
 
         net = "jsonl.group_by(.tool,.units,.sum,all)"
         self.assertEqual(run(net, usage)["top"], run(net, adjusted)["top"])
@@ -4264,7 +4282,7 @@ return report(run,u,a,"quote_wide")"""
                             for row,n in zip(rows,[40,45,45,90,80,10],strict=True)]
                 baseline = writer
             def run(code,data,*opts):
-                return sp.check_output([*self.args,"run","-e",code,*opts],input=data).decode().strip()
+                return self.inline(code, data, *opts).decode().strip()
             prior = b"".join(json.dumps(r).encode()+b"\n" for r in previous)
             ref = run(baseline,prior)
             digest = sha256(ref.encode()).hexdigest()
@@ -4931,7 +4949,7 @@ return report(run, review, a)"""
             (".signature, .duration_ms", tests.replace(b':80}', b':79}'), tests),
         ]:
             def run(policy, raw):
-                return sp.check_output([*self.args, "run", "-e", f"jsonl.sum_by({fields}, {policy})"], input=raw)
+                return self.inline(f"jsonl.sum_by({fields}, {policy})", raw)
 
             self.assertEqual(run(1, clear), run(1, tied))
             self.assertEqual(len(json.loads(run("with_ties(1)", tied))["top"]), 2)
@@ -6169,8 +6187,7 @@ return report(run, sizes, reply)""")
         from independent import call, session
         from hashlib import sha256
 
-        def run(script, raw, *opts):
-            return sp.check_output([*self.args, "run", "-e", script, *opts], input=raw)
+        run = self.inline
 
         def reject(script, raw, *opts):
             p = sp.run([*self.args, "run", "-e", script, *opts], input=raw, capture_output=True)
@@ -6187,7 +6204,7 @@ return report(run, sizes, reply)""")
         # The required file is filtered out. No row of an otherwise valid
         # projection can escape if an input requirement remains unsatisfied.
         select = "jsonl.at_least(.bytes, 1024)\njsonl.select(.extension: text, .bytes: int)"
-        self.assertEqual(run(guard + select, files), run(select, files))
+        self.assertEqual(run(guard + select, files, select=True), run(select, files, select=True))
         reject(guard + select, absent)
 
         log = (ROOT / "examples/usage.jsonl").read_bytes()
@@ -6241,8 +6258,7 @@ return report(run, hits, reply)"""
         from hashlib import sha256
         from independent import call, session
 
-        def run(script, data, *opts):
-            return sp.check_output([*self.args, "run", "-e", script, *opts], input=data)
+        run = self.inline
 
         def reject(script, data, expected, *opts):
             cmd = [*self.args, "run", "-e", script, "--input-sha256", sha256(data).hexdigest(), *opts]
@@ -6264,7 +6280,7 @@ return report(run, hits, reply)"""
             self.assertEqual(result["require_unique"], [dict(field="path", kind="text")])
         reject(guard + sizes, replay, "duplicate identity at rows 1 and 7", "--top-only")
         select = guard + "jsonl.select(.extension: text, .bytes: int)"
-        self.assertNotIn(b"path", run(select, raw))
+        self.assertNotIn(b"path", run(select, raw, select=True))
         reject(select, replay, "duplicate identity at rows 1 and 7")
 
         # These two ledgers have equal byte counts, charges, refunds and ranks.
@@ -6346,7 +6362,7 @@ return report(run, review, reply)"""
         query = "jsonl.sum_by([.project, .tool], .units, all)\njsonl.at_least(.sum, 11)"
         for key in [".project", ".tool"]:
             scalar = query.replace("[.project, .tool]", key)
-            self.assertEqual(run(scalar, split), run(scalar, flat))
+            self.assertEqual(self.inline(scalar, split), self.inline(scalar, flat))
         top = [dict(key=["ios", "test"], sum=12), dict(key=["web", "build"], sum=12)]
         self.assertEqual(json.loads(run(query, split, "--top-only")), top)
         self.assertEqual(json.loads(run(query, flat, "--top-only")), [])
@@ -6406,7 +6422,7 @@ return report(run, review, reply)"""
         skipped = (ROOT / "examples/skipped.mica").read_text()
         six = (ROOT / "examples/six.jsonl").read_bytes()
         other = six.replace(b"publish", b"preview")
-        self.assertEqual(run(skipped, six), run(skipped, other))
+        self.assertEqual(self.inline(skipped, six), self.inline(skipped, other))
         for data, last in [(six, "publish"), (other, "preview")]:
             items = json.loads(run(skipped.replace(", 5)", ", all)"), data, "--top-only"))
             self.assertEqual((len(items), items[-1]), (6, dict(key=last, count=1)))
@@ -6416,10 +6432,10 @@ return report(run, review, reply)"""
         bill = leaders + b'{"tool":"build","units":9}\n'
         swap = bill.replace(b"build", b"cache")
         query = "jsonl.sum_by(.tool, .units, 20)\njsonl.at_least(.sum, 9)"
-        self.assertEqual(run(query, bill), run(query, swap))
+        self.assertEqual(self.inline(query, bill), self.inline(query, swap))
         complete = query.replace("20)", "all)")
         for data, last in [(bill, "build"), (swap, "cache")]:
-            result = json.loads(run(complete, data))
+            result = json.loads(self.inline(complete, data))
             expected = [dict(key=f"T{i:02}", sum=10) for i in range(20)] + [dict(key=last, sum=9)]
             self.assertEqual((result["groups"], result["limit"], result["top"]), (21, "all", expected))
             self.assertEqual(json.loads(run(complete, data, "--top-only")), expected)
@@ -6474,15 +6490,15 @@ return report(run, review, reply)"""
             return sp.check_output([*self.args, "run", *options, "-e", script], input=data)
 
         # Identical row counts, byte counts and first place in the old reports.
-        self.assertEqual(run(rank, raw), run(rank, smaller))
+        self.assertEqual(self.inline(rank, raw), self.inline(rank, smaller))
         top = [dict(key="map", sum=8192)]
         for data, groups in [(raw, 2), (smaller, 1)]:
-            report = json.loads(run(local, data))
+            report = json.loads(self.inline(local, data))
             self.assertEqual(report, dict(rows=6, matched=6, groups=groups, input_bytes=len(data),
                                           sum_by="extension", value="bytes", min_total=5120, top=top))
             self.assertEqual(json.loads(run(local, data, "--top-only")), top)
         many = b"".join(b'{"extension":"x%d","bytes":5120}\n' % i for i in range(21))
-        report = json.loads(run(local, many))
+        report = json.loads(self.inline(local, many))
         self.assertEqual((report["groups"], report["top"]), (21, [dict(key="x0", sum=5120)]))
 
         source = (ROOT / "examples/net-review.mica").read_text()
@@ -6531,8 +6547,7 @@ return report(run, review, reply)"""
     def test_cutoff_ties(self):
         from independent import call, session
 
-        def run(script, raw, *opts):
-            return sp.check_output([*self.args, "run", "-e", script, *opts], input=raw)
+        run = self.inline
 
         def reject(script, raw):
             p = sp.run([*self.args, "run", "--top-only", "-e", script], input=raw, capture_output=True)
@@ -6872,7 +6887,7 @@ return report(run, totals, reply)"""
         single = ('jsonl.equals(.period,"new")\njsonl.group_by(.route,.ns,.count,1)\n'
                   'jsonl.at_most(.mean,same_metric(.period == "old"))')
         def first(rule):
-            return json.loads(sp.check_output([*self.args,"run","-e",rule],input=raw))["top"][0]
+            return json.loads(self.inline(rule, raw))["top"][0]
         expected = first(single)
         self.assertEqual(expected, dict(key="z",sum=base*90+45001,count=90,
                                        thresholds=dict(mean=dict(numerator=base*90+45001,denominator=90))))
@@ -6989,8 +7004,7 @@ return report(run, totals, reply)"""
         changed = (data.replace(b'"duration_ms":62', b'"duration_ms":99')
                    .replace(b'"duration_ms":40', b'"duration_ms":99')
                    .replace(b'"units":-5,"duration_ms":0', b'"units":-5,"duration_ms":9'))
-        def run(script, rows, *args):
-            return sp.check_output([*self.args, "run", "-e", script, *args], input=rows)
+        run = self.inline
         old = "jsonl.group_by(.tool,.duration_ms,.count,1)"
         self.assertEqual(run(old, data), run(old, changed))
         query = old.replace(".count", "[.count,asc(.mean)]")
@@ -7045,8 +7059,7 @@ return report(run, totals, reply)"""
     def test_ranking_priority(self):
         from independent import call, session
 
-        def run(script, raw, *opts):
-            return sp.check_output([*self.args, "run", "-e", script, *opts], input=raw)
+        run = self.inline
 
         files = (ROOT / "examples/files.jsonl").read_bytes()
         simple = "jsonl.group_by(.extension, .bytes, .count, 1)"
@@ -7129,8 +7142,7 @@ return report(run, totals, reply)"""
         first = files.replace(b":380,", b":2048,")
         second = files.replace(b":4096,", b":2048,").replace(b":380,", b":6144,")
 
-        def run(src, data):
-            return sp.check_output([*self.args, "run", "-e", src], input=data)
+        run = self.inline
 
         for script in ["jsonl.count_by(.extension, 1)\njsonl.at_least(.count, 2)",
                        "jsonl.sum_by(.extension, .bytes, 1)\njsonl.at_least(.sum, 5120)"]:
@@ -7206,8 +7218,7 @@ return report(run, totals, reply)"""
                 "jsonl.at_least(.count, 2)\njsonl.at_least(.sum, 6144)")
         scoped = base.replace(".sum, 1)", ".sum, 1, count_if(.bytes >= 2048))")
 
-        def run(script, raw):
-            return sp.check_output([*self.args, "run", "-e", script], input=raw)
+        run = self.inline
 
         self.assertEqual(run(base, data), run(base, one))
         self.assertEqual(json.loads(run("jsonl.at_least(.bytes, 2048)\n"+base, split))["groups"], 0)
@@ -8701,7 +8712,7 @@ await llm.analyze()"""
             (b'<testsuite><testcase name="first"/>', ExpatError, "no element found"),
         ]:
             with self.subTest(reason=reason):
-                if self.reuse_empty:
+                if self.daily_reuse:
                     from import_junit import main
                     with self.assertRaisesRegex(error, reason):
                         main(["--home", str(self.home), "bad.jsonl"], stdin=BytesIO(source))
@@ -8788,7 +8799,7 @@ def run_daily(argv, *, child=False):
         program = unittest.main(argv=[sys.argv[0], *names, *options], verbosity=2, exit=False)
         return program.result.wasSuccessful()
 
-    Acceptance.reuse_empty = os.environ.get("MICA_TEST_SERIAL") != "1"
+    Acceptance.daily_reuse = os.environ.get("MICA_TEST_SERIAL") != "1"
     if child:
         raise SystemExit(0 if run(groups[0]) else 1)
     first, *others, deadlines, serial = groups
@@ -8796,7 +8807,7 @@ def run_daily(argv, *, child=False):
                      "Scheduling.test_expired_replies_are_not_accepted"]:
         raise SystemExit("expected only the two daily deadline checks")
     schedule = [sys.executable, ROOT / "tests/scheduling.py", *deadlines, *options]
-    if not Acceptance.reuse_empty:
+    if not Acceptance.daily_reuse:
         results = [run(names) for names in groups[:parallel]]
         results.append(sp.run(schedule).returncode == 0)
     else:
@@ -8817,7 +8828,7 @@ def run_daily(argv, *, child=False):
                 sys.stderr.buffer.flush()
     # Only the final list shares a JS interpreter. It blocks on stdin
     # between requests and never reads a Mica home or starts another job.
-    if Acceptance.reuse_empty and shutil.which("node"):
+    if Acceptance.daily_reuse and shutil.which("node"):
         with node_checks() as check:
             Acceptance.shared_node = check
             try:
