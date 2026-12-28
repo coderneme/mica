@@ -1161,26 +1161,22 @@ return report(run, totals)"""
         from contrasts import alternative
         from tasks import cases
 
-        def submit(task, code, status, vary=True):
-            args = [sys.executable, ROOT / "examples/check_answer.py"]
-            if vary:
-                args.append("--vary")
-            p = sp.run([*args, task], input=code, text=True, capture_output=True)
-            self.assertEqual((p.returncode, p.stderr), (status, ""))
-            return json.loads(p.stdout)
-
         correct = next(code for task, _, code, _ in cases() if task == "test-missing")
         typo = correct.replace('"cart"', '"card"')
-        self.assertIsNone(submit("test-missing", typo, 0, vary=False)["first_top_difference"])
-        caught = submit("test-missing", typo, 1)
+        plain, caught, fixed, redundant = self.check_answers([
+            (["test-missing"], typo, 0),
+            (["--vary", "test-missing"], typo, 1),
+            (["--vary", "test-missing"], correct, 0),
+            (["--vary", "file-exact"], alternative("file-exact")[1], 0),
+        ])
+        self.assertIsNone(plain["first_top_difference"])
         self.assertEqual(caught["first_top_difference"], "varied")
         self.assertEqual(caught["added_rows"], [dict(signature="cart", status="skipped")])
         self.assertEqual(caught["differences"]["varied"]["top"],
                          dict(expected=[dict(key="cart", count=1)], actual=[]))
-        self.assertFalse(any(submit("test-missing", correct, 0)["differences"].values()))
+        self.assertFalse(any(fixed["differences"].values()))
         # Extra input changes the count but still leaves this filter redundant.
-        other = alternative("file-exact")[1]
-        self.assertFalse(any(submit("file-exact", other, 0)["differences"].values()))
+        self.assertFalse(any(redundant["differences"].values()))
         for name in GUIDES:
             self.assertIn("python3 examples/check_answer.py --vary test-missing <<'MICA'\n" + typo + "MICA", read(name))
 
@@ -1254,8 +1250,8 @@ return report(run, totals)"""
                           input=source.encode(), capture_output=True)
 
         reports = []
-        with check_pool() as pool:
-            for case, proc in zip(cases, pool.map(run, cases), strict=True):
+        with python_checks() as schedule:
+            for case, proc in zip(cases, schedule(run, cases), strict=True):
                 args, source, status = case
                 context = (args, source, proc.stderr)
                 self.assertEqual(proc.returncode, status, context)
@@ -1267,7 +1263,9 @@ return report(run, totals)"""
         return reports
 
     def test_verify_answer(self):
+        from check_answer import check, grade, InvalidAnswer
         from short_queries import query
+        from tasks import task_inputs
 
         four = query("file-size").replace(".bytes, 3)", ".bytes, 4)")
         verify = ["--verify", "file-size"]
@@ -1289,6 +1287,34 @@ return report(run, totals)"""
         self.assertEqual(diff["added_rows"][0]["path"], "demo.wasm")
         self.assertFalse(any(full["differences"].values()))
         self.assertEqual(selections, [{"error": "expected a report, got jsonl.select"}] * 3)
+
+        # Only the final varied input has a skipped cart without a duration.
+        # A record error there still belongs to the answer. Earlier inputs
+        # must never produce a partial grade.
+        late = ('jsonl.at_least(.duration_ms,0)\njsonl.equals(.status,"skipped")\n'
+                'jsonl.count_value(.signature,"cart")')
+        separate = "jsonl.group_by(.extension,.bytes,separate,1)"
+        error, split = self.check_answers([(["--verify", "test-missing"], late, 2),
+                                           (verify, separate, 2)])
+        self.assertEqual(split, {"error": "expected one ranked list, got two rankings"})
+        self.assertIn("invalid record at row 9: missing integer field .duration_ms", error["error"])
+        inputs = dict(task_inputs())
+        with tempfile.TemporaryDirectory() as tmp:
+            def single(name, code):
+                return check(Path(tmp), name, inputs[name], code, verify=True, fixed=False)
+            self.assertEqual(single("file-size", four), diff)
+            self.assertEqual(single("file-size", read("examples/size.mica")), full)
+            with self.assertRaises(InvalidAnswer) as rejected:
+                single("test-missing", late)
+            self.assertEqual(str(rejected.exception), error["error"])
+            # A two-list answer is invalid for this question. A single merged
+            # list still goes through the ordinary independent comparison.
+            for mode in ("", ',"overall"', ',"union"'):
+                changes = ('jsonl.equals(.extension,"js")\n'
+                           f'jsonl.group_by(.path,.bytes,changes(.sum,same_metric(.extension == "css"){mode}),1)')
+                self.assertEqual(grade(Path(tmp), "file-size", inputs["file-size"], changes), "invalid")
+            merged = separate.replace("separate", "merged(2)")
+            self.assertEqual(grade(Path(tmp), "file-size", inputs["file-size"], merged), "wrong")
 
     def test_graded_attempts(self):
         from attempts import MEASURES, score

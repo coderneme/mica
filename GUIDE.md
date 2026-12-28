@@ -1755,6 +1755,10 @@ python3 examples/check_answer.py file-size < examples/size.mica
 
 By default the checker compares `top` with an independent [Python answer](examples/tasks.py) on two or three small inputs. Exit **0** means the ranked entries and values matched. Exit **1** means a mismatch. Look for `first_top_difference` and append `added_rows` to the named input to reproduce it. Exit **2** means invalid input, including a script that emits rows with `jsonl.select` when the question asks for a report. Exit **3** means the checker failed. Stop scoring that run. The JSON reports differences in statistics such as `matched` separately. Neither variable names nor query metadata decide the result.
 
+The exercises expect a single ranked list. `check --pin` identifies answers that return two rankings (`separate` or `changes`) before reading any samples. These exit with **2**. A `merged` list still goes through the ordinary comparison.
+
+For each compatible answer, one `run --inputs` handles all its samples. The checker verifies the program digest, the ordered input array, each sample and the returned IDs and scan count. A missing field in the last sample still invalidates the whole answer. A digest mismatch stops grading. To compare with one invocation per sample in Python, pass `fixed=False` to `check`.
+
 **Read the statistics even on exit 0.** In `file-all`, dropping the small SVG changes `matched` and `groups`. The two most common extensions still have the same counts.
 
 ### When the wrong name passes

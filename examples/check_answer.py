@@ -1,5 +1,6 @@
 """Check one Mica answer from stdin on the fixed inputs for a task."""
 import argparse
+from hashlib import sha256
 import json
 from pathlib import Path
 import subprocess
@@ -71,18 +72,25 @@ class InvalidAnswer(ValueError):
     """Only this failure counts against the submitted script."""
 
 
-def invoke(path, action, data=b"", *, options=()):
+def invoke(path, action, data=b"", *, options=(), input_ids=()):
     result = subprocess.run([BIN, "--home", path.parent, action, path, *options],
                             input=data, capture_output=True)
     if result.returncode == 1:
         message = json.loads(result.stderr)["error"]
-        if not isinstance(message, str):
+        if result.stdout or not isinstance(message, str):
             raise RuntimeError("expected a diagnostic from Mica")
+        # --inputs adds the failing fixture's ID. Strip only a known ID
+        # from this invocation, keeping the single-input diagnostic intact.
+        diagnostic = message
+        if input_ids:
+            label, _, diagnostic = message.partition(": ")
+            if label not in {f"input {name}" for name in input_ids}:
+                raise RuntimeError(message)
         # The public fixtures are fixed. A bad field or record type is a script
         # error. Other run failures (for example, local I/O) must stop grading.
         if ((action == "check" and not message.startswith("cannot open ")) or
-                message.startswith(("invalid record at row ", "invalid CI JSON at row "))):
-            raise InvalidAnswer(message)
+                diagnostic.startswith(("invalid record at row ", "invalid CI JSON at row "))):
+            raise InvalidAnswer(diagnostic)
         raise RuntimeError(message)
     result.check_returncode()
     payload = json.loads(result.stdout)
@@ -91,38 +99,55 @@ def invoke(path, action, data=b"", *, options=()):
     return payload
 
 
-def fixed_reports(path, variants):
-    """Only for checked-in programs and their independent UTF-8 fixtures."""
-    from hashlib import sha256
-
-    jobs = [dict(id=name, jsonl=data.decode("utf-8"), input_sha256=sha256(data).hexdigest())
-            for name, data in variants]
-    raw = json.dumps(jobs, ensure_ascii=False, separators=(",", ":")).encode()
-    report = invoke(path, "run", raw, options=("--inputs",))
-    names = [name for name, _ in variants]
-    if (len(set(names)) != len(names) or [r["id"] for r in report["items"]] != names
-            or report["input_scans"] != len({data for _, data in variants})):
-        raise RuntimeError("unexpected fixed input coverage or order")
-    return {r["id"]: r["summary"] for r in report["items"]}
-
-
-def check(folder, task, source, script, *, vary=False, verify=False, fixed=False):
-    path = folder / "local.mica"
-    path.write_text(script, encoding="utf-8")
-    plan = invoke(path, "check")
+def checked_ranking(path):
+    """Reject known incompatible outputs before reading any samples."""
+    checked = invoke(path, "check", options=("--pin",))
+    plan = checked["plan"]
     # Even a single selected row can look like a report after JSON decoding.
     if "select" in plan:
         raise InvalidAnswer("expected a report, got jsonl.select")
     if plan["wait"]:
         raise InvalidAnswer("run cannot wait for a reply. Use submit for scripts with await")
+    rank = plan.get("rank_by")
+    if rank == "separate" or (isinstance(rank, dict) and
+                              rank.keys() & {"changes", "changes_with_overall", "changes_over_union"}):
+        raise InvalidAnswer("expected one ranked list, got two rankings")
+    return checked["program_sha256"]
+
+
+def fixed_reports(path, variants, program_sha256=None):
+    """Run one checked answer on this task's independent public fixtures."""
+    if program_sha256 is None:
+        program_sha256 = checked_ranking(path)
+    names = [name for name, _ in variants]
+    if not names or len(set(names)) != len(names):
+        raise RuntimeError("invalid fixed input IDs")
+    jobs = [dict(id=name, jsonl=data.decode("utf-8"), input_sha256=sha256(data).hexdigest())
+            for name, data in variants]
+    raw = json.dumps(jobs, ensure_ascii=False, separators=(",", ":")).encode()
+    report = invoke(path, "run", raw, input_ids=names, options=(
+        "--inputs", "--program-sha256", program_sha256, "--input-sha256", sha256(raw).hexdigest()))
+    if ([r["id"] for r in report["items"]] != names
+            or report["input_scans"] != len({data for _, data in variants})):
+        raise RuntimeError("unexpected fixed input coverage or order")
+    return {r["id"]: r["summary"] for r in report["items"]}
+
+
+def check(folder, task, source, script, *, vary=False, verify=False, fixed=True):
+    path = folder / "local.mica"
+    path.write_text(script, encoding="utf-8")
+    digest = checked_ranking(path)
     original = source.read_bytes()
     inputs = evaluation_samples if verify else varied_samples if vary else samples
-    variants = inputs(task, original)
+    variants = list(inputs(task, original))
     if fixed:
-        variants = list(variants)
-        reports = fixed_reports(path, variants)
-    return differences(task, source, original, (
-        (name, data, reports[name] if fixed else invoke(path, "run", data)) for name, data in variants))
+        reports = fixed_reports(path, variants, digest)
+        rows = ((name, data, reports[name]) for name, data in variants)
+    else:
+        # Retain the single-input path as an independent execution control.
+        rows = ((name, data, invoke(path, "run", data, options=("--program-sha256", digest)))
+                for name, data in variants)
+    return differences(task, source, original, rows)
 
 
 def fixed_answers(folder, cases):

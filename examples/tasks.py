@@ -1,15 +1,7 @@
 """Reference solutions on fixed fixtures. No model or external tools are called."""
-import argparse
 from collections import Counter
-from hashlib import sha256
 import json
-from pathlib import Path
-import platform
-from statistics import median
-import tempfile
 
-from once import timed
-from peak_batch import BIN, HERE
 from question import load_questions
 
 
@@ -181,6 +173,15 @@ def cases():
 
 
 def measure(inline=False):
+    # Load the timing driver only when measuring the examples.
+    from hashlib import sha256
+    from pathlib import Path
+    import platform
+    from statistics import median
+    import tempfile
+    from once import timed
+    from peak_batch import BIN, HERE
+
     results = []
     starts = []
     with tempfile.TemporaryDirectory() as tmp:
@@ -215,6 +216,8 @@ def measure(inline=False):
 
 
 if __name__ == "__main__":
+    import argparse
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--inline", action="store_true", help="pass each public script with run -e")
     args = parser.parse_args()
