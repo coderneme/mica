@@ -288,6 +288,40 @@ struct Report<'a> {
     extra: BTreeMap<String, serde::de::IgnoredAny>,
 }
 
+// A hit adds [first, i64::MAX] to the sum, a miss adds [i64::MIN, first-1].
+// Bound the unknown number of misses without assuming all amounts are positive.
+// i128 covers a u32 count times either endpoint and the sum over GROUP_LIMIT keys.
+fn rows_for_sum(count: u32, sum: i64, first: i128) -> Result<(i128, i128)> {
+    const LOW: i128 = i64::MIN as i128;
+    const HIGH: i128 = i64::MAX as i128;
+    const IMPOSSIBLE: &str = "reference count_if is inconsistent with the group sum";
+    let hits = i128::from(count);
+    let total = i128::from(sum);
+    ensure!(hits == 0 || first <= HIGH, IMPOSSIBLE);
+
+    // A present key needs a row even when its count and sum are both zero.
+    let mut least = i128::from(count == 0);
+    let last_miss = first - 1;
+    if total < hits * first {
+        // Even the smallest hits need offsets. Round up the required refunds.
+        least = least.max(1 + (hits * first - total - 1) / -LOW);
+    } else if total > hits * HIGH {
+        // With zero hits a positive total must come entirely from misses.
+        ensure!(last_miss > 0, IMPOSSIBLE);
+        least = 1 + (total - hits * HIGH - 1) / last_miss;
+    }
+    let most = if first == LOW {
+        0
+    } else if last_miss < 0 {
+        // Every miss reduces even the largest possible total.
+        (hits * HIGH - total) / -last_miss
+    } else {
+        i128::from(MAX_ROWS)
+    };
+    ensure!(least <= most, IMPOSSIBLE);
+    Ok((hits + least, hits + most))
+}
+
 impl Report<'_> {
     fn check_metric(&self, cols: &Columns, compare_rows: bool, compare_value: bool) -> Result<()> {
         let original = cols.original_metric();
@@ -463,7 +497,17 @@ impl Report<'_> {
             .growth_index()
             .map(|i| &cols.per_group[i])
             .filter(|rule| rule.field() == name);
-        let mut minimum_rows = 0u64;
+        // Only a constant cutoff on the reference's own summand bounds its sum.
+        let first_hit = match &self.count_if {
+            Some(CountIf::AtLeast(c)) if self.value.as_ref() == Some(&c.field) => {
+                Some(i128::from(c.value))
+            }
+            Some(CountIf::Above(c)) if self.value.as_ref() == Some(&c.field) => {
+                Some(i128::from(c.value) + 1)
+            }
+            _ => None,
+        };
+        let (mut minimum_rows, mut maximum_rows) = (0i128, 0i128);
         let mut values = BTreeMap::new();
         for Named(Item {
             key,
@@ -483,9 +527,12 @@ impl Report<'_> {
                     conditional || n > 0,
                     "an ordinary group count must be positive"
                 );
-                // A zero-hit group still needs at least one observation.
-                // With count_if the summary does not give the number of misses.
-                minimum_rows += u64::from(n.max(1));
+                let (min, max) = match (sum, first_hit) {
+                    (Some(s), Some(first)) => rows_for_sum(n, s, first)?,
+                    _ => (i128::from(n.max(1)), i128::from(MAX_ROWS)),
+                };
+                minimum_rows += min;
+                maximum_rows += max;
                 if indicator {
                     ensure!(
                         sum.is_some_and(|s| (0..=i64::from(n)).contains(&s)),
@@ -513,11 +560,15 @@ impl Report<'_> {
                 "duplicate reference key"
             );
         }
-        let matched = u64::from(self.matched);
+        let matched = i128::from(self.matched);
         if conditional {
             ensure!(
                 minimum_rows <= matched,
                 "reference count_if needs at least {minimum_rows} matched rows, found {matched}"
+            );
+            ensure!(
+                matched <= maximum_rows,
+                "reference count_if permits at most {maximum_rows} matched rows, found {matched}"
             );
         } else if has_count {
             ensure!(

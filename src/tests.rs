@@ -3974,6 +3974,55 @@ fn bind_saved_reference_once_per_argument() -> Result<()> {
 }
 
 #[test]
+fn saved_hit_counts_must_fit_the_sums_and_row_budget() -> Result<()> {
+    use serde_json::{json, Value};
+    let group = "jsonl.group_by(.signature,.duration_ms,.sum,all,count_if(.duration_ms >= 1000))";
+    let data = include_bytes!("../examples/ci.jsonl").as_slice();
+    let producer = Program::compile(&format!("{group}\njsonl.report(\"quote_wide\")"))?;
+    let mut prior: Value = serde_json::from_slice(&producer.run(data)?)?;
+    let rule = Template::compile(&format!("{group}\njsonl.above(.count,same_metric($old))"))?;
+    let bind = |r: &Value| rule.bind(&[&format!("old={r}")]);
+    let now = String::from_utf8_lossy(data).replace("850", "1000");
+    let r: Value = serde_json::from_slice(&bind(&prior)?.run(now.as_bytes())?)?;
+    assert_eq!(
+        r["top"],
+        json!([{"key":"cache-timeout","count":1,"sum":1710,"thresholds":{"count":0}}])
+    );
+    // Moving the hit leaves a total of 2100 with every row at most 999.
+    // It needs three rows in addition to one for each of the other four keys.
+    prior["top"][0]["count"] = json!(0);
+    prior["top"][1]["count"] = json!(1);
+    let err = bind(&prior).err().unwrap();
+    assert!(format!("{err:#}").contains("at least 7 matched rows"));
+    prior["rows"] = json!(7);
+    prior["matched"] = json!(7);
+    bind(&prior)?;
+
+    // Both ends of the signed range are real amounts. Check a valid report
+    // first, then change only the number of observations it claims to cover.
+    for (first, amounts, wrong) in [
+        (i64::MAX, vec![i64::MAX, i64::MIN, i64::MAX, i64::MIN], 3),
+        (i64::MIN, vec![i64::MIN], 2),
+        (0, vec![-2, -1], 4),
+        (1, vec![1, -1], 1),
+    ] {
+        let group = format!("jsonl.group_by(.k,.v,.sum,all,count_if(.v >= {first}))");
+        let rows: String = amounts
+            .iter()
+            .map(|v| format!("{{\"k\":\"a\",\"v\":{v}}}\n"))
+            .collect();
+        let p = Program::compile(&format!("{group}\njsonl.report(\"quote_wide\")"))?;
+        let mut old: Value = serde_json::from_slice(&p.run(rows.as_bytes())?)?;
+        let t = Template::compile(&format!("{group}\njsonl.at_least(.count,per_group($r))"))?;
+        t.bind(&[&format!("r={old}")])?;
+        old["rows"] = json!(wrong);
+        old["matched"] = json!(wrong);
+        assert!(t.bind(&[&format!("r={old}")]).is_err(), "{first}");
+    }
+    Ok(())
+}
+
+#[test]
 fn saved_conditional_counts_keep_zero_and_net_totals() -> Result<()> {
     use serde_json::{json, Value};
     let past = r#"{"k":"a","n":6,"id":9007199254740992}

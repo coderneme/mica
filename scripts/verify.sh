@@ -86,7 +86,7 @@ case "$mode" in
             tests::per_group_ratios_match_exact_baselines tests::per_group_ratio_domains_and_binding \
             tests::report_bound_selects_by_key_before_ranking tests::report_bound_requires_exact_keys_and_measures \
             tests::report_bound_reuses_statistics_and_checks_indicator tests::bind_saved_reference_once_per_argument \
-            tests::saved_conditional_counts_keep_zero_and_net_totals \
+            tests::saved_conditional_counts_keep_zero_and_net_totals tests::saved_hit_counts_must_fit_the_sums_and_row_budget \
             tests::same_metric_checks_only_the_requested_measures tests::same_metric_matches_typed_filters_after_binding \
             tests::reference_items_require_named_measures tests::reference_filters_must_explain_unmatched_rows \
             tests::prior_rows_span_parts_and_preserve_exact_ids tests::prior_rows_compare_means_counts_and_shares \

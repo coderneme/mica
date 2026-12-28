@@ -778,7 +778,9 @@ jsonl.at_least(.prior_count,0)'
 `build` wins with three charges, up from two, and a net of 9. `test` has two charges, up from one, and a net of 7. Filtering out refunds would put `test` first, 12 to 11.
 
 * Match the `count_if` column, operator, type and bound value exactly, even with `per_group`. A zero-hit group can grow from zero. A missing key still stops delivery. Growth rates require a positive base and conditional counts cannot supply a mean.
-* Each group needs at least one matching row and at least as many rows as hits. Mica checks that these minima fit in `matched`. The summary cannot establish how many misses belong to each group. Approve the original report or its receipt independently.
+* Keep each key, count and sum together when forwarding the report. Sorting the counts separately can give a tool a positive net with no positive charges. Mica rejects that combination when binding the reference.
+* Every group needs at least one matching row and at least as many rows as hits. When `count_if` compares the summed field with a fixed or bound integer using `>` or `>=`, Mica also checks whether the sums and counts can fit in `matched`. For example, zero hits at `.duration_ms >= 1000` and a total of 2,100 ms require at least three rows. Negative amounts can offset hits.
+* Counts on a different column give no such bound on the sum. Some misplaced counts still fit the totals. Approve the original report or its receipt independently.
 
 ### Compare two periods in one scan
 

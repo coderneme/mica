@@ -2729,6 +2729,25 @@ return report(run, review, reply)"""
         def arg(report):
             return "prior=" + json.dumps(report, separators=(",", ":"))
 
+        # A host attached counts in key order to groups still ranked by sum.
+        # The roster, hit total and all sums survive, but lint has net 9 with no charges.
+        charges = "jsonl.group_by(.tool,.units,.sum,all,count_if(.units > 0))"
+        last = usage.replace(b'"units":6', b'"units":0').replace(b'"units":4', b'"units":0')
+        good = baseline(charges, last)
+        counts = [r["count"] for r in sorted(good["top"], key=lambda r: r["key"])]
+        bad = dict(good, top=[dict(r, count=n) for r, n in zip(good["top"], counts, strict=True)])
+        source = charges.replace(",all,", ",1,") + "\njsonl.above(.count,same_metric($prior))"
+        why = "reference count_if is inconsistent with the group sum"
+        self.assertIn(why, self.cli("check", "-e", source, "--arg", arg(bad), code=1)["error"])
+        with self.assertRaisesRegex(ValueError, why):
+            m.tool("check", script=source, args=[arg(bad)], pin=True)
+        (self.inputs / "charges.jsonl").write_bytes(usage)
+        pin = m.tool("check", script=source, args=[arg(good)], pin=True)
+        reply = m.tool("submit", id="charges", input="charges.jsonl",
+                       program_sha256=pin["program_sha256"])
+        self.assertEqual(reply["summary"]["top"],
+                         [dict(key="build", count=2, sum=8, thresholds=dict(count=0))])
+
         for field, good, bad, data, why in [
             ("sum", prior, positive, increased, "without row filters"),
             ("mean", means, arrays, same, "named report fields"),
