@@ -1653,10 +1653,12 @@ A long-running Rust application can [compile a script once](src/lib.rs) and reus
 
 ```toml
 [dependencies]
-mica = { package = "mica-runtime", path = "../mica" }
+mica = { package = "mica-runtime", path = "../mica", default-features = false }
 ```
 
 The package name remains `mica-runtime`. Existing projects can keep their dependency and `use mica_runtime::Program;`.
+
+The synchronous library works without the default `cli` feature. Disabling it lets a host build Mica without bringing in `clap` or bundled SQLite. If another dependency enables `cli` for the same package, Cargo can still include those dependencies. The usual `cargo build --release --locked --bin mica` keeps the CLI, MCP and saved jobs. To build just the library here, run `cargo build --locked --release -p mica-runtime --lib --no-default-features`.
 
 ```rust
 use mica::Program;

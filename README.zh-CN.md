@@ -103,10 +103,10 @@ Agent 需要临时修改数据处理规则时，可以把脚本交给 Mica。如
 
 ```toml
 [dependencies]
-mica = { package = "mica-runtime", path = "../mica" }
+mica = { package = "mica-runtime", path = "../mica", default-features = false }
 ```
 
-编译一次，先后检查两次构建。整个过程无需启动子进程或打开任务数据库。
+这样构建库时可以省去命令行解析器和随附的 SQLite。默认构建仍包含 CLI 和 MCP 服务。下面的规则编译一次，先后检查两次构建。
 
 ```rust
 use mica::Program;

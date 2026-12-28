@@ -1653,10 +1653,12 @@ jsonl.count_value(.signature, "publish")
 
 ```toml
 [dependencies]
-mica = { package = "mica-runtime", path = "../mica" }
+mica = { package = "mica-runtime", path = "../mica", default-features = false }
 ```
 
 包名仍是 `mica-runtime`。已有项目可保留原依赖和 `use mica_runtime::Program;`。
+
+同步库可以关闭默认的 `cli` 功能，这样宿主构建 Mica 时可以省去 `clap` 和随附的 SQLite。若其他依赖为同一个包启用了 `cli`，Cargo 仍可能引入这两项。原来的 `cargo build --release --locked --bin mica` 继续提供 CLI、MCP 和任务存储。在仓库中只构建库时，运行 `cargo build --locked --release -p mica-runtime --lib --no-default-features`。
 
 ```rust
 use mica::Program;

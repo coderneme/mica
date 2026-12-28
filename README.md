@@ -103,10 +103,10 @@ Point the host's Cargo.toml at the checkout. The Cargo package remains `mica-run
 
 ```toml
 [dependencies]
-mica = { package = "mica-runtime", path = "../mica" }
+mica = { package = "mica-runtime", path = "../mica", default-features = false }
 ```
 
-Compile once. Reuse the rule on two builds without starting a process or opening a job database.
+This skips Mica's CLI parser and bundled SQLite when building the library. The default build still includes the CLI and MCP server. Compile once and reuse the rule on two builds.
 
 ```rust
 use mica::Program;

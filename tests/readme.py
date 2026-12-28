@@ -87,7 +87,7 @@ class Walkthrough(unittest.TestCase):
             self.assertIn("git clone https://github.com/coderneme/mica.git", doc)
             self.assertIn("cargo build --release --locked --bin mica", doc)
             self.assertIn("run --top-only examples/size-short.mica < examples/files.jsonl", doc)
-            self.assertIn('mica = { package = "mica-runtime", path = "../mica" }', doc)
+            self.assertIn('mica = { package = "mica-runtime", path = "../mica", default-features = false }', doc)
             self.assertIn("use mica::Program;", doc)
             self.assertIn(read("examples/size-short.mica"), doc)
             self.assertIn("10,240", doc)
@@ -368,7 +368,8 @@ class Walkthrough(unittest.TestCase):
                 self.assertIn("| " + " | ".join(values) + " |", doc)
                 self.assertIn("python3 examples/embedded.py", doc)
                 self.assertIn("\n# Mica\n", doc)
-                self.assertIn('mica = { package = "mica-runtime", path = "../mica" }', doc)
+                self.assertIn('mica = { package = "mica-runtime", path = "../mica", default-features = false }', doc)
+                self.assertIn("cargo build --locked --release -p mica-runtime --lib --no-default-features", doc)
                 self.assertIn("use mica::Program;", doc)
                 self.assertIn("use mica_runtime::Program;", doc)
 

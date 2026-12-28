@@ -29,7 +29,14 @@ measure() {
         python3 "scripts/$1.py"
     fi
 }
-check_notices() {
+check_dependencies() {
+    # Inspect the graph a library consumer builds. Tests can use SQLite.
+    deps=$(cargo tree --locked --offline -p mica-runtime --no-default-features \
+        --edges normal,build --prefix none --format '{p}')
+    if printf '%s\n' "$deps" | grep -E '^(clap|rusqlite|libsqlite3-sys) ' >&2; then
+        echo 'Unexpected CLI dependency in the embedded library' >&2
+        return 1
+    fi
     python3 scripts/notices.py | cmp - THIRD_PARTY_NOTICES.txt
 }
 overlap_notices=false
@@ -169,7 +176,7 @@ case "$mode" in
     if [ "$extended" = false ] && [ "${MICA_TEST_SERIAL:-0}" != 1 ]; then
         overlap_notices=true
     else
-        check_notices
+        check_dependencies
     fi
     # Building the example together with mica also enables development features on the CLI.
     cargo build --locked --release --example control
@@ -212,9 +219,9 @@ esac
 export MICA_BIN MICA_CONTROL
 uname -sm
 if [ "$overlap_notices" = true ]; then
-    # Checking the notices only reads metadata and license files. Join it
+    # Checking dependencies only reads metadata and license files. Join it
     # even if the first launch of the newly built CLI fails.
-    check_notices &
+    check_dependencies &
     notices_pid=$!
     version_status=0
     "$MICA_BIN" --version || version_status=$?

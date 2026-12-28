@@ -66,6 +66,8 @@ Keep library regression cases in [src/tests.rs](src/tests.rs). The library loads
 
 To check the build after editing the language, run `cargo build --offline --locked --release --example control` from the repository root. The [control package](examples/control/Cargo.toml) shares the lockfile and output directory. It should reuse the existing control after a runtime-only edit. Keep the CLI build separate.
 
+Keep the [synchronous library](GUIDE.md#run-inside-a-rust-process) usable without the default `cli` feature. After changing dependencies, build it with `cargo build --offline --locked --release -p mica-runtime --lib --no-default-features`. The daily source checks inspect the library's dependency tree. The release profile optimizes bundled SQLite for size. When tuning it, measure clean build time and check saved jobs as well as in-memory reports.
+
 Please submit only material you have the right to share. Unless you explicitly state otherwise, contributions intentionally submitted for inclusion in Mica are governed by Section 5 of the [Apache License 2.0](LICENSE). Avoid posting security-sensitive details publicly.
 
 ## 参与开发
@@ -83,6 +85,7 @@ Please submit only material you have the right to share. Unless you explicitly s
 - 使用合成样例，记录环境、命令、预期值和实际值。不要公开真实日志、模型提示词、凭据、机器路径或任务数据库。
 - 库的回归用例放在 [src/tests.rs](src/tests.rs)。只有测试构建会加载这个模块，单改断言可以复用已构建的发布版 CLI。用 `cargo test --offline --locked --lib -- --exact tests::saved_conditional_counts_keep_zero_and_net_totals` 单跑一项，提交前仍跑完整日常检查。
 - 修改语言实现后，可在仓库根目录运行 `cargo build --offline --locked --release --example control`。[对照程序](examples/control/Cargo.toml)共用锁文件和输出目录。只改运行时源码时，应能复用原有对照程序。请单独构建 CLI。
+- [同步库](GUIDE.zh-CN.md#在-rust-进程内运行)应能关闭默认的 `cli` 功能。改动依赖后，用 `cargo build --offline --locked --release -p mica-runtime --lib --no-default-features` 构建。日常源码检查会核对这棵依赖树。发布配置对随附的 SQLite 按体积优化，调整时要测量干净构建时间，并验证保存任务和内存内报告。
 - 修改脚本、调度或恢复行为时，覆盖正常值、边界值和越界失败，并确认已有结论仍可读取。CLI 与 MCP 的行为应保持一致。
 - 缓存依赖后运行 `sh scripts/verify.sh source`，说明实际覆盖范围。新用例经审阅后再加入日常清单。`tests/acceptance.py` 的前两组和 `tests/scheduling.py` 的两项期限检查同时执行。保留真实等待。把固定的 Node.js 断言放进 [handoff.mjs](tests/handoff.mjs)，调用时只传名称和 JSON 数据。批量扫描、自带工作线程或调用外部工具的用例放到最后一组。[专项验收](GUIDE.zh-CN.md#性能实测)单独报告。性能比较要写清输入、线程数、测量范围和每轮结果，保留原来的对照数据。
 - 命令或行为有变动时同步更新两种语言的手册。README 聚焦第一个能运行的例子。仅提交有权分享的材料。除非你明确另行声明，为合入 Mica 而主动提交的贡献按 [Apache License 2.0](LICENSE) 第 5 条处理。
