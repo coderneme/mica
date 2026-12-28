@@ -55,12 +55,14 @@ Start with a failing example or a measurement. Name the data that must survive, 
 1. Use the smallest synthetic fixture that exposes the behavior. Include OS, architecture, Rust version, command, expected output and actual output. Strip private paths, real logs, credentials, model prompts and databases.
 2. Add a focused test. Keep CLI and MCP behavior consistent. When adding a limit, include a case at the boundary and a failure just beyond it. Check that committed answers still survive.
 3. Run the [daily checks](scripts/verify.sh) with cached dependencies, Rust, Cargo, rustfmt, Clippy, a C compiler and Python 3.10+. New tests stay outside the daily list until reviewed. In `tests/acceptance.py`, the first two daily lists run alongside two explicit checks from `tests/scheduling.py`. Preserve the real expiry wait. Put fixed Node.js assertions in [handoff.mjs](tests/handoff.mjs). Pass only names and JSON data between calls. Keep batch scans, nested workers and external tools in the final list. Keep the [extended checks](GUIDE.md#benchmarks) separate and report what actually ran.
-4. For a performance change, keep inputs and thread counts comparable, rerun [both controls](examples/control.rs), report individual rounds and explain which processes are measured. Keep the original baseline intact.
+4. For a performance change, keep inputs and thread counts comparable, rerun [both controls](examples/control/control.rs), report individual rounds and explain which processes are measured. Keep the original baseline intact.
 5. Update both guides when a command or guarantee changes. Keep the READMEs focused on the first working example. A report of a skipped or failed check is useful evidence.
 
 ```sh
 sh scripts/verify.sh source
 ```
+
+To check the build after editing the language, run `cargo build --offline --locked --release --example control` from the repository root. The [control package](examples/control/Cargo.toml) shares the lockfile and output directory. It should reuse the existing control after a runtime-only edit. Keep the CLI build separate.
 
 Please submit only material you have the right to share. Unless you explicitly state otherwise, contributions intentionally submitted for inclusion in Mica are governed by Section 5 of the [Apache License 2.0](LICENSE). Avoid posting security-sensitive details publicly.
 
@@ -77,6 +79,7 @@ Please submit only material you have the right to share. Unless you explicitly s
 [三行样例](examples/peak_batch.py)揭示了另一个局限。即使保留了全部分组，按次数或累计耗时排名的摘要也无法回答哪次失败最慢。[新脚本](examples/peak.mica)保留了最大值。可以试试它还漏掉了哪些证据，并估算保存这些信息需要增加多少字节。
 
 - 使用合成样例，记录环境、命令、预期值和实际值。不要公开真实日志、模型提示词、凭据、机器路径或任务数据库。
+- 修改语言实现后，可在仓库根目录运行 `cargo build --offline --locked --release --example control`。[对照程序](examples/control/Cargo.toml)共用锁文件和输出目录。只改运行时源码时，应能复用原有对照程序。请单独构建 CLI。
 - 修改脚本、调度或恢复行为时，覆盖正常值、边界值和越界失败，并确认已有结论仍可读取。CLI 与 MCP 的行为应保持一致。
 - 缓存依赖后运行 `sh scripts/verify.sh source`，说明实际覆盖范围。新用例经审阅后再加入日常清单。`tests/acceptance.py` 的前两组和 `tests/scheduling.py` 的两项期限检查同时执行。保留真实等待。把固定的 Node.js 断言放进 [handoff.mjs](tests/handoff.mjs)，调用时只传名称和 JSON 数据。批量扫描、自带工作线程或调用外部工具的用例放到最后一组。[专项验收](GUIDE.zh-CN.md#性能实测)单独报告。性能比较要写清输入、线程数、测量范围和每轮结果，保留原来的对照数据。
 - 命令或行为有变动时同步更新两种语言的手册。README 聚焦第一个能运行的例子。仅提交有权分享的材料。除非你明确另行声明，为合入 Mica 而主动提交的贡献按 [Apache License 2.0](LICENSE) 第 5 条处理。

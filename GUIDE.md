@@ -3218,7 +3218,7 @@ Files are pre-opened. Fresh commands include startup, output and normal exit. Mi
 
 The three [short queries](evidence/short-queries.json) total 193 UTF-8 bytes and the [jq expressions](examples/jq_tasks.py) total 444, including final newlines. The [reusable Python script](examples/sum_three.py) takes 651 bytes. Once available, it needs only a group field, value field and minimum. Each [standalone exercise](examples/question.py) includes another 825 shared bytes, of which 622 cover syntax and separator newlines. These byte counts cannot establish model token costs.
 
-Use the quickstart build to reproduce the comparison. Daily checks build the CLI separately to keep the example’s development features out of it. The second command runs the Python size query. The third needs a local jq. Daily checks work without jq.
+Use the quickstart build to reproduce the comparison. The [Rust control](examples/control/Cargo.toml) builds independently of the runtime. Daily checks still build the CLI separately because selecting `--bin mica --example control` together can enable SQLite tracing from the runtime's test dependencies. The second command runs the Python size query. The third needs a local jq. Daily checks work without jq.
 
 ```sh
 cargo build --release --locked --bin mica
@@ -3482,7 +3482,7 @@ Each method found both the most frequent failure and the one with the largest to
 | 35,184 | Keep input | 24.21 ms | 17.64 ms | 4.797 MiB | 8.02 ms | 6.36 ms | 1.641 MiB |
 | 35,184 | Mica | 50.88 ms | 60.69 ms | 4.531 MiB | 9.56 ms | 7.93 ms | 3.984 MiB |
 
-Repeating each file 16 times grew the input from 143,866 to 2,301,856 bytes. The same groups still won. Compact summaries grew from 22,282 to 23,151 bytes. The [two Rust controls](examples/control.rs) wrote and synced a single file of 27,283 or 28,152 bytes including IDs and filenames, then copied it directly to stdout on restart. Mica committed each job separately. Its main database occupied 81,920 bytes in both cases. Reading two preplanned MCP pages also restored the keys and states.
+Repeating each file 16 times grew the input from 143,866 to 2,301,856 bytes. The same groups still won. Compact summaries grew from 22,282 to 23,151 bytes. The [two Rust controls](examples/control/control.rs) wrote and synced a single file of 27,283 or 28,152 bytes including IDs and filenames, then copied it directly to stdout on restart. Mica committed each job separately. Its main database occupied 81,920 bytes in both cases. Reading two preplanned MCP pages also restored the keys and states.
 
 **Most of the gap was in creating jobs.** After restoring the inputs, resubmitting the unchanged Mica batch still scanned all 100 files and created zero jobs. It took 13.05 ms and 26.60 ms. This comparison includes schema creation, new records and other differences on the initial path. It cannot isolate the cost of a single SQLite write.
 
@@ -3539,7 +3539,7 @@ The driver turns the leading test name, failure count and total duration in each
 | Mica v0.7.3 | 1 | Yes | 55.96 ms | 4.359 MiB |
 | Mica v0.7.3 | 4 | Yes | 57.54 ms | 4.391 MiB |
 
-**For a single count, streaming was faster and used less memory.** Both [controls](examples/control.rs) only return counts and the top five groups. Mica also validates inputs, commits a separate SQLite record per job and returns receipts. Four scan threads showed no clear speed advantage on these small files.
+**For a single count, streaming was faster and used less memory.** Both [controls](examples/control/control.rs) only return counts and the top five groups. Mica also validates inputs, commits a separate SQLite record per job and returns receipts. Four scan threads showed no clear speed advantage on these small files.
 
 | MCP after the four-thread batch | Median elapsed | Median peak RSS |
 | --- | ---: | ---: |
@@ -3655,7 +3655,7 @@ To reproduce, use this version of the driver and point `MICA_BIN` at the release
 | Rust retaining all inputs | 1 | No | 25.922 MiB | 64.18 ms |
 | **Mica v0.3.1** | **4** | **Yes** | **4.562 MiB** | **43.11 ms** |
 
-**The streaming control uses the least memory.** For a one-off count, start with a [simple stream](examples/control.rs). Mica earns its place when a caller needs to leave work pending, reconnect or retry replies. With 100 jobs waiting, the summaries totalled **36,730 bytes**. The largest was **368 bytes** and the main database was **98,304 bytes**.
+**The streaming control uses the least memory.** For a one-off count, start with a [simple stream](examples/control/control.rs). Mica earns its place when a caller needs to leave work pending, reconnect or retry replies. With 100 jobs waiting, the summaries totalled **36,730 bytes**. The largest was **368 bytes** and the main database was **98,304 bytes**.
 
 - **Measurement scope.** RSS is the high-water mark of one process. Wall time covers that command, including startup. The subsequent correctness checks, Python driver and external tools are outside the measurement. Thread counts differ, so these numbers cannot isolate an implementation speedup.
 - **Run-to-run variation.** The first streaming run took 754.13 ms. The table reports the median of all three, including that run. See the raw rounds before comparing machines.

@@ -1,0 +1,16 @@
+[package]
+name = "mica-control"
+edition = "2021"
+rust-version = "1.89"
+license = "Apache-2.0"
+publish = false
+
+# Keep the comparison independent of changes to the runtime and CLI.
+[[example]]
+name = "control"
+path = "control.rs"
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true

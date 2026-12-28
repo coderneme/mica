@@ -7,18 +7,27 @@ license = "Apache-2.0"
 publish = false
 description = "Small, typed scripts over JSONL for agents"
 
+[workspace]
+members = ["examples/control"]
+default-members = [".", "examples/control"]
+
+[workspace.dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+
 [[bin]]
 name = "mica"
 path = "src/main.rs"
 
 [dependencies]
-anyhow = "1"
+anyhow.workspace = true
 clap = { version = "4.5", features = ["derive"] }
 hashbrown = { version = "0.14.5", default-features = false, features = ["inline-more"] }
 libc = "0.2"
 rusqlite = { version = "0.32.1", features = ["bundled"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["raw_value"] }
+serde.workspace = true
+serde_json.workspace = true
 sha2 = "0.10"
 smallvec = "1"
 
