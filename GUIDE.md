@@ -1949,8 +1949,27 @@ Changing `.extension` to `.path` passes the field check. The plan check reports 
 This comparison runs before JSON encoding. A JavaScript host reading the default numeric plans can mistake a minimum of 9007199254740993 for 9007199254740992 and approve the wrong rule. Use [`quote_wide`](#passing-large-integers-between-languages) when inspecting such values in JavaScript.
 
 * The compiler compares bound operations, including exact integers, key order, filters, limits, declared encodings and waits. Names of local variables, comments and equivalent short forms can differ. Different plans can agree on all your examples. Even equivalent ways to compute a result may compile to different plans.
-* `--same-plan` takes source text up to 4,096 bytes, with no parameters. Both scripts use the same field declaration. For `check --scripts` and MCP `mica_check` use the string `same_plan`. Each `check --scripts` entry covers one stage. A candidate using `@report` can still read a saved summary.
+* `--same-plan` takes source text up to 4,096 bytes. Both scripts use the same field declaration. For `check --scripts` and MCP `mica_check` use the string `same_plan`. Each `check --scripts` entry covers one stage.
 * Use [`--pin`](#run-the-exact-program-the-host-checked) and check the effective `output_integers`. The digest still binds the candidate source and its arguments. Verify input identity separately. Rust's `Program::require_same_plan` also compares the two output pins, including whether a format was pinned.
+
+#### Bind trusted values independently
+
+Moving one unit of budget from `lint` to `build` can change which tool needs review while leaving the total budget and the size of the overrun unchanged. Keep the [approved budget receipt](#bind-a-saved-reference-by-receipt) in the host. This example uses that receipt for a matching proposal.
+
+```sh
+proposal_request=$request
+"$MICA" --home "$REF_HOME" check --pin \
+  --same-plan 'jsonl.group_by(.tool,.units,excess(.sum),1)
+jsonl.above(.sum,per_group($budget))' \
+  --same-arg "budget@report=caps:$request" \
+  --arg "budget@report=caps:$proposal_request" --arg k=1 -e '
+jsonl.group_by(.tool,.units,excess(.sum),$k)
+jsonl.above(.sum,per_group($budget))'
+```
+
+* Repeat `--same-arg` for the host's values. The trusted script never inherits `--arg`. Derive the trusted values independently of the proposal. Each list has a separate 4,096-byte limit and accepts `name=value` or `name@sha256=value`. MCP `mica_check` takes a string array `same_args` alongside `same_plan`.
+* For `@report` both sides must agree on the parameter name, job ID and request ID before any report lookup. Even a byte-identical report from another job fails. Each matching parameter reads one saved summary (up to 8 KiB) for both sides within this check. The full bound plans must still match.
+* Recheck when values change. A pin still identifies the candidate. Rust hosts can keep two compiled templates and call `candidate.bind_checked_with_reports(values, &approved, approved_values, load)`. The loader must return the saved summary for the exact receipt.
 
 ### Approve both stages of a handoff
 
@@ -1970,8 +1989,8 @@ jsonl.sum_by(.tool,.duration_ms,1)'
 ```
 
 * `--from-same-plan` checks the producer. `--same-plan` checks the consumer against that producer's output. Changing `min` to 81 still preserves all matches for the new threshold but fails the consumer comparison. Changing the producer's floor to 40 would release extra rows and fails the producer comparison.
-* With [`--from-select`](#check-two-scripts-that-exchange-rows) or [`--from-partials`](#check-a-partial-report-handoff), provide both references or omit both. Each is parameter-free source up to 4,096 bytes. MCP `mica_check` takes both strings at the top level as `from_same_plan` and `same_plan`. A failed check clears the previous session pin.
-* Keep both candidate digests and verify output modes, inputs and request IDs separately. For an unchanged literal stage the checker reuses its compiled plan. A different reference adds compilation work. If the host already owns both scripts, run them directly. [Rust hosts](examples/field_check.rs) can keep both approved programs and call `require_same_plan` for each stage.
+* With [`--from-select`](#check-two-scripts-that-exchange-rows) or [`--from-partials`](#check-a-partial-report-handoff), provide both references or omit both. Each script can use up to 4,096 bytes. Use `--from-same-arg` for the trusted producer and `--from-arg` for the proposed producer. Only the consumer can use `@report`. MCP `mica_check` takes `from_same_plan` and `same_plan` plus optional `from_same_args` and `same_args` at the top level. A failed check clears the previous session pin.
+* Keep both candidate digests and verify output modes, inputs and request IDs separately. For identical source within a stage the checker compiles once and binds each side independently. A different reference adds compilation work. If the host already owns both scripts, run them directly. [Rust hosts](examples/field_check.rs) can keep both approved programs and call `require_same_plan` for each stage.
 
 ### Run the exact program the host checked
 
@@ -2560,7 +2579,7 @@ PY
 
 The two leaders are `lint` with 9 net units and `build` with 200 ms. Use each complete `summary` for its own decision. These two reports read the same bytes independently.
 
-* **Check.** Give `check --scripts` an array of objects with unique `id` and source text in `script`. Each can include `args` (an array of `name=value` strings) and `fields` (the same text as `--fields`). The optional `same_plan` is a [trusted script](#check-a-rewrite-against-a-trusted-script) for that entry. Omit it when running the pinned program. Each `items` entry has an `id` and `plan`. Add `--pin` for the same `program_sha256` and `output_integers` as a single [pinned check](#run-the-exact-program-the-host-checked). Check the plan and IDs against the host's intent before approving. Scripts may include selections or waits at check time.
+* **Check.** Give `check --scripts` an array of objects with unique `id` and source text in `script`. Each can include `args` (an array of `name=value` strings) and `fields` (the same text as `--fields`). The optional `same_plan` is a [trusted script](#check-a-rewrite-against-a-trusted-script) for that entry. Supply its own string array `same_args` when needed. Only inline values are available here. Omit both fields when running the pinned program. Each `items` entry has an `id` and `plan`. Add `--pin` for the same `program_sha256` and `output_integers` as a single [pinned check](#run-the-exact-program-the-host-checked). Check the plan and IDs against the host's intent before approving. Scripts may include selections or waits at check time.
 * **Run.** For synchronous reports, add the original UTF-8 input as a `jsonl` string per entry. Optional `program_sha256` and `input_sha256` check that entry's binding and raw input. To protect the IDs, order and complete set of entries across a handoff, pass `--input-sha256` with the independently approved digest of the entire encoded array. Use the same integer mode for both calls. Preserve large integers as [original text](#passing-large-integers-between-languages) before forwarding.
 * **Reuse.** `scripts_compiled` counts distinct pairs of script text and field declaration within this call, including `same_plan` references. Mica binds arguments separately, checks all bindings and supplied digests before scanning any rows, then runs in order with one scan slot. `input_scans` counts one scan per entry. For a single bound rule use [`--inputs`](#separate-reports-from-memory) to reuse identical inputs. Neither mode creates stored jobs.
 * **Limits.** Use the same IDs and limits as `--inputs` (1–100 entries, 256 KiB for the whole array). Each script is at most 4,096 bytes and each full report at most 8 KiB. No `@report` lookup, file input, `--top-only` or partial results. Any failure leaves stdout empty. Compilation and row errors include the script ID.

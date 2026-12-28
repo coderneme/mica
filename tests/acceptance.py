@@ -488,6 +488,20 @@ class Acceptance(unittest.TestCase):
             host.tool("check", script=wide[0], same_plan=wide[1], pin=True)
         pin = host.tool("check", **opts, same_plan=original)
         self.assertEqual(pin["program_sha256"], checked["program_sha256"])
+        policy = original.replace("1024", "$floor")
+        sealed = "floor@" + sha256(b"1024").hexdigest() + "=1024"
+        self.assertEqual(host.tool("check", **opts, same_plan=policy, same_args=[sealed]), pin)
+        self.assertEqual(self.cli(*cli, "--same-plan", policy, "--same-arg", sealed), checked)
+        for value, hint in [("floor=1025", "plan differs"), (sealed[:-1]+"5", "SHA-256 mismatch"),
+                            ("minimum=1024", "missing argument")]:
+            self.assertIn(hint, self.cli(*cli, "--same-plan", policy, "--same-arg", value, code=1)["error"])
+            with self.assertRaisesRegex(ValueError, hint):
+                host.tool("check", **opts, same_plan=policy, same_args=[value])
+        for bad in [dict(same_args=[]), dict(from_same_args=[]), dict(same_plan=policy, same_args=None),
+                    dict(same_plan=policy, same_args=[None]), dict(same_plan=policy, same_args=[sealed,sealed])]:
+            with self.assertRaises(ValueError):
+                host.tool("check", **opts, **bad)
+        self.assertEqual(host.tool("check", **opts, same_plan=original), pin)
         # A failed comparison must clear even a previously usable pin.
         with self.assertRaisesRegex(ValueError, "plan differs.*limit"):
             host.tool("check", **opts, same_plan=original.replace("3)", "4)"))
@@ -1581,6 +1595,18 @@ return report(run, hits, reply)"""
             self.assertEqual(pair, dict(legacy, preserves_matches=True))
         # Both bounds keep every needed row. Rounding the approved floor
         # to binary64 would allow an extra build to leave the producer.
+        bound = dict(from_same_plan=sender, same_plan=receiver, same_args=list(reversed(args)))
+        for floor in [low, low-1]:
+            trusted = f"id={floor}"
+            flags = [*cli, "--from-same-plan", sender, "--from-same-arg", trusted,
+                     "--same-plan", receiver, "--same-arg", args[1], "--same-arg", args[0]]
+            if floor == low:
+                self.assertEqual(self.cli(*flags), pair)
+                self.assertEqual(client.tool("check", **check, **bound, from_same_args=[trusted], pin=True), pair)
+            else:
+                self.assertIn("upstream selection: plan differs", self.cli(*flags, code=1)["error"])
+                with self.assertRaisesRegex(ValueError, "upstream selection: plan differs"):
+                    client.tool("check", **check, **bound, from_same_args=[trusted], pin=True)
         earlier = approved.replace(str(low), str(low-1))
         other = target.replace(".tool, 1", ".tool, 2")
         for up, down, hint in [(earlier, target, "upstream selection: plan differs.*at_least"),
@@ -2514,6 +2540,14 @@ return report(run, review, reply)"""
         other = self.cli(*command,argument(b))
         self.assertNotEqual(first["program_sha256"],other["program_sha256"])
         self.assertNotEqual(first["requests"],other["requests"])
+        # The two saved reports are byte-identical, but the host approved
+        # only the first receipt. Reject a substitution before opening a DB.
+        proof = ["--same-plan", reader, "--same-arg", arg]
+        self.assertEqual(self.cli(*command, arg, *proof), first)
+        miss = sp.run([EXE,"--home",missing,*command,argument(b),*proof],capture_output=True)
+        self.assertEqual((miss.returncode,miss.stdout),(1,b""))
+        self.assertIn("saved report receipt", json.loads(miss.stderr)["error"])
+        self.assertFalse(missing.exists())
         reference = first["plan"]["per_group"][0]["reference"]
         self.assertEqual(reference,dict(sha256=sha256(ref).hexdigest(),groups=len(old),receipt=a))
         for invalid in [argument(dict(a,request=b["request"])),argument(dict(a,id="missing")),
@@ -2529,6 +2563,12 @@ return report(run, review, reply)"""
         self.assertEqual(again.tool("check",script=reader,args=[arg],requests=[job],pin=True),first)
         receipt, = first["requests"]
         target = dict(job,request=receipt["request"],program_sha256=first["program_sha256"])
+        approved = dict(script=reader, same_plan=reader, same_args=[arg], requests=[job], pin=True)
+        self.assertEqual(again.tool("check", **approved, args=[arg]), first)
+        with self.assertRaisesRegex(ValueError,"saved report receipt"):
+            again.tool("check", **approved, args=[argument(b)])
+        with self.assertRaisesRegex(ValueError,"no matching pinned report"):
+            again.tool("submit",**target)
         with self.assertRaisesRegex(ValueError,"reference job"):
             again.tool("check",script=reader,args=[argument(dict(a,request=b["request"]))],pin=True)
         with self.assertRaisesRegex(ValueError,"no matching pinned report"):
@@ -4049,6 +4089,15 @@ return report(run,u,a,"quote_wide")"""
                 with self.assertRaisesRegex(ValueError,"reference report"):
                     m.tool("check", **dict(options,script=reader.replace("$ref",".sum"),args=[]))
             pair = m.tool("check",**options)
+            # Approve the same rewrite with an inline budget or a saved
+            # comparison period. The final request still names the proposal.
+            guard = dict(from_same_plan=writer, same_plan=local+"\nawait llm.analyze()", same_args=[arg])
+            if name=="latency":
+                # Even the right receipt cannot authorize a different comparison.
+                changed = dict(options, script=reader.replace("same_metric","per_group"))
+                with self.assertRaisesRegex(ValueError, "consumer: plan differs.*per_group"):
+                    m.tool("check", **changed, **guard)
+            self.assertEqual(m.tool("check", **options, **guard), pair)
             up, down = pair["from_partials"], pair["consumer"]
             metric_source = down["plan"]["totals"]["from_partials"]
             self.assertEqual(metric_source["group_by"],key)
@@ -8005,7 +8054,7 @@ await llm.analyze()"""
             "mica_cancel": (["id", "request"], []),
             "mica_status": ([], []),
             "mica_batch": (["jobs"], ["script", "ttl_seconds", "workers", "args", "program_sha256"]),
-            "mica_check": (["script"], ["fields", "same_plan", "from_same_plan", "args", "from_select", "from_partials", "pin", "requests"]),
+            "mica_check": (["script"], ["fields", "same_plan", "same_args", "from_same_plan", "from_same_args", "args", "from_select", "from_partials", "pin", "requests"]),
         }
         self.assertEqual([t["name"] for t in listing], list(expected))
         for tool in listing:
@@ -8018,6 +8067,7 @@ await llm.analyze()"""
                 self.assertEqual(schema["properties"]["review_sha256"]["pattern"], "^(job:)?[0-9A-Fa-f]{64}$")
                 self.assertIs(schema["properties"]["confirm_review"]["default"], False)
             types = {"ttl_seconds": "integer", "limit": "integer", "details": "boolean", "args": "array",
+                     "same_args": "array", "from_same_args": "array",
                      "jobs": "array", "workers": "integer", "from_select": "object", "pin": "boolean",
                      "requests": "array", "from_partials": "object", "receipt_only": "boolean",
                      "confirm_review": "boolean"}
@@ -8061,6 +8111,8 @@ await llm.analyze()"""
             if "args" in fields:
                 self.assertEqual(schema["properties"]["args"]["items"], {"type": "string"})
             if "from_select" in fields:
+                for prop in ("same_args", "from_same_args"):
+                    self.assertEqual(schema["properties"][prop]["items"], {"type":"string"})
                 partials = schema["properties"]["from_partials"]
                 self.assertEqual(partials["required"], ["script"])
                 self.assertIs(partials["additionalProperties"], False)

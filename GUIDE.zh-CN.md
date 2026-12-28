@@ -1949,8 +1949,27 @@ jsonl.sum_by(.extension, .bytes, 3)'
 比较发生在 JSON 编码之前。JavaScript 宿主读取默认数字格式的计划时，可能把门槛 9007199254740993 看成 9007199254740992，误批另一份规则。需要在 JavaScript 中查看这些数值时，请用 [`quote_wide`](#跨语言交付大整数)。
 
 * 比较绑定参数后的操作，包含精确整数、键顺序、筛选、名额、声明的编码和等待方式。变量名、注释和编译成同一计划的长短写可以不同。两种写法即使在样例上结果相同，甚至计算上等价，编译后的计划也可能不同。
-* `--same-plan` 接受最多 4,096 字节、不含待绑定参数的脚本文本。两边使用同一份字段声明。在 `check --scripts` 和 MCP 的 `mica_check` 中传入字符串 `same_plan`。`check --scripts` 中的每项只检查一段。候选脚本使用 `@report` 时仍可能读取已保存的摘要。
+* `--same-plan` 接受最多 4,096 字节的脚本文本。两边使用同一份字段声明。在 `check --scripts` 和 MCP 的 `mica_check` 中传入字符串 `same_plan`。`check --scripts` 中的每项只检查一段。
 * 加 [`--pin`](#运行宿主核准的程序) 并核对实际输出方式 `output_integers`。程序摘要仍绑定候选源码和参数。另行核对输入身份。Rust 的 `Program::require_same_plan` 还检查双方是否都固定了输出格式，以及固定的格式是否一致。
+
+#### 独立绑定可信参数
+
+从 `lint` 的预算里挪一个单位给 `build`，预算总额和超额都没变，需要送审的工具却可能换了。宿主应保存[已核准的预算回执](#按回执绑定已保存的基准)。下面用这份回执演示候选和对照一致的情况。
+
+```sh
+proposal_request=$request
+"$MICA" --home "$REF_HOME" check --pin \
+  --same-plan 'jsonl.group_by(.tool,.units,excess(.sum),1)
+jsonl.above(.sum,per_group($budget))' \
+  --same-arg "budget@report=caps:$request" \
+  --arg "budget@report=caps:$proposal_request" --arg k=1 -e '
+jsonl.group_by(.tool,.units,excess(.sum),$k)
+jsonl.above(.sum,per_group($budget))'
+```
+
+* 宿主独立确定可信值，每个值传一次 `--same-arg`。对照脚本不会继承候选的 `--arg`。两组参数各限 4,096 字节，都支持 `name=value` 和 `name@sha256=value`。MCP 的 `mica_check` 在 `same_plan` 旁另传字符串数组 `same_args`。
+* 用 `@report` 时，读取任何报告之前先核对两边的参数名、任务号和请求编号。即便报告内容逐字节相同，换了任务也会拒绝。每个匹配的参数在本次核对中只读一次已保存的摘要，最多 8 KiB。两边共用这份摘要，绑定后的完整计划仍须一致。
+* 参数改变后要重新核对。固定的摘要仍标识候选程序。Rust 宿主可保留两份已编译的模板，调用 `candidate.bind_checked_with_reports(values, &approved, approved_values, load)`。加载函数须按完整回执返回对应的已保存摘要。
 
 ### 核对交接双方的计划
 
@@ -1970,8 +1989,8 @@ jsonl.sum_by(.tool,.duration_ms,1)'
 ```
 
 * `--from-same-plan` 核对上游，`--same-plan` 按该上游交付的字段和格式核对下游。把 `min` 改成 81，上游仍然保留新门槛需要的所有行，但下游计划核对会失败。把上游下限改成 40 可能多交付记录，上游计划核对会失败。
-* 使用 [`--from-select`](#检查两段脚本之间的交接) 或 [`--from-partials`](#检查分段汇总的交接) 时，两份对照脚本要么都提供，要么都省略。每份最多 4,096 字节，均不带待绑定参数。MCP `mica_check` 在顶层传入 `from_same_plan` 和 `same_plan` 两个字符串。检查失败会清除会话上一次固定的程序。
-* 保存两个候选程序的摘要，另行核准实际输出格式、输入和请求编号。无参数且源码完全一致的那一段会复用已编译的计划。对照源码不同时要额外编译。如果两份脚本都由宿主提供，直接复用即可。[Rust 宿主](examples/field_check.rs)可以保留两份已批准的程序，逐段调用 `require_same_plan`。
+* 使用 [`--from-select`](#检查两段脚本之间的交接) 或 [`--from-partials`](#检查分段汇总的交接) 时，两份对照脚本要么都提供，要么都省略。每份最多 4,096 字节。上游的对照参数用 `--from-same-arg`，候选参数用 `--from-arg`。只有下游可以用 `@report`。MCP `mica_check` 在顶层传入 `from_same_plan` 和 `same_plan`，需要时分别附上 `from_same_args` 和 `same_args` 两个数组。检查失败会清除会话上一次固定的程序。
+* 保存两个候选程序的摘要，另行核准实际输出格式、输入和请求编号。同一段两边源码完全一致时只编译一次，各自绑定参数。对照源码不同时要额外编译。如果两份脚本都由宿主提供，直接复用即可。[Rust 宿主](examples/field_check.rs)可以保留两份已批准的程序，逐段调用 `require_same_plan`。
 
 ### 运行宿主核准的程序
 
@@ -2560,7 +2579,7 @@ PY
 
 `net` 的第一名是 `lint`，净用量为 9。`time` 的第一名是 `build`，累计耗时 200 毫秒。两份报告分别读同一份原始数据。宿主用各自的完整 `summary` 作决定。
 
-* **核对。** 给 `check --scripts` 传入对象数组，每项有独立的 `id` 和 `script` 源码。还可以带 `args`（由 `名称=值` 字符串组成的数组）与 `fields`（格式同 `--fields`）。每项还可用 `same_plan` 指定[可信脚本](#按可信脚本核对改写结果)。运行已核准的程序时去掉该项。结果 `items` 中每项有 `id` 和 `plan`。加 `--pin` 可取得与[逐份核准](#运行宿主核准的程序)一致的 `program_sha256` 和 `output_integers`。宿主先按原意核对编号和计划再批准。检查阶段也能接受选列和带等待的脚本。
+* **核对。** 给 `check --scripts` 传入对象数组，每项有独立的 `id` 和 `script` 源码。还可以带 `args`（由 `名称=值` 字符串组成的数组）与 `fields`（格式同 `--fields`）。每项还可用 `same_plan` 指定[可信脚本](#按可信脚本核对改写结果)。对照脚本需要参数时另传字符串数组 `same_args`。这里只支持内联值。运行已核准的程序时去掉这两个字段。结果 `items` 中每项有 `id` 和 `plan`。加 `--pin` 可取得与[逐份核准](#运行宿主核准的程序)一致的 `program_sha256` 和 `output_integers`。宿主先按原意核对编号和计划再批准。检查阶段也能接受选列和带等待的脚本。
 * **运行。** 同步报告用 `run --scripts`，每项增加 `jsonl` 字符串，保存 UTF-8 输入原文。可用 `program_sha256` 和 `input_sha256` 核对这份程序及原始输入。跨进程交接时，给 `--input-sha256` 传入独立批准的整个数组编码摘要，把编号、顺序和完整清单也纳入核对。两次调用用相同的整数格式。转发前[保留大整数原文](#跨语言交付大整数)。
 * **复用。** `scripts_compiled` 按本次调用中的脚本原文与字段声明组合计数，包括 `same_plan` 所用的脚本。每项独立绑定参数。运行时占一个扫描槽，所有绑定和已提供的摘要都通过后才依次读行。`input_scans` 每项计一次。程序与参数相同、需要复用重复输入时，选 [`--inputs`](#从内存交付多份独立报告)。两种方式都不保存任务。
 * **范围。** 编号规则与 `--inputs` 相同，共 1–100 项，整个数组编码后最多 256 KiB。单份脚本最多 4,096 字节，单份完整报告最多 8 KiB。不读取 `@report` 或输入文件，不支持 `--top-only`。有一项失败就不输出任何结果。编译或读行出错时指出脚本编号。

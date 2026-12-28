@@ -2,13 +2,15 @@
 //! never enter the source parser, even for a string containing Mica syntax.
 use super::*;
 use crate::{ExpectedRequest, InputSha256};
-use std::{borrow::Cow, collections::BTreeMap};
+use std::{borrow::Cow, cell::OnceCell, collections::BTreeMap, rc::Rc};
 
 type Loader<'a> = &'a dyn Fn(&ExpectedRequest) -> Result<String>;
 
 struct Saved<'a> {
     receipt: ExpectedRequest,
     load: Loader<'a>,
+    // Only the two bindings in one guarded check can share a snapshot.
+    shared: Option<Rc<OnceCell<String>>>,
 }
 
 impl std::fmt::Debug for Saved<'_> {
@@ -44,8 +46,14 @@ impl Argument<'_> {
         let Some(saved) = &self.saved else {
             return Ok(Cow::Borrowed(self.text));
         };
+        if let Some(raw) = saved.shared.as_ref().and_then(|slot| slot.get()) {
+            return Ok(Cow::Borrowed(raw));
+        }
         let raw = (saved.load)(&saved.receipt)?;
         ensure!(raw.len() <= MAX_SUMMARY, "saved reference exceeds 8 KiB");
+        if let Some(slot) = &saved.shared {
+            return Ok(Cow::Borrowed(slot.get_or_init(|| raw)));
+        }
         Ok(Cow::Owned(raw))
     }
 
@@ -67,6 +75,38 @@ pub fn arguments_with_reports<'a>(
     load: Loader<'a>,
 ) -> Result<Arguments<'a>> {
     parse_arguments(values, Some(load))
+}
+
+// A saved report's parameter name is visible in the delivered plan. Require
+// both sides to name the same receipts before allowing either binding to
+// consult the store. Scalars and inline reports still bind independently.
+pub fn checked_arguments<'a, S: AsRef<str>>(
+    values: &'a [S],
+    approved: Option<&'a [S]>,
+    load: Loader<'a>,
+) -> Result<(Arguments<'a>, Arguments<'a>)> {
+    let mut candidate = arguments_with_reports(values, load)?;
+    let Some(approved) = approved else {
+        return Ok((candidate, Arguments::new()));
+    };
+    let mut trusted =
+        arguments_with_reports(approved, load).context("invalid same_plan arguments")?;
+    let mismatch = "plan differs from approved script at saved report receipt";
+    let mut expected = trusted
+        .iter_mut()
+        .filter_map(|(k, a)| Some((k, a.saved.as_mut()?)));
+    for (name, arg) in &mut candidate {
+        let Some(saved) = &mut arg.saved else {
+            continue;
+        };
+        let (key, other) = expected.next().context(mismatch)?;
+        ensure!(name == key && saved.receipt == other.receipt, mismatch);
+        let slot = Rc::new(OnceCell::new());
+        saved.shared = Some(Rc::clone(&slot));
+        other.shared = Some(slot);
+    }
+    ensure!(expected.next().is_none(), mismatch);
+    Ok((candidate, trusted))
 }
 
 fn parse_arguments<'a>(
@@ -93,6 +133,7 @@ fn parse_arguments<'a>(
             saved = Some(Box::new(Saved {
                 receipt,
                 load: load.context("saved reference needs a report loader")?,
+                shared: None,
             }));
             None
         } else if let Some(expected) = expected {

@@ -36,9 +36,9 @@ pub mod cli {
     }
     pub mod plan {
         pub use crate::plan::{
-            arguments, arguments_with_reports, check, compile, compile_local, prepare,
-            prepare_after, prepare_from_partials, prepare_preserving_matches, scan_partials,
-            Arguments, Local, Plan, Prepared, DEFAULT, LIMIT,
+            arguments, arguments_with_reports, check, checked_arguments, compile, compile_local,
+            prepare, prepare_after, prepare_from_partials, prepare_preserving_matches,
+            scan_partials, Arguments, Local, Plan, Prepared, DEFAULT, LIMIT,
         };
     }
     pub mod stream {
@@ -116,6 +116,23 @@ impl Template {
         load: impl Fn(&ExpectedRequest) -> Result<String>,
     ) -> Result<Program> {
         Program::local(self.0.bind(&plan::arguments_with_reports(values, &load)?)?)
+    }
+
+    /// Check a proposal against an independently supplied template and values.
+    /// Saved reports must have the same parameter names and receipts before
+    /// the loader is called. Each such pair reads one summary for this check.
+    /// Only the returned binding is approved. Check each new binding again.
+    pub fn bind_checked_with_reports(
+        &self,
+        values: &[&str],
+        approved: &Self,
+        approved_values: &[&str],
+        load: impl Fn(&ExpectedRequest) -> Result<String>,
+    ) -> Result<Program> {
+        let (args, trusted) = plan::checked_arguments(values, Some(approved_values), &load)?;
+        let candidate = self.0.bind(&args)?;
+        candidate.require_same_plan(&approved.0.bind(&trusted)?)?;
+        Program::local(candidate)
     }
 }
 
@@ -1551,6 +1568,38 @@ return report(run, g,
             jobs[1]["same_plan"] = invalid;
             assert!(check(&jobs).is_err());
         }
+        // Reuse one template across both sides and both entries. Binding
+        // the candidate's earlier ID on both sides would mask this change.
+        for i in 0..2 {
+            jobs[i]["same_plan"] = json!(template);
+            jobs[i]["same_args"] = jobs[0]["args"].clone();
+        }
+        assert!(format!("{:#}", check(&jobs).unwrap_err()).contains("script second: plan differs"));
+        jobs[1]["args"] = jobs[0]["args"].clone();
+        let guarded: Value = serde_json::from_slice(&check(&jobs)?)?;
+        assert_eq!(guarded["scripts_compiled"], 1);
+        assert_eq!(guarded["items"], result["items"]);
+        for invalid in [
+            json!(null),
+            json!(["id=1", "id=2"]),
+            json!([1]),
+            json!([]),
+            json!([format!("id@report=ref:{}", "0".repeat(64))]),
+        ] {
+            jobs[1]["same_args"] = invalid;
+            assert!(check(&jobs).is_err());
+        }
+        jobs[1].as_object_mut().unwrap().remove("same_plan");
+        jobs[1]["same_args"] = json!([]);
+        assert!(check(&jobs).is_err());
+        assert!(run_scripts(
+            json!([{"id":"run","script":approved,"same_args":[],"jsonl":""}])
+                .to_string()
+                .as_bytes(),
+            None,
+            JsonIntegers::Numbers
+        )
+        .is_err());
         let mut execution = item;
         execution["jsonl"] = json!(r#"{"account":1,"tool":"test"}"#);
         let err = run_scripts(
@@ -4699,6 +4748,34 @@ jsonl.report("quote_wide")"#;
         assert_eq!(calls.get(), 2);
         // Equal totals do not make two different periods interchangeable.
         let other = arg.replace("baseline:", "other:");
+        let policy = Template::compile(rule)?;
+        let proposed = Template::compile(&rule.replace(".prior_count,1", ".prior_count,$min"))?;
+        let changed = arg.replace(&"a".repeat(64), &"b".repeat(64));
+        for wrong in [
+            &other,
+            &changed,
+            &arg.replace("prior@", "old@"),
+            &format!("prior={raw}"),
+        ] {
+            let err = proposed
+                .bind_checked_with_reports(&[wrong, "min=1"], &policy, &[&arg], |_| {
+                    panic!("loaded a different receipt")
+                })
+                .err()
+                .unwrap();
+            assert!(err.to_string().contains("saved report receipt"));
+        }
+        // Both measures on both sides share one snapshot. A new check
+        // must load the approved report again, including after failure.
+        assert!(proposed
+            .bind_checked_with_reports(&[&arg, "min=2"], &policy, &[&arg], load)
+            .is_err());
+        assert_eq!(calls.get(), 3);
+        let verified =
+            proposed.bind_checked_with_reports(&["min=1", &arg], &policy, &[&arg], load)?;
+        assert_eq!(calls.get(), 4);
+        assert_eq!(verified.run(now)?, answer);
+        assert_eq!(calls.get(), 4);
         for (input, bytes) in [(&other, raw.to_string()), (&arg, format!(" {raw}"))] {
             let (_, another, changed) =
                 template.bind_with_reports(&[input], mode, |_| Ok(bytes.clone()))?;

@@ -2,7 +2,7 @@
 //! No hosts, credentials or outgoing requests are configured by a script.
 use crate::{
     plan,
-    program::{Approval, CheckOptions, Preflight},
+    program::{Approval, CheckOptions, Preflight, Reference},
     slots,
     store::{Job, Store, Submission},
     FromPartials, FromSelect, Upstream,
@@ -94,7 +94,9 @@ const TOOLS: &[Tool] = &[
         optional: &[
             "fields",
             "same_plan",
+            "same_args",
             "from_same_plan",
+            "from_same_args",
             "args",
             "from_select",
             "from_partials",
@@ -202,8 +204,12 @@ fn property(key: &str) -> Value {
         }
         "script" => "Default waits on the top 5 failure signatures.",
         "fields" => "JSONL fields like .k:text,.n:int",
-        "same_plan" => "Trusted parameter-free source. Handoffs also need from_same_plan.",
-        "from_same_plan" => "Trusted parameter-free producer source.",
+        "same_plan" => "Trusted source. Handoffs also need from_same_plan.",
+        "from_same_plan" => "Trusted producer source.",
+        "same_args" | "from_same_args" => {
+            return json!({"type":"array","items":{"type":"string"},
+                "description":"Independent trusted bindings."})
+        }
         "request" => return json!({"type":"string","pattern":"^[0-9a-f]{64}$"}),
         "receipt_only" => {
             return json!({"type":"boolean","default":false,
@@ -304,7 +310,7 @@ fn invoke(
             tool.keys().any(|key| key == k)
                 && match k.as_str() {
                     "ttl_seconds" | "limit" | "workers" => v.is_u64(),
-                    "jobs" | "requests" | "args" => v.is_array(),
+                    "jobs" | "requests" | "args" | "same_args" | "from_same_args" => v.is_array(),
                     "input" => v.is_string() || v.is_array() || v.is_object(),
                     "from_select" | "from_partials" => v.is_object(),
                     "details" | "pin" | "receipt_only" | "confirm_review" => v.is_boolean(),
@@ -316,49 +322,74 @@ fn invoke(
     let arg = |k: &str| args[k].as_str().with_context(|| format!("{k} is required"));
     let script = args["script"].as_str().unwrap_or(plan::DEFAULT);
     let ttl = args["ttl_seconds"].as_u64();
-    let values = args["args"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|v| v.as_str().context("expected name=value strings"))
-        .collect::<Result<Vec<_>>>()?;
+    let strings = |key: &str| {
+        args[key]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|v| v.as_str().context("expected name=value strings"))
+            .collect::<Result<Vec<_>>>()
+    };
+    let values = strings("args")?;
     let load = |receipt: &mica_runtime::ExpectedRequest| store.reference(receipt);
+    if tool.name == "mica_check" {
+        let same_source = args["same_plan"].as_str();
+        ensure!(
+            !map.contains_key("same_args") || same_source.is_some(),
+            "same_args requires same_plan"
+        );
+        let same_values = strings("same_args")?;
+        let (bindings, trusted) =
+            plan::checked_arguments(&values, same_source.map(|_| same_values.as_slice()), &load)?;
+        let source = arg("script")?;
+        let fields = args["fields"].as_str();
+        let jobs = map.get("requests").map(Value::to_string);
+        let options = CheckOptions {
+            pin: args["pin"].as_bool().unwrap_or(false),
+            requests: jobs.as_deref(),
+            same_plan: same_source.map(|source| Reference {
+                source,
+                args: &trusted,
+            }),
+        };
+        let from_source = args["from_same_plan"].as_str();
+        ensure!(
+            !map.contains_key("from_same_args") || from_source.is_some(),
+            "from_same_args requires from_same_plan"
+        );
+        let from_values = strings("from_same_args")?;
+        let from_trusted =
+            plan::arguments(&from_values).context("invalid from_same_plan arguments")?;
+        let from_same_plan = from_source.map(|source| Reference {
+            source,
+            args: &from_trusted,
+        });
+        let from = match (map.get("from_select"), map.get("from_partials")) {
+            (Some(_), Some(_)) => bail!("choose either from_select or from_partials"),
+            (Some(s), None) => Some(Upstream::Select(FromSelect::deserialize(s)?)),
+            (None, Some(p)) => Some(Upstream::Partials(FromPartials::deserialize(p)?)),
+            (None, None) => None,
+        };
+        if let Some(from) = from {
+            let (encoded, state) = from.check(
+                source,
+                fields,
+                &bindings,
+                store.integers,
+                options,
+                from_same_plan,
+            )?;
+            *preflight = state;
+            return Ok(encoded);
+        }
+        ensure!(
+            from_same_plan.is_none(),
+            "from_same_plan needs an upstream script"
+        );
+        return preflight.check(source, fields, &bindings, store.integers, options);
+    }
     let bindings = plan::arguments_with_reports(&values, &load)?;
     let value = match tool.name {
-        "mica_check" => {
-            let source = arg("script")?;
-            let fields = args["fields"].as_str();
-            let jobs = map.get("requests").map(Value::to_string);
-            let options = CheckOptions {
-                pin: args["pin"].as_bool().unwrap_or(false),
-                requests: jobs.as_deref(),
-                same_plan: args["same_plan"].as_str(),
-            };
-            let from_same_plan = args["from_same_plan"].as_str();
-            let from = match (map.get("from_select"), map.get("from_partials")) {
-                (Some(_), Some(_)) => bail!("choose either from_select or from_partials"),
-                (Some(s), None) => Some(Upstream::Select(FromSelect::deserialize(s)?)),
-                (None, Some(p)) => Some(Upstream::Partials(FromPartials::deserialize(p)?)),
-                (None, None) => None,
-            };
-            if let Some(from) = from {
-                let (encoded, state) = from.check(
-                    source,
-                    fields,
-                    &bindings,
-                    store.integers,
-                    options,
-                    from_same_plan,
-                )?;
-                *preflight = state;
-                return Ok(encoded);
-            }
-            ensure!(
-                from_same_plan.is_none(),
-                "from_same_plan needs an upstream script"
-            );
-            return preflight.check(source, fields, &bindings, store.integers, options);
-        }
         "mica_submit" | "mica_batch" => {
             let supplied;
             let (program, approval) = if let Some(id) = args["program_sha256"].as_str() {

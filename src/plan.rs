@@ -13,7 +13,7 @@ mod syntax;
 mod thresholds;
 pub(super) use pairs::{ColumnCheck, Purpose};
 pub use pairs::{ColumnOp, ColumnTest};
-pub use params::{arguments, arguments_with_reports, Arguments, Prepared};
+pub use params::{arguments, arguments_with_reports, checked_arguments, Arguments, Prepared};
 use params::{Parameters, Slot};
 pub(crate) use partials::accepts_partials;
 pub use partials::{prepare_from_partials, scan_partials};

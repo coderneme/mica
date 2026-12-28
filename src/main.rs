@@ -7,7 +7,7 @@ use anyhow::{ensure, Context, Result};
 use clap::{Args, Parser, Subcommand};
 use mica_runtime::cli::{parts, plan, stream};
 use mica_runtime::{InputSha256, JsonIntegers, PartList, PartialList};
-use program::{CheckOptions, Preflight, ReportProgram};
+use program::{CheckOptions, Preflight, Reference, ReportProgram};
 use serde_json::{json, Value};
 use std::{
     fs,
@@ -189,7 +189,7 @@ impl Upstream {
         args: &plan::Arguments<'_>,
         integers: JsonIntegers,
         options: CheckOptions<'_>,
-        from_same_plan: Option<&str>,
+        from_same_plan: Option<Reference<'_>>,
     ) -> Result<(String, Preflight)> {
         let CheckOptions {
             pin,
@@ -225,12 +225,14 @@ impl Upstream {
             Self::Partials(p) => ("from_partials", "partial producer", &p.script, &p.args),
         };
         let values = plan::arguments(pairs).context(label)?;
-        let prepare = |s: &str| plan::prepare(s, fields);
-        let upstream = prepare(script)
-            .and_then(|template| template.finish(&values))
-            .context(label)?;
-        program::check_reference(&upstream, script, &values, from_same_plan, prepare)
-            .context(label)?;
+        let (upstream, _) = program::check_plan(
+            script,
+            &values,
+            from_same_plan,
+            |s| plan::prepare(s, fields),
+            false,
+        )
+        .context(label)?;
         let output =
             upstream.output_integers(if matches!(self, Self::Select(s) if s.quote_wide_ints) {
                 JsonIntegers::QuoteWide
@@ -246,8 +248,8 @@ impl Upstream {
             Self::Select(_) => plan::prepare_after(source, &upstream, output),
             Self::Partials(_) => plan::prepare_from_partials(source, &upstream),
         };
-        let next = downstream(source)?.finish(args)?;
-        program::check_reference(&next, source, args, same_plan, downstream).context("consumer")?;
+        let (next, _) =
+            program::check_plan(source, args, same_plan, downstream, false).context("consumer")?;
         // One JSON document carries both plans. Keep wide literals in
         // either plan exact when either script requires quoted output.
         let display = upstream.output_integers(next.output_integers(integers));
@@ -333,12 +335,22 @@ enum Command {
         /// Original JSONL fields, e.g. ".extension: text, .bytes: int".
         #[arg(long, conflicts_with = "scripts")]
         fields: Option<String>,
-        /// Match trusted parameter-free source. For a pair include --from-same-plan.
+        /// Match trusted source. For a pair include --from-same-plan.
         #[arg(long, value_name = "SOURCE", conflicts_with = "scripts")]
         same_plan: Option<String>,
-        /// Match trusted parameter-free source for the upstream stage.
+        /// Bind a trusted --same-plan value independently of --arg.
+        #[arg(long = "same-arg", requires = "same_plan", value_name = "NAME=VALUE")]
+        same_args: Vec<String>,
+        /// Match trusted source for the upstream stage.
         #[arg(long, value_name = "SOURCE", requires_all = ["producer", "same_plan"])]
         from_same_plan: Option<String>,
+        /// Bind a trusted --from-same-plan value independently of --from-arg.
+        #[arg(
+            long = "from-same-arg",
+            requires = "from_same_plan",
+            value_name = "NAME=VALUE"
+        )]
+        from_same_args: Vec<String>,
         /// Check input against the output of this upstream jsonl.select script.
         #[arg(
             long,
@@ -636,7 +648,9 @@ fn execute(cli: Cli, integers: JsonIntegers) -> Result<Option<Value>> {
             script,
             fields,
             same_plan,
+            same_args,
             from_same_plan,
+            from_same_args,
             pin,
             requests,
             values,
@@ -655,7 +669,21 @@ fn execute(cli: Cli, integers: JsonIntegers) -> Result<Option<Value>> {
                 return Ok(None);
             }
             let source = script.source()?;
-            let args = plan::arguments_with_reports(&values.pairs, &load)?;
+            let (args, trusted) = plan::checked_arguments(
+                &values.pairs,
+                same_plan.as_ref().map(|_| same_args.as_slice()),
+                &load,
+            )?;
+            let same_plan = same_plan.as_deref().map(|source| Reference {
+                source,
+                args: &trusted,
+            });
+            let from_trusted =
+                plan::arguments(&from_same_args).context("invalid from_same_plan arguments")?;
+            let from_same_plan = from_same_plan.as_deref().map(|source| Reference {
+                source,
+                args: &from_trusted,
+            });
             let jobs = requests
                 .as_deref()
                 .map(|p| file(p, 256 * 1024))
@@ -689,15 +717,19 @@ fn execute(cli: Cli, integers: JsonIntegers) -> Result<Option<Value>> {
                     CheckOptions {
                         pin,
                         requests: jobs.as_deref(),
-                        same_plan: same_plan.as_deref(),
+                        same_plan,
                     },
-                    from_same_plan.as_deref(),
+                    from_same_plan,
                 )?
                 .0
             } else {
-                let prepare = |s: &str| plan::prepare(s, fields.as_deref());
-                let local = prepare(&source)?.finish(&args)?;
-                program::check_reference(&local, &source, &args, same_plan.as_deref(), prepare)?;
+                let (local, _) = program::check_plan(
+                    &source,
+                    &args,
+                    same_plan,
+                    |s| plan::prepare(s, fields.as_deref()),
+                    false,
+                )?;
                 let checked = if pin {
                     json!(program::describe(
                         &source,

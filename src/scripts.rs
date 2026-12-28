@@ -10,8 +10,10 @@ use std::{
 };
 
 // Only omission opts out. An explicit null must not silently remove a check.
-fn text<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<String>, D::Error> {
-    String::deserialize(de).map(Some)
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    de: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(de).map(Some)
 }
 
 #[derive(Deserialize)]
@@ -21,15 +23,17 @@ struct Script {
     script: String,
     #[serde(default)]
     args: Vec<String>,
-    #[serde(default, deserialize_with = "text")]
+    #[serde(default, deserialize_with = "present")]
     fields: Option<String>,
-    #[serde(default, deserialize_with = "text")]
+    #[serde(default, deserialize_with = "present")]
     same_plan: Option<String>,
-    #[serde(default, deserialize_with = "text")]
+    #[serde(default, deserialize_with = "present")]
+    same_args: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "present")]
     jsonl: Option<String>,
     #[serde(default, deserialize_with = "parts::expected_digest")]
     input_sha256: Option<InputSha256>,
-    #[serde(default, deserialize_with = "text")]
+    #[serde(default, deserialize_with = "present")]
     program_sha256: Option<String>,
 }
 
@@ -78,6 +82,7 @@ impl Script {
         allow_select: bool,
     ) -> Result<(&[u8], plan::Local)> {
         ensure!(self.same_plan.is_none(), "same_plan is for check only");
+        ensure!(self.same_args.is_none(), "same_args is for check only");
         let (local, args) = self.bind(template)?;
         if let Some(hash) = &self.program_sha256 {
             local.verify_program(&self.script, &args, integers, hash)?;
@@ -114,7 +119,7 @@ impl<T: Serialize> Output<T> {
     }
 }
 
-/// Check 1..=100 independent `{id,script,args?,fields?,same_plan?}` entries from a JSON
+/// Check 1..=100 independent `{id,script,args?,fields?,same_plan?,same_args?}` entries from a JSON
 /// array of at most 256 KiB. With `pin` each plan also carries its effective
 /// integer encoding and program digest. No input data or saved jobs are read.
 pub fn check_scripts(input: impl Read, integers: JsonIntegers, pin: bool) -> Result<Vec<u8>> {
@@ -134,7 +139,12 @@ pub fn check_scripts(input: impl Read, integers: JsonIntegers, pin: bool) -> Res
     for plan::Named(job) in &jobs {
         ensure!(
             job.jsonl.is_none() && job.input_sha256.is_none() && job.program_sha256.is_none(),
-            "script {}: check accepts only id, script, args, fields and same_plan",
+            "script {}: check accepts only id, script, args, fields, same_plan and same_args",
+            job.id
+        );
+        ensure!(
+            job.same_args.is_none() || job.same_plan.is_some(),
+            "script {}: same_args requires same_plan",
             job.id
         );
         let (local, args) = job
@@ -144,7 +154,11 @@ pub fn check_scripts(input: impl Read, integers: JsonIntegers, pin: bool) -> Res
         if let Some(source) = &job.same_plan {
             let approved = job
                 .template(source, &mut templates)
-                .and_then(|t| t.bind(&plan::Arguments::new()))
+                .and_then(|t| {
+                    t.bind(&plan::arguments(
+                        job.same_args.as_deref().unwrap_or_default(),
+                    )?)
+                })
                 .with_context(|| format!("script {}: invalid same_plan script", job.id))?;
             local
                 .require_same_plan(&approved)

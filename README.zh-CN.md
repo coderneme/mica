@@ -90,7 +90,7 @@ cargo build --release --locked --bin mica
 | 每段的慢调用数不能超过本段总次数 | 合并前用 [`jsonl.require_range(.slow, 0, .calls)`](GUIDE.zh-CN.md#用同一行的列限定范围) 逐行检查 |
 | 和 JavaScript 交换大整数 | 用 [`--quote-wide-ints`](GUIDE.zh-CN.md#跨语言交付大整数) 输出，用 [`jsonl.read("quote_wide")`](GUIDE.zh-CN.md#读回宿主转发的大整数) 读回。转发时可[按原选列核对改写后的值](GUIDE.zh-CN.md#重新排版后核对选列值) |
 | 重启后仍要按准确的编号和合计派单 | 在 [`report` 中声明 `"quote_wide"`](GUIDE.zh-CN.md#重启后保留大整数) 让保存的报告保留精度 |
-| 批准改写后的规则 | 先用 `check --same-plan` [核对完整计划](GUIDE.zh-CN.md#按可信脚本核对改写结果)，再固定候选程序。两段脚本交接时加 `--from-same-plan` [同时核对上游](GUIDE.zh-CN.md#核对交接双方的计划) |
+| 批准改写后的规则 | 先用 `check --same-plan` [核对完整计划](GUIDE.zh-CN.md#按可信脚本核对改写结果)，再固定候选程序。用 `--same-arg` [独立绑定可信参数](GUIDE.zh-CN.md#独立绑定可信参数)。两段脚本交接时加 `--from-same-plan` [同时核对上游](GUIDE.zh-CN.md#核对交接双方的计划) |
 | 读数据前发现字段错误 | 用 [`check --fields` 或 `mica_check`](GUIDE.zh-CN.md#在提交前检查字段) 核对字段，Rust 用 [`Program::compile_for`](examples/field_check.rs) |
 | 稍后才能答复的请求 | 可[给短写查询加一行](GUIDE.zh-CN.md#用短写查询提交复核)，用 `submit` [保存审核请求](examples/review.mica)，用 `resolve` [核对报告和来源](GUIDE.zh-CN.md#核对答复所依据的报告)，也可[用确认回执省去再次读取](GUIDE.zh-CN.md#用确认回执省去再次读取) |
 | 避免抄错账号或组合键 | 可[按名单位置答复](GUIDE.zh-CN.md#按名单位置答复)，也可[按字段名和键值选择条目](GUIDE.zh-CN.md#按字段名和键值选择条目)。提交前检查所选条目的[合计、份额](GUIDE.zh-CN.md#限制最终选中的条目)或[合并均值](GUIDE.zh-CN.md#检查整份名单或所选条目的均值)。 |

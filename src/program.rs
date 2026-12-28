@@ -45,25 +45,43 @@ pub fn describe<'a>(
     })
 }
 
-pub fn check_reference(
-    local: &plan::Local,
+#[derive(Clone, Copy)]
+pub struct Reference<'a> {
+    pub source: &'a str,
+    pub args: &'a plan::Arguments<'a>,
+}
+
+pub fn check_plan(
     source: &str,
     args: &plan::Arguments<'_>,
-    same_plan: Option<&str>,
-    prepare: impl FnOnce(&str) -> Result<plan::Prepared>,
-) -> Result<()> {
-    if let Some(reference) = same_plan {
-        // A host often changes only one stage of a handoff. An unchanged
-        // literal has already compiled successfully in this exact context.
-        if args.is_empty() && reference == source {
-            return Ok(());
-        }
-        let approved = prepare(reference)
-            .and_then(|p| p.finish(&plan::Arguments::new()))
-            .context("invalid same_plan script")?;
+    reference: Option<Reference<'_>>,
+    prepare: impl Fn(&str) -> Result<plan::Prepared>,
+    retain: bool,
+) -> Result<(plan::Local, Option<plan::Prepared>)> {
+    let template = prepare(source)?;
+    // Reuse a common template, never the candidate's argument list. An
+    // unchanged literal has already compiled in the exact same context.
+    let approved = match reference {
+        None => None,
+        Some(r) if r.source == source && args.is_empty() && r.args.is_empty() => None,
+        Some(r) => Some(
+            if r.source == source {
+                template.bind(r.args)
+            } else {
+                prepare(r.source).and_then(|t| t.finish(r.args))
+            }
+            .context("invalid same_plan script")?,
+        ),
+    };
+    let (local, template) = if retain {
+        (template.bind(args)?, Some(template))
+    } else {
+        (template.finish(args)?, None)
+    };
+    if let Some(approved) = approved {
         local.require_same_plan(&approved)?;
     }
-    Ok(())
+    Ok((local, template))
 }
 
 pub fn compile(
@@ -164,7 +182,7 @@ pub enum Preflight {
 pub struct CheckOptions<'a> {
     pub pin: bool,
     pub requests: Option<&'a str>,
-    pub same_plan: Option<&'a str>,
+    pub same_plan: Option<Reference<'a>>,
 }
 
 impl Preflight {
@@ -262,11 +280,9 @@ impl Preflight {
             same_plan,
         } = options;
         ensure!(pin || requests.is_none(), "requests require pin");
-        let prepare = |s: &str| plan::prepare(s, fields);
-        let template = prepare(source)?;
+        let (local, template) =
+            check_plan(source, args, same_plan, |s| plan::prepare(s, fields), !pin)?;
         if pin {
-            let local = template.finish(args)?;
-            check_reference(&local, source, args, same_plan, prepare)?;
             let (encoded, state) =
                 Self::encode_pin(source, args, local, output, requests, |description| {
                     description.output_integers.encode(description)
@@ -274,10 +290,8 @@ impl Preflight {
             *self = state;
             return Ok(encoded);
         }
-        let local = template.bind(args)?;
-        check_reference(&local, source, args, same_plan, prepare)?;
         let encoded = local.output_integers(output).encode(&local)?;
-        if matches!(local, plan::Local::Report(_)) {
+        if let (Some(template), plan::Local::Report(_)) = (template, &local) {
             *self = Self::Template(source.to_owned(), Box::new(template));
         }
         Ok(encoded)
@@ -377,13 +391,15 @@ jsonl.above(.mean,ratio($n,10))"#;
                 CheckOptions {
                     pin: true,
                     requests: None,
-                    same_plan: Some(&receiver.replace("$n", "7")),
+                    same_plan: Some(Reference {
+                        source: receiver,
+                        args: &plan::arguments(&["n=7"])?,
+                    }),
                 },
-                Some(
-                    &source
-                        .replace("$lo", &n.to_string())
-                        .replace("$hi", &n.to_string()),
-                ),
+                Some(Reference {
+                    source,
+                    args: &plan::arguments(&[format!("lo={n}"), format!("hi={n}")])?,
+                }),
             )?;
             let pair: Value = serde_json::from_str(&reply)?;
             let producer = &pair["from_partials"];
