@@ -94,6 +94,7 @@ const TOOLS: &[Tool] = &[
         optional: &[
             "fields",
             "same_plan",
+            "from_same_plan",
             "args",
             "from_select",
             "from_partials",
@@ -201,7 +202,8 @@ fn property(key: &str) -> Value {
         }
         "script" => "Default waits on the top 5 failure signatures.",
         "fields" => "JSONL fields like .k:text,.n:int",
-        "same_plan" => "Match a trusted script. No parameters or upstream.",
+        "same_plan" => "Trusted parameter-free source. Handoffs also need from_same_plan.",
+        "from_same_plan" => "Trusted parameter-free producer source.",
         "request" => return json!({"type":"string","pattern":"^[0-9a-f]{64}$"}),
         "receipt_only" => {
             return json!({"type":"boolean","default":false,
@@ -326,9 +328,13 @@ fn invoke(
         "mica_check" => {
             let source = arg("script")?;
             let fields = args["fields"].as_str();
-            let same_plan = args["same_plan"].as_str();
-            let pin = args["pin"].as_bool().unwrap_or(false);
             let jobs = map.get("requests").map(Value::to_string);
+            let options = CheckOptions {
+                pin: args["pin"].as_bool().unwrap_or(false),
+                requests: jobs.as_deref(),
+                same_plan: args["same_plan"].as_str(),
+            };
+            let from_same_plan = args["from_same_plan"].as_str();
             let from = match (map.get("from_select"), map.get("from_partials")) {
                 (Some(_), Some(_)) => bail!("choose either from_select or from_partials"),
                 (Some(s), None) => Some(Upstream::Select(FromSelect::deserialize(s)?)),
@@ -336,29 +342,22 @@ fn invoke(
                 (None, None) => None,
             };
             if let Some(from) = from {
-                ensure!(same_plan.is_none(), "same_plan needs a single script");
                 let (encoded, state) = from.check(
                     source,
                     fields,
                     &bindings,
-                    pin,
                     store.integers,
-                    jobs.as_deref(),
+                    options,
+                    from_same_plan,
                 )?;
                 *preflight = state;
                 return Ok(encoded);
             }
-            return preflight.check(
-                source,
-                fields,
-                &bindings,
-                store.integers,
-                CheckOptions {
-                    pin,
-                    requests: jobs.as_deref(),
-                    same_plan,
-                },
+            ensure!(
+                from_same_plan.is_none(),
+                "from_same_plan needs an upstream script"
             );
+            return preflight.check(source, fields, &bindings, store.integers, options);
         }
         "mica_submit" | "mica_batch" => {
             let supplied;

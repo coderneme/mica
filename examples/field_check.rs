@@ -151,16 +151,24 @@ jsonl.group_by(.tool, .units, .sum, 1, count_if(.units >= 1))
 jsonl.at_least(.count, 2)
 jsonl.at_least(.sum, 9)"#;
     let wire = JsonIntegers::QuoteWide;
-    // The host owns REVIEW and approves exactly two columns and every row.
-    let review = |source: &str, open: fn() -> &'static [u8]| -> Result<usize> {
+    // Compile the host's two rules once. Both proposed stages must match
+    // before the first input is opened or any selected rows are released.
+    let columns = Program::compile_for(COLUMNS, usage)?;
+    let rule = Program::compile_preserving_matches(REVIEW, &columns, wire)?;
+    let review = |source: &str, target: &str, open: fn() -> &'static [u8]| -> Result<usize> {
         let sender = Program::compile_for(source, usage)?;
-        let approved = Program::compile_for(COLUMNS, usage)?;
-        sender.require_same_plan(&approved)?;
-        let receiver = Program::compile_after(REVIEW, &sender, wire)?;
+        sender.require_same_plan(&columns)?;
+        let receiver = Program::compile_preserving_matches(target, &sender, wire)?;
+        receiver.require_same_plan(&rule)?;
         let rows = sender.run_with_integers(open(), wire)?;
         Ok(receiver.counts(rows.as_slice())?.groups)
     };
-    assert_eq!(review(COLUMNS, || LOG)?, 0);
+    assert_eq!(review(COLUMNS, REVIEW, || LOG)?, 0);
+    let cheaper = REVIEW.replace(".sum, 9", ".sum, 8");
+    let changed = Program::compile_preserving_matches(&cheaper, &columns, wire)?;
+    let rows = columns.run_with_integers(LOG, wire)?;
+    assert_eq!(changed.counts(rows.as_slice())?.groups, 1);
+    assert!(review(COLUMNS, &cheaper, || panic!("opened input")).is_err());
     let dropped = format!("jsonl.at_least(.units, 1)\n{COLUMNS}");
     // Type-compatible, but the sum now omits the -2 adjustment.
     let sender = Program::compile(&dropped)?;
@@ -195,7 +203,7 @@ jsonl.at_least(.sum, 9)"#;
         COLUMNS.replace(".tool:", ".stage: text, .tool:"),
         COLUMNS.replace(".units: int", ".duration_ms: int"),
     ] {
-        assert!(review(&proposed, || panic!("opened input")).is_err());
+        assert!(review(&proposed, REVIEW, || panic!("opened input")).is_err());
     }
     Ok(())
 }

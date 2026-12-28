@@ -47,11 +47,18 @@ pub fn describe<'a>(
 
 pub fn check_reference(
     local: &plan::Local,
+    source: &str,
+    args: &plan::Arguments<'_>,
     same_plan: Option<&str>,
-    fields: Option<&str>,
+    prepare: impl FnOnce(&str) -> Result<plan::Prepared>,
 ) -> Result<()> {
-    if let Some(source) = same_plan {
-        let approved = plan::prepare(source, fields)
+    if let Some(reference) = same_plan {
+        // A host often changes only one stage of a handoff. An unchanged
+        // literal has already compiled successfully in this exact context.
+        if args.is_empty() && reference == source {
+            return Ok(());
+        }
+        let approved = prepare(reference)
             .and_then(|p| p.finish(&plan::Arguments::new()))
             .context("invalid same_plan script")?;
         local.require_same_plan(&approved)?;
@@ -255,10 +262,11 @@ impl Preflight {
             same_plan,
         } = options;
         ensure!(pin || requests.is_none(), "requests require pin");
-        let template = plan::prepare(source, fields)?;
+        let prepare = |s: &str| plan::prepare(s, fields);
+        let template = prepare(source)?;
         if pin {
             let local = template.finish(args)?;
-            check_reference(&local, same_plan, fields)?;
+            check_reference(&local, source, args, same_plan, prepare)?;
             let (encoded, state) =
                 Self::encode_pin(source, args, local, output, requests, |description| {
                     description.output_integers.encode(description)
@@ -267,7 +275,7 @@ impl Preflight {
             return Ok(encoded);
         }
         let local = template.bind(args)?;
-        check_reference(&local, same_plan, fields)?;
+        check_reference(&local, source, args, same_plan, prepare)?;
         let encoded = local.output_integers(output).encode(&local)?;
         if matches!(local, plan::Local::Report(_)) {
             *self = Self::Template(source.to_owned(), Box::new(template));
@@ -365,9 +373,17 @@ jsonl.above(.mean,ratio($n,10))"#;
                 receiver,
                 None,
                 &plan::arguments(&["n=7"])?,
-                true,
                 output,
-                None,
+                CheckOptions {
+                    pin: true,
+                    requests: None,
+                    same_plan: Some(&receiver.replace("$n", "7")),
+                },
+                Some(
+                    &source
+                        .replace("$lo", &n.to_string())
+                        .replace("$hi", &n.to_string()),
+                ),
             )?;
             let pair: Value = serde_json::from_str(&reply)?;
             let producer = &pair["from_partials"];
@@ -406,8 +422,11 @@ return report(run,u,a,"quote_wide")"#;
                 review,
                 None,
                 &plan::arguments(&[&prior])?,
-                true,
                 output,
+                CheckOptions {
+                    pin: true,
+                    ..Default::default()
+                },
                 None,
             )?;
             let checked: Value = serde_json::from_str(&result)?;

@@ -173,6 +173,18 @@ case "$mode" in
     cargo build --locked --release --bin mica
     MICA_BIN="$PWD/target/release/mica"
     MICA_CONTROL="$PWD/target/release/examples/control"
+    # On macOS a fresh release path can point to a new file on every
+    # build. Prefer Cargo's existing executable only on a byte-for-byte
+    # match. Unknown layouts keep the regular release path.
+    if [ "$overlap_notices" = true ] && [ "$(uname -s)" = Darwin ] && [ -x "$MICA_BIN" ]; then
+        for artifact in "$PWD"/target/release/deps/mica-*; do
+            if [ -f "$artifact" ] && [ ! -L "$artifact" ] && [ -x "$artifact" ] &&
+               cmp -s "$artifact" "$MICA_BIN"; then
+                MICA_BIN="$artifact"
+                break
+            fi
+        done
+    fi
     ;;
   prebuilt)
     case "$(uname -s)-$(uname -m)" in

@@ -1949,8 +1949,29 @@ jsonl.sum_by(.extension, .bytes, 3)'
 比较发生在 JSON 编码之前。JavaScript 宿主读取默认数字格式的计划时，可能把门槛 9007199254740993 看成 9007199254740992，误批另一份规则。需要在 JavaScript 中查看这些数值时，请用 [`quote_wide`](#跨语言交付大整数)。
 
 * 比较绑定参数后的操作，包含精确整数、键顺序、筛选、名额、声明的编码和等待方式。变量名、注释和编译成同一计划的长短写可以不同。两种写法即使在样例上结果相同，甚至计算上等价，编译后的计划也可能不同。
-* `--same-plan` 接受最多 4,096 字节、不含待绑定参数的脚本文本。两边使用同一份字段声明。在 `check --scripts` 和 MCP 的 `mica_check` 中传入字符串 `same_plan`。一次核对一个阶段，上下游交接需另行核对。候选脚本使用 `@report` 时仍可能读取已保存的摘要。
+* `--same-plan` 接受最多 4,096 字节、不含待绑定参数的脚本文本。两边使用同一份字段声明。在 `check --scripts` 和 MCP 的 `mica_check` 中传入字符串 `same_plan`。`check --scripts` 中的每项只检查一段。候选脚本使用 `@report` 时仍可能读取已保存的摘要。
 * 加 [`--pin`](#运行宿主核准的程序) 并核对实际输出方式 `output_integers`。程序摘要仍绑定候选源码和参数。另行核对输入身份。Rust 的 `Program::require_same_plan` 还检查双方是否都固定了输出格式，以及固定的格式是否一致。
+
+### 核对交接双方的计划
+
+[调用记录](examples/usage.jsonl)里，净费用最高的是 `lint`，合计 9 个单位。总耗时最高的是 `build`，合计 200 毫秒。两列都是整数，上游选任意一列求和，都能向同一个下游交付有效的分段报告。只核对下游的程序摘要，无法判断应该送审哪个工具。
+
+核对改写时，宿主应独立提供两份可信脚本。下面的规则只允许交付耗时至少 50 毫秒的调用，下游只对其中至少 80 毫秒的调用按工具汇总耗时并排名。
+
+```sh
+./target/release/mica check --pin --from-select examples/slow-tools.mica \
+  --from-same-plan 'jsonl.at_least(.duration_ms,50)
+jsonl.select(.tool:text,.duration_ms:int)' \
+  --same-plan 'jsonl.at_least(.duration_ms,80)
+jsonl.sum_by(.tool,.duration_ms,1)' \
+  --preserve-matches --arg min=80 -e '
+jsonl.at_least(.duration_ms,$min)
+jsonl.sum_by(.tool,.duration_ms,1)'
+```
+
+* `--from-same-plan` 核对上游，`--same-plan` 按该上游交付的字段和格式核对下游。把 `min` 改成 81，上游仍然保留新门槛需要的所有行，但下游计划核对会失败。把上游下限改成 40 可能多交付记录，上游计划核对会失败。
+* 使用 [`--from-select`](#检查两段脚本之间的交接) 或 [`--from-partials`](#检查分段汇总的交接) 时，两份对照脚本要么都提供，要么都省略。每份最多 4,096 字节，均不带待绑定参数。MCP `mica_check` 在顶层传入 `from_same_plan` 和 `same_plan` 两个字符串。检查失败会清除会话上一次固定的程序。
+* 保存两个候选程序的摘要，另行核准实际输出格式、输入和请求编号。无参数且源码完全一致的那一段会复用已编译的计划。对照源码不同时要额外编译。如果两份脚本都由宿主提供，直接复用即可。[Rust 宿主](examples/field_check.rs)可以保留两份已批准的程序，逐段调用 `require_same_plan`。
 
 ### 运行宿主核准的程序
 
@@ -3630,7 +3651,7 @@ MICA
 sh scripts/verify.sh source
 ```
 
-日常源码检查在构建 CLI 后，同时[核对第三方许可清单](scripts/notices.py)并首次运行 `mica --version`。两项都通过后才检查第一份脚本。设置 `MICA_TEST_SERIAL=1` 时，仍在 release 构建前核对清单，构建后单独检查版本。
+日常源码检查在构建 CLI 后，同时[核对第三方许可清单](scripts/notices.py)并首次运行 `mica --version`。两项都通过后才检查第一份脚本。在 macOS 上，重复构建可能会用内容相同的新文件替换发布路径下的程序。日常检查用 `cmp` 逐字节比对最新构建的 `target/release/mica` 和 `target/release/deps` 中已有的普通可执行文件。完全一致时可以复用后者，未找到时沿用发布路径。设置 `MICA_TEST_SERIAL=1` 时始终使用发布路径，在构建前核对清单，构建后单独检查版本。
 
 日常检查只加载一次[文档回归](tests/readme.py)。每个 `--next` 开始下一组 unittest 检查，保留各组结果和计时。某组失败就停止后续分组。宿主按原题顺序核对结果。每份回答使用独立的临时目录。Mica 用 `same_plan` 比较 30 对长短脚本，Python 用已记录的摘要和名额独立核对计划。设置 `MICA_TEST_SERIAL=1` 时，Python 还会逐字节比较两份计划。Mica 复核编号、题目唯一性和每类脚本节省的字节数。另用 Python 独立答案核对 91 组输入。字节差额不能推算模型费用。
 

@@ -1949,8 +1949,29 @@ Changing `.extension` to `.path` passes the field check. The plan check reports 
 This comparison runs before JSON encoding. A JavaScript host reading the default numeric plans can mistake a minimum of 9007199254740993 for 9007199254740992 and approve the wrong rule. Use [`quote_wide`](#passing-large-integers-between-languages) when inspecting such values in JavaScript.
 
 * The compiler compares bound operations, including exact integers, key order, filters, limits, declared encodings and waits. Names of local variables, comments and equivalent short forms can differ. Different plans can agree on all your examples. Even equivalent ways to compute a result may compile to different plans.
-* `--same-plan` takes source text up to 4,096 bytes, with no parameters. Both scripts use the same field declaration. For `check --scripts` and MCP `mica_check` use the string `same_plan`. Check one stage at a time. An upstream handoff needs its own checks. A candidate using `@report` can still read a saved summary.
+* `--same-plan` takes source text up to 4,096 bytes, with no parameters. Both scripts use the same field declaration. For `check --scripts` and MCP `mica_check` use the string `same_plan`. Each `check --scripts` entry covers one stage. A candidate using `@report` can still read a saved summary.
 * Use [`--pin`](#run-the-exact-program-the-host-checked) and check the effective `output_integers`. The digest still binds the candidate source and its arguments. Verify input identity separately. Rust's `Program::require_same_plan` also compares the two output pins, including whether a format was pinned.
+
+### Approve both stages of a handoff
+
+In the [usage log](examples/usage.jsonl), the largest net charge is 9 units for `lint`. The longest total duration is 200 ms for `build`. A producer can sum either integer column and send a valid report to the same consumer. Checking only the consumer's digest cannot tell you which tool to review.
+
+For a rewrite, supply two trusted scripts independently of the proposal. Here the host approves releasing calls of at least 50 ms and ranking tools by total duration on calls of at least 80 ms.
+
+```sh
+./target/release/mica check --pin --from-select examples/slow-tools.mica \
+  --from-same-plan 'jsonl.at_least(.duration_ms,50)
+jsonl.select(.tool:text,.duration_ms:int)' \
+  --same-plan 'jsonl.at_least(.duration_ms,80)
+jsonl.sum_by(.tool,.duration_ms,1)' \
+  --preserve-matches --arg min=80 -e '
+jsonl.at_least(.duration_ms,$min)
+jsonl.sum_by(.tool,.duration_ms,1)'
+```
+
+* `--from-same-plan` checks the producer. `--same-plan` checks the consumer against that producer's output. Changing `min` to 81 still preserves all matches for the new threshold but fails the consumer comparison. Changing the producer's floor to 40 would release extra rows and fails the producer comparison.
+* With [`--from-select`](#check-two-scripts-that-exchange-rows) or [`--from-partials`](#check-a-partial-report-handoff), provide both references or omit both. Each is parameter-free source up to 4,096 bytes. MCP `mica_check` takes both strings at the top level as `from_same_plan` and `same_plan`. A failed check clears the previous session pin.
+* Keep both candidate digests and verify output modes, inputs and request IDs separately. For an unchanged literal stage the checker reuses its compiled plan. A different reference adds compilation work. If the host already owns both scripts, run them directly. [Rust hosts](examples/field_check.rs) can keep both approved programs and call `require_same_plan` for each stage.
 
 ### Run the exact program the host checked
 
@@ -3630,7 +3651,7 @@ To reproduce, use this version of the driver and point `MICA_BIN` at the release
 sh scripts/verify.sh source
 ```
 
-The daily source check runs the [license notice comparison](scripts/notices.py) alongside the first `mica --version` after building the CLI. Both must succeed before the first script check. Set `MICA_TEST_SERIAL=1` to check the notices before the release builds and run the version check on its own.
+The daily source check runs the [license notice comparison](scripts/notices.py) alongside the first `mica --version` after building the CLI. Both must succeed before the first script check. On macOS a repeated build can replace the release file with identical bytes. The daily runner can reuse a regular executable in `target/release/deps` if `cmp` confirms an exact match to the freshly built `target/release/mica`. If none matches it uses the release path. `MICA_TEST_SERIAL=1` always exercises the release path, checks notices before the builds and runs the version check on its own.
 
 The daily suite loads the [walkthrough](tests/readme.py) once. Each `--next` starts a new unittest group with its own result and timing. A failure stops later groups. The host compares results in question order. Each answer check has its own temporary directory. Mica checks 30 pairs of long and short scripts with `same_plan`. Python checks the returned plans against the recorded summaries and limits. With `MICA_TEST_SERIAL=1` Python compares both plan encodings byte for byte. Mica checks numbering, unique task IDs and script bytes saved per family. Independent Python answers cover 91 inputs. Byte differences do not predict model cost.
 

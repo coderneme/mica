@@ -471,9 +471,9 @@ class Acceptance(unittest.TestCase):
                           (candidate, "invalid same_plan"),
                           (original.replace(".bytes", ".unknown"), "invalid same_plan")]:
             self.assertIn(hint, self.cli(*cli, "--same-plan", bad, code=1)["error"])
-        conflict = sp.run([*self.args, *cli, "--same-plan", original, "--from-select",
-                           ROOT / "examples/size.mica"], capture_output=True)
-        self.assertEqual((conflict.returncode, conflict.stdout), (2, b""))
+        missing = self.cli(*cli, "--same-plan", original, "--from-select",
+                           ROOT / "examples/size.mica", code=1)
+        self.assertIn("both same_plan and from_same_plan", missing["error"])
         raw = (ROOT / "examples/files.jsonl").read_bytes()
         job = dict(id="approved", input="files.jsonl", input_sha256=sha256(raw).hexdigest())
         opts = dict(script=candidate, fields=fields, pin=True, args=["minimum=1024"], requests=[job])
@@ -494,7 +494,8 @@ class Acceptance(unittest.TestCase):
         submit = dict(job, request=pin["requests"][0]["request"], program_sha256=pin["program_sha256"])
         with self.assertRaisesRegex(ValueError, "no matching pinned report"):
             host.tool("submit", **submit)
-        for bad in [dict(same_plan=None), dict(same_plan=original, from_select=dict(script=short))]:
+        for bad in [dict(same_plan=None), dict(same_plan=original, from_select=dict(script=short)),
+                    dict(from_same_plan=original), dict(from_same_plan=original, same_plan=original)]:
             with self.assertRaises(ValueError):
                 host.tool("check", **opts, **bad)
         with self.assertRaisesRegex(ValueError, "wait"):
@@ -1565,14 +1566,35 @@ return report(run, hits, reply)"""
             self.assertIn(err, str(fail.exception))
         args = [f"id={low+1}", f"required={low}"]
         check = dict(script=receiver, from_select=upstream, args=args)
+        approved = sender.replace("$id", str(low))
+        target = receiver.replace("$required: int", str(low)).replace("$id: int", str(low+1))
+        guard = dict(from_same_plan=approved, same_plan=target)
         for pin in [False, True]:
             pair = client.tool("check", **check, pin=pin)
             self.assertIs(pair["preserves_matches"], True)
-            self.assertEqual(pair, self.cli(*cmd, "--arg", args[0], "--arg", args[1],
-                                            *(["--pin"] if pin else [])))
+            cli = [*cmd, "--arg", args[0], "--arg", args[1], *(["--pin"] if pin else [])]
+            self.assertEqual(pair, self.cli(*cli))
+            self.assertEqual(pair, self.cli(*cli, "--from-same-plan", approved, "--same-plan", target))
+            self.assertEqual(pair, client.tool("check", **check, pin=pin, **guard))
             legacy = client.tool("check", **dict(check, from_select=dict(upstream, preserve_matches=False)),
                                  pin=pin)
             self.assertEqual(pair, dict(legacy, preserves_matches=True))
+        # Both bounds keep every needed row. Rounding the approved floor
+        # to binary64 would allow an extra build to leave the producer.
+        earlier = approved.replace(str(low), str(low-1))
+        other = target.replace(".tool, 1", ".tool, 2")
+        for up, down, hint in [(earlier, target, "upstream selection: plan differs.*at_least"),
+                               (approved, other, "consumer: plan differs.*limit"),
+                               (sender, target, "upstream selection: invalid same_plan"),
+                               (approved, receiver, "consumer: invalid same_plan")]:
+            error = self.cli(*cli, "--from-same-plan", up, "--same-plan", down, code=1)
+            self.assertRegex(error["error"], hint)
+            with self.assertRaisesRegex(ValueError, hint):
+                client.tool("check", **check, from_same_plan=up, same_plan=down, pin=True)
+        for partial in [dict(from_same_plan=approved), dict(guard, from_same_plan=None),
+                        dict(guard, same_plan=None), dict(guard, from_same_plan="")]:
+            with self.assertRaises(ValueError):
+                client.tool("check", **check, **partial)
         for invalid in [1, "false", None]:
             with self.assertRaises(ValueError):
                 client.tool("check", **dict(check, from_select=dict(upstream, preserve_matches=invalid)))
@@ -3849,16 +3871,21 @@ return report(run,u,a,"quote_wide")"""
         manifest = self.home/"jobs.json"
         manifest.write_text(json.dumps(jobs[:2]))
         # Neither check needs the source files or an existing receipt.
-        cli = self.cli("check", "--pin", dest, "--from-partials", source,
-                       "--from-requests", manifest, "--merge-id", "top", "--ttl-seconds", "600")
+        cli = ["check", "--pin", dest, "--from-partials", source,
+               "--from-requests", manifest, "--merge-id", "top", "--ttl-seconds", "600"]
+        approved = ('jsonl.read("quote_wide","counted")\n'
+                    'jsonl.group_by(.key,totals(.sum,.count),.sum,1)\n'
+                    'jsonl.above(.sum,8)\nawait llm.analyze()')
+        guard = dict(from_same_plan=writer, same_plan=approved)
         m = MCP(self.args)
         self.addCleanup(m.close)
         target = dict(id="top", ttl_seconds=600)
         spec = dict(script=writer, requests=jobs[:2], merge=target)
         def check(**changes):
-            return m.tool("check", script=reader, pin=True, from_partials=spec | changes)
+            return m.tool("check", script=reader, pin=True, from_partials=spec | changes, **guard)
         pair = check()
-        self.assertEqual(pair, cli)
+        self.assertEqual(pair, self.cli(*cli))
+        self.assertEqual(pair, self.cli(*cli, "--from-same-plan", writer, "--same-plan", approved))
         up, down = pair["from_partials"], pair["consumer"]
         refs = up["requests"]
         final, = down["requests"]
@@ -3866,6 +3893,21 @@ return report(run,u,a,"quote_wide")"""
         batch = dict(jobs=tasks, program_sha256=up["program_sha256"], workers=2)
         submit = dict(**final, ttl_seconds=600, program_sha256=down["program_sha256"],
                       input=dict(partials="checked"))
+        # A valid merge can rank latency instead of cost. The consumer
+        # digest alone cannot distinguish the two source programs.
+        wrong = writer.replace(".units", ".duration_ms")
+        unguarded = m.tool("check", script=reader, pin=True, from_partials=dict(spec, script=wrong))
+        self.assertEqual(unguarded["consumer"]["program_sha256"], down["program_sha256"])
+        self.assertNotEqual(unguarded["consumer"]["requests"], [final])
+        self.assertEqual(check(), pair)
+        with self.assertRaisesRegex(ValueError, "partial producer: plan differs.*value"):
+            check(script=wrong)
+        for method, params in [("batch", batch), ("submit", submit)]:
+            with self.assertRaisesRegex(ValueError, "no matching pinned report"):
+                m.tool(method, **params)
+        error = self.cli(*cli, "--from-same-plan", writer,
+                         "--same-plan", approved.replace(".sum,8", ".sum,9"), code=1)
+        self.assertIn("consumer: plan differs", error["error"])
         for invalid in [None, ["top"], {}, dict(id="one"), dict(target, ttl_seconds=None),
                         dict(target, input="other"), dict(target, ttl_seconds=0)]:
             with self.assertRaises(ValueError):
@@ -7963,7 +8005,7 @@ await llm.analyze()"""
             "mica_cancel": (["id", "request"], []),
             "mica_status": ([], []),
             "mica_batch": (["jobs"], ["script", "ttl_seconds", "workers", "args", "program_sha256"]),
-            "mica_check": (["script"], ["fields", "same_plan", "args", "from_select", "from_partials", "pin", "requests"]),
+            "mica_check": (["script"], ["fields", "same_plan", "from_same_plan", "args", "from_select", "from_partials", "pin", "requests"]),
         }
         self.assertEqual([t["name"] for t in listing], list(expected))
         for tool in listing:
