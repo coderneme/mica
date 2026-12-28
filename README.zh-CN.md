@@ -21,7 +21,7 @@ jsonl.sum_by(.extension, .bytes, 3)
 
 ## 快速上手
 
-需要 Unix 终端、Rust 1.89 或更高版本、Cargo，以及编译内置 SQLite 所需的 C 编译器。首次构建要有依赖缓存或可用网络。运行 Mica 无需 API 密钥。
+需要 Unix 终端、Rust 1.89 或更高版本、Cargo，以及编译内置 SQLite 所需的 C 编译器。首次构建要有依赖缓存或可用网络。宿主已提供 SQLite 时，可[构建更小的 CLI](GUIDE.zh-CN.md#使用系统-sqlite)。运行 Mica 无需 API 密钥。
 
 ```sh
 git clone https://github.com/coderneme/mica.git

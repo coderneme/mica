@@ -17,6 +17,27 @@ const MAX_INPUT_BYTES: u64 = 1 << 40;
 const DEFAULT_INPUT_BYTES: u64 = 256 * 1024 * 1024;
 pub const STORE_VERSION: i64 = 5;
 
+// A missing subsec modifier can yield NULL without a SQL error. In that
+// case every deadline comparison would silently miss. Check the linked
+// engine before changing the schema or reading an existing store.
+pub fn check_sqlite(db: &Connection) -> Result<()> {
+    if cfg!(feature = "cli") {
+        return Ok(());
+    }
+    const NEED: &str = "system SQLite needs subsecond unixepoch, json_type and json_each. Rebuild with the default cli feature";
+    let supported: Option<bool> = db
+        .query_row(
+            "SELECT unixepoch('1970-01-01 00:00:00.125','subsec') * 1000 = 125
+                AND json_type('[1]', '$[0]') = 'integer'
+                AND (SELECT value FROM json_each('[1]')) = 1",
+            [],
+            |r| r.get(0),
+        )
+        .context(NEED)?;
+    ensure!(supported == Some(true), NEED);
+    Ok(())
+}
+
 // A plain stdin scan only needs a home for shared scan slots.
 pub fn prepare_dir(path: &Path, name: &str) -> Result<()> {
     ensure!(!path.as_os_str().is_empty(), "empty {name}");
@@ -173,6 +194,7 @@ pub fn read_only(home: &Path) -> Result<Option<Connection>> {
         return Ok(None);
     }
     let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    check_sqlite(&db)?;
     let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     ensure!(
         (3..=STORE_VERSION).contains(&version),

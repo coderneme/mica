@@ -22,7 +22,7 @@ Both inputs give the same 196-byte [count report](examples/files.mica). The size
 
 ## Quickstart
 
-Clone with `git clone https://github.com/coderneme/mica.git` and open the `mica` directory. Use a Unix shell, Rust 1.89+ with Cargo and a C compiler for bundled SQLite. Cargo needs a populated cache or access to its dependencies. The CLI runs independently. The replay examples use Python 3.10+ and its standard library.
+Clone with `git clone https://github.com/coderneme/mica.git` and open the `mica` directory. Use a Unix shell, Rust 1.89+ with Cargo and a C compiler for bundled SQLite. Cargo needs a populated cache or access to its dependencies. The default CLI includes SQLite. Hosts that already provide it can [use system SQLite](#use-system-sqlite). The replay examples use Python 3.10+ and its standard library.
 
 ```sh
 cargo build --release --locked --bin mica
@@ -1647,6 +1647,19 @@ Use `--quote-wide-ints` when sending `.signature: text, .status: text, .time_ns:
 
 Plan approval has the same risk. Pass `--arg since=1700000000000000000` as decimal text. Use `mica check --quote-wide-ints` and verify both lower bounds, in `require_rows` and in the row filter. Compare the original strings or use `BigInt` in JavaScript. Converting to `Number` makes plans using these two timestamps look identical.
 
+### Use system SQLite
+
+If you manage the build and deployment hosts, you can skip compiling SQLite and link the installed library. The CLI, MCP tools and job format stay the same. Install the SQLite development files for the build and provide a compatible library wherever you run the binary.
+
+```sh
+cargo build --locked --release --bin mica --no-default-features --features cli-base
+MICA_SYSTEM_SQLITE=1 sh scripts/verify.sh source
+```
+
+The second command runs the daily checks with the same feature selection. The default `cli` feature still bundles SQLite, including when another dependency enables it. Both builds write `target/release/mica`. Keep the default build for distribution if the target library is unknown.
+
+An older engine can return SQL `NULL` for `unixepoch('subsec')`. That can leave an expired job waiting. The system build checks millisecond timestamps, `json_type` and `json_each` when opening a store, including read-only access. It stops before migration or reading jobs if a check fails. Use the default build in that case. Plain stdin reports open no database.
+
 ### Run inside a Rust process
 
 A long-running Rust application can [compile a script once](src/lib.rs) and reuse it. Name the dependency `mica` in the host's Cargo.toml and point it at your checkout.
@@ -1658,7 +1671,7 @@ mica = { package = "mica-runtime", path = "../mica", default-features = false }
 
 The package name remains `mica-runtime`. Existing projects can keep their dependency and `use mica_runtime::Program;`.
 
-The synchronous library works without the default `cli` feature. Disabling it lets a host build Mica without bringing in `clap` or bundled SQLite. If another dependency enables `cli` for the same package, Cargo can still include those dependencies. The usual `cargo build --release --locked --bin mica` keeps the CLI, MCP and saved jobs. To build just the library here, run `cargo build --locked --release -p mica-runtime --lib --no-default-features`.
+The synchronous library works without the default `cli` feature. Disabling it lets a host build Mica without bringing in `clap` or bundled SQLite. If another dependency enables `cli` or `cli-base` for the same package, Cargo can still include those dependencies. The usual `cargo build --release --locked --bin mica` keeps the CLI, MCP and saved jobs. To build just the library here, run `cargo build --locked --release -p mica-runtime --lib --no-default-features`.
 
 ```rust
 use mica::Program;
@@ -3778,7 +3791,7 @@ The [handoff](examples/handoff.py), [sum](examples/sum_cost.py), [filter](exampl
 
 Across 91 practice inputs, the walkthrough also checks each [ranking reply](#keep-the-group-count-with-a-short-ranking) byte for byte against Python, including its ID and group count. It keeps standalone `--top-only` calls for all 30 original tasks. `MICA_TEST_SERIAL=1` runs the full and projected commands separately on all 91 inputs.
 
-The first two [acceptance](tests/acceptance.py) lists run alongside the two [deadline checks](tests/scheduling.py) in three processes. The expiry test still waits for the real deadline. Each acceptance interpreter runs `init` once and copies the empty database bytes into a fresh temporary home for each subsequent case. No test shares a live database. The host prints results in list order and waits for all three processes to finish their checks before running the last list, which includes tests with their own workers. Any failed list fails the check. Set `MICA_TEST_SERIAL=1` on the daily command to run all four lists in sequence with a separate `init` per case. Timings can overlap. Measure the entire command to compare elapsed time.
+The first three [acceptance](tests/acceptance.py) lists run alongside the two [deadline checks](tests/scheduling.py) in four processes. The expiry test still waits for the real deadline. Each acceptance interpreter runs `init` once and copies the empty database bytes into a fresh temporary home for each subsequent case. No test shares a live database. The host prints results in list order and waits for all four processes to finish their checks before running the last list, which includes tests with their own workers. Any failed list fails the check. Set `MICA_TEST_SERIAL=1` on the daily command to run all five lists in sequence with a separate `init` per case. Timings can overlap. Measure the entire command to compare elapsed time.
 
 The missing-field check uses [a short session](#reuse-a-program-between-requests) and verifies the command exit and diagnostic independently for one example per field role. `MICA_TEST_SERIAL=1` also checks every such diagnostic against a standalone invocation.
 

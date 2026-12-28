@@ -22,7 +22,7 @@ jsonl.sum_by(.extension, .bytes, 3)
 
 ## 快速上手
 
-执行 `git clone https://github.com/coderneme/mica.git`，进入 `mica` 目录后运行。构建需要 Unix 环境、Rust 1.89 及以上版本、Cargo 和用于编译内置 SQLite 的 C 编译器。Cargo 需要依赖缓存或下载依赖的网络访问。编译好的 CLI 可以独立运行。重放演示使用 Python 3.10 及以上版本的标准库。
+执行 `git clone https://github.com/coderneme/mica.git`，进入 `mica` 目录后运行。构建需要 Unix 环境、Rust 1.89 及以上版本、Cargo 和用于编译内置 SQLite 的 C 编译器。Cargo 需要依赖缓存或下载依赖的网络访问。默认 CLI 自带 SQLite，也可以[使用系统 SQLite](#使用系统-sqlite)。重放演示使用 Python 3.10 及以上版本的标准库。
 
 ```sh
 cargo build --release --locked --bin mica
@@ -1647,6 +1647,19 @@ jsonl.count_value(.signature, "publish")
 
 审批计划也有同样的风险。以十进制文本传入 `--arg since=1700000000000000000`，用 `mica check --quote-wide-ints` 核准 `require_rows` 和行筛选里的两个下界。JavaScript 按原字符串或 `BigInt` 核对。先转成 `Number` 会让相差一纳秒的这两份计划看起来相同。
 
+### 使用系统 SQLite
+
+如果你管理构建和运行环境，可以直接链接系统库，省去编译 SQLite 的时间。CLI、MCP 工具和任务格式保持一致。构建机需要 SQLite 开发文件，运行机也要提供兼容的库。
+
+```sh
+cargo build --locked --release --bin mica --no-default-features --features cli-base
+MICA_SYSTEM_SQLITE=1 sh scripts/verify.sh source
+```
+
+第二条命令用相同的构建选项运行日常检查。只要开启默认的 `cli` 功能，仍会内置 SQLite，其他依赖启用它时也一样。两种构建都写入 `target/release/mica`。无法确认目标机器的库时，发布默认构建。
+
+旧引擎遇到 `unixepoch('subsec')` 可能返回 SQL `NULL`，导致已过期任务仍处于等待状态。系统库版打开任务库时会核对毫秒时间、`json_type` 和 `json_each`，只读访问也检查。任何一项不满足时，在迁移或读取任务前停止。此时可以改用默认构建。直接从标准输入计算普通报告无需打开数据库。
+
 ### 在 Rust 进程内运行
 
 常驻 Rust 程序可以[编译一次脚本](src/lib.rs)，随后多次调用。把依赖在宿主的 Cargo.toml 里命名为 `mica`，路径指向本地源码目录。
@@ -1658,7 +1671,7 @@ mica = { package = "mica-runtime", path = "../mica", default-features = false }
 
 包名仍是 `mica-runtime`。已有项目可保留原依赖和 `use mica_runtime::Program;`。
 
-同步库可以关闭默认的 `cli` 功能，这样宿主构建 Mica 时可以省去 `clap` 和随附的 SQLite。若其他依赖为同一个包启用了 `cli`，Cargo 仍可能引入这两项。原来的 `cargo build --release --locked --bin mica` 继续提供 CLI、MCP 和任务存储。在仓库中只构建库时，运行 `cargo build --locked --release -p mica-runtime --lib --no-default-features`。
+同步库可以关闭默认的 `cli` 功能，这样宿主构建 Mica 时可以省去 `clap` 和随附的 SQLite。若其他依赖为同一个包启用了 `cli` 或 `cli-base`，Cargo 仍可能引入这两项。原来的 `cargo build --release --locked --bin mica` 继续提供 CLI、MCP 和任务存储。在仓库中只构建库时，运行 `cargo build --locked --release -p mica-runtime --lib --no-default-features`。
 
 ```rust
 use mica::Program;
@@ -3778,7 +3791,7 @@ sh scripts/verify.sh source
 
 另用 Python 独立答案逐字节核对 91 份输入的[排名回复](#在会话中保留排名和组数)，包括任务编号和达标组数。30 道原题都保留独立的 `--top-only` 调用。设置 `MICA_TEST_SERIAL=1` 时，91 份输入全部逐份独立调用完整报告和只取名单两条命令。
 
-[验收](tests/acceptance.py)前两组和一组[期限检查](tests/scheduling.py)在三个进程中并行。过期检查仍实际等待。每个验收解释器先执行一次 `init`，后续各项把空库原始字节写入各自的新临时目录。用例之间不共享运行中的数据库。宿主按清单顺序打印结果，三组都结束后再运行包含自有工作线程的最后一组。任一组失败，整轮检查就失败。在日常命令前设置 `MICA_TEST_SERIAL=1`，可让四组依次运行并逐项执行 `init`。各项用时可能重叠，比较实际等待时间请计量整条命令。
+[验收](tests/acceptance.py)前三组和一组[期限检查](tests/scheduling.py)在四个进程中并行。过期检查仍实际等待。每个验收解释器先执行一次 `init`，后续各项把空库原始字节写入各自的新临时目录。用例之间不共享运行中的数据库。宿主按清单顺序打印结果，四组都结束后再运行包含自有工作线程的最后一组。任一组失败，整轮检查就失败。在日常命令前设置 `MICA_TEST_SERIAL=1`，可让五组依次运行并逐项执行 `init`。各项用时可能重叠，比较实际等待时间请计量整条命令。
 
 缺字段检查使用[短会话](#逐次发送独立输入)，每种字段用途另选一例独立核对命令的退出状态和诊断。设置 `MICA_TEST_SERIAL=1` 可把每条诊断都与独立调用对照。
 

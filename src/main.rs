@@ -993,8 +993,8 @@ fn execute(cli: Cli, integers: JsonIntegers) -> Result<Option<Value>> {
 }
 
 impl Cli {
-    // Only the exact single-script forms. Delegate every extra argument,
-    // option-like value and diagnostic to clap. Both paths use execute().
+    // Recognize a script with at most its usual output flag. Keep all
+    // diagnostics, extra options and ambiguous forms in clap.
     fn plain(args: &[OsString]) -> Option<Self> {
         fn value(s: &OsStr) -> bool {
             !s.is_empty() && !s.as_encoded_bytes().starts_with(b"-")
@@ -1005,7 +1005,21 @@ impl Cli {
             tail => (OsStr::new(DEFAULT_HOME), tail),
         };
         let (name, args) = tail.split_first()?;
+        let flag = match name.to_str()? {
+            "check" => "--pin",
+            "run" => "--top-only",
+            _ => return None,
+        };
+        let (project, args) = match args {
+            [key, rest @ ..] if key == flag => (true, rest),
+            [rest @ .., key] if key == flag => (true, rest),
+            _ => (false, args),
+        };
         let script = match args {
+            [key] if key == "--scripts" && !(name == "run" && project) => Script {
+                scripts: true,
+                ..Default::default()
+            },
             [path] if value(path) => Script {
                 script: Some(path.into()),
                 ..Default::default()
@@ -1016,16 +1030,18 @@ impl Cli {
             },
             _ => return None,
         };
-        let command = match name.to_str()? {
-            "check" => Command::Check(Check {
+        let command = if name == "check" {
+            Command::Check(Check {
                 script,
+                pin: project,
                 ..Default::default()
-            }),
-            "run" => Command::Run(Run {
+            })
+        } else {
+            Command::Run(Run {
                 script,
+                top_only: project,
                 ..Default::default()
-            }),
-            _ => return None,
+            })
         };
         Some(Self {
             home: home.into(),
@@ -1079,9 +1095,19 @@ mod tests {
                 };
                 let mut non_utf8 = args(&[]);
                 non_utf8.push(path.clone());
+                let (flag, wrong) = if name == "check" {
+                    ("--pin", "--top-only")
+                } else {
+                    ("--top-only", "--pin")
+                };
                 for argv in [
                     non_utf8,
                     args(&["size.mica"]),
+                    args(&["--scripts"]),
+                    args(&[flag, "size.mica"]),
+                    args(&["size.mica", flag]),
+                    args(&[flag, "-e", "jsonl.count_by(.k, 1)"]),
+                    args(&["--code", "按字节", flag]),
                     args(&["-e", "jsonl.count_by(.k, 1)"]),
                     args(&["--code", "按字节"]),
                 ] {
@@ -1089,12 +1115,28 @@ mod tests {
                     assert_eq!(plain, Cli::try_parse_from(&argv).unwrap());
                 }
 
+                for argv in [args(&[flag, "--scripts"]), args(&["--scripts", flag])] {
+                    if name == "check" {
+                        assert_eq!(
+                            Cli::plain(&argv).unwrap(),
+                            Cli::try_parse_from(&argv).unwrap()
+                        );
+                    } else {
+                        assert!(Cli::plain(&argv).is_none());
+                        assert!(Cli::try_parse_from(&argv).is_err());
+                    }
+                }
                 let mut bad_code = args(&["-e"]);
                 bad_code.push(path.clone());
                 for argv in [
                     bad_code,
                     args(&[]),
                     args(&["--help"]),
+                    args(&[flag]),
+                    args(&[flag, "one", flag]),
+                    args(&["-e", flag]),
+                    args(&[wrong, "one"]),
+                    args(&["--scripts", "one"]),
                     args(&["-e", "--scripts"]),
                     args(&["--", "-file"]),
                     args(&["one", "two"]),

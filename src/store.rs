@@ -209,6 +209,7 @@ impl Store {
 
     fn from_connection(home: &Path, mut db: Connection, wait: Duration) -> Result<Self> {
         db.busy_timeout(Duration::from_secs(5))?;
+        storage::check_sqlite(&db)?;
         db.execute_batch(
             "PRAGMA cache_size=-1024; PRAGMA synchronous=FULL;
              PRAGMA temp_store=MEMORY; PRAGMA max_page_count=8192;",

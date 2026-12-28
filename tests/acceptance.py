@@ -8755,12 +8755,15 @@ def run_daily(argv, *, child=False):
     options = []
     if argv[-2:] == ["--durations", "0"]:
         argv, options = argv[:-2], argv[-2:]
+    # Three independent lists plus the deadline checks use at most four
+    # workers. The last list needs its own workers and runs after the join.
+    parallel = 3
     groups = [[]]
     seen = set()
     for arg in argv:
         if arg == "--next":
             groups.append([])
-        elif len(groups) == 3:
+        elif len(groups) == parallel + 1:
             groups[-1].append(arg)
         else:
             name = arg.removeprefix("Acceptance.")
@@ -8769,7 +8772,7 @@ def run_daily(argv, *, child=False):
                 raise SystemExit(f"invalid or repeated acceptance test: {arg}")
             groups[-1].append(arg)
             seen.add(arg)
-    if len(groups) != (1 if child else 4) or not all(groups):
+    if len(groups) != (1 if child else parallel + 2) or not all(groups):
         raise SystemExit("expected explicit nonempty daily lists")
 
     def run(names):
@@ -8779,20 +8782,21 @@ def run_daily(argv, *, child=False):
     Acceptance.reuse_empty = os.environ.get("MICA_TEST_SERIAL") != "1"
     if child:
         raise SystemExit(0 if run(groups[0]) else 1)
-    first, second, deadlines, serial = groups
+    first, *others, deadlines, serial = groups
     if deadlines != ["Scheduling.test_deadline_persistence_replay_and_conflict",
                      "Scheduling.test_expired_replies_are_not_accepted"]:
         raise SystemExit("expected only the two daily deadline checks")
     schedule = [sys.executable, ROOT / "tests/scheduling.py", *deadlines, *options]
     if not Acceptance.reuse_empty:
-        results = [run(first), run(second), sp.run(schedule).returncode == 0]
+        results = [run(names) for names in groups[:parallel]]
+        results.append(sp.run(schedule).returncode == 0)
     else:
         # Keep the real expiry wait. Drain in list order without interleaving
-        # tracebacks. Reap both children before any test with its own workers.
-        peer = [sys.executable, __file__, "--isolated", *second, *options]
+        # tracebacks. Reap all children before any test with its own workers.
+        peers = [[sys.executable, __file__, "--isolated", *names, *options] for names in others]
         with ExitStack() as stack:
             children = []
-            for command in (peer, schedule):
+            for command in [*peers, schedule]:
                 out = stack.enter_context(tempfile.TemporaryFile())
                 proc = stack.enter_context(sp.Popen(command, stdout=out, stderr=sp.STDOUT))
                 children.append((proc, out))

@@ -18,19 +18,22 @@ serde_json = { version = "1", features = ["raw_value"] }
 
 [features]
 default = ["cli"]
-cli = ["dep:clap", "dep:rusqlite"]
+# Keep existing cli builds self-contained. Hosts that provide SQLite can
+# enable just cli-base with default features off.
+cli = ["cli-base", "rusqlite/bundled"]
+cli-base = ["dep:clap", "dep:rusqlite"]
 
 [[bin]]
 name = "mica"
 path = "src/main.rs"
-required-features = ["cli"]
+required-features = ["cli-base"]
 
 [dependencies]
 anyhow.workspace = true
 clap = { version = "4.5", features = ["derive"], optional = true }
 hashbrown = { version = "0.14.5", default-features = false, features = ["inline-more"] }
 libc = "0.2"
-rusqlite = { version = "0.32.1", features = ["bundled"], optional = true }
+rusqlite = { version = "0.32.1", optional = true }
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.10"

@@ -37,19 +37,33 @@ check_dependencies() {
         echo 'Unexpected CLI dependency in the embedded library' >&2
         return 1
     fi
+    if [ "${MICA_SYSTEM_SQLITE:-0}" = 1 ]; then
+        features=$(cargo tree --locked --offline -p mica-runtime --no-default-features \
+            --features cli-base --edges normal,build --prefix none --format '{p} {f}')
+        if printf '%s\n' "$features" | grep '^libsqlite3-sys .*bundled' >&2; then
+            echo 'Unexpected bundled SQLite in the system build' >&2
+            return 1
+        fi
+    fi
     python3 scripts/notices.py | cmp - THIRD_PARTY_NOTICES.txt
 }
 overlap_notices=false
 case "$mode" in
   source)
+    # Use the same SQLite choice for the Rust tests and the release binary.
+    case "${MICA_SYSTEM_SQLITE:-0}" in
+        0) set -- ;;
+        1) set -- --no-default-features --features cli-base ;;
+        *) echo 'MICA_SYSTEM_SQLITE must be 0 or 1' >&2; exit 2 ;;
+    esac
     cargo fmt --all --check
-    cargo clippy --locked --all-targets -- -D warnings
+    cargo clippy --locked --all-targets "$@" -- -D warnings
     if [ "$extended" = true ]; then
-        cargo test --locked
-        cargo test --locked --bin mica -- --ignored --exact protocol::tests::slow_client_does_not_block_other_sessions
+        cargo test --locked "$@"
+        cargo test --locked --bin mica "$@" -- --ignored --exact protocol::tests::slow_client_does_not_block_other_sessions
     else
         # Name the daily cases so new integration tests cannot join by discovery.
-        cargo test --locked --lib --bin mica --example decision --example field_check -- --exact --test-threads=4 \
+        cargo test --locked --lib --bin mica --example decision --example field_check "$@" -- --exact --test-threads=4 \
             tests::reuse_on_independent_inputs tests::reports_and_waits rejected_change_keeps_previous_rule \
             tests::short_review_waits_for_the_checked_report tests::short_review_rejects_live_rows_and_extra_steps \
             tests::rank_once_across_parts tests::parts_keep_boundaries_and_share_identity_checks tests::approved_list_binds_names_order_and_bytes \
@@ -181,7 +195,7 @@ case "$mode" in
     fi
     # Building the example together with mica also enables development features on the CLI.
     cargo build --locked --release --example control
-    cargo build --locked --release --bin mica
+    cargo build --locked --release --bin mica "$@"
     MICA_BIN="$PWD/target/release/mica"
     MICA_CONTROL="$PWD/target/release/examples/control"
     # On macOS a fresh release path can point to a new file on every
@@ -271,7 +285,7 @@ if [ "$extended" = false ]; then
         --next Walkthrough.test_answer_pairs
     run_group tests/storage.py Storage.test_invalid_configuration_is_atomic \
         Storage.test_admin_operations_are_cli_only
-    # Two acceptance lists and the real deadline wait have independent homes.
+    # Three acceptance lists and the real deadline wait have independent homes.
     # Keep batch scans, thread pools and external tools in the serial list.
     run_group tests/acceptance.py Acceptance.test_sync_and_no_failures Acceptance.test_retained_bytes \
         Acceptance.test_replay_mutation_cancel Acceptance.test_confirm_review_for_text \
@@ -284,19 +298,19 @@ if [ "$extended" = false ]; then
         Acceptance.test_forward_report_bytes \
         Acceptance.test_manifest_all_or_nothing Acceptance.test_parts_rank_globally Acceptance.test_approved_parts_list \
         Acceptance.test_parts_verified_before_delivery Acceptance.test_run_stdout Acceptance.test_run_requires_local_result \
-        Acceptance.test_inline_script Acceptance.test_select Acceptance.test_top_only Acceptance.test_forwarded_release_window \
+        --next Acceptance.test_inline_script Acceptance.test_select Acceptance.test_top_only Acceptance.test_forwarded_release_window \
         Acceptance.test_declared_integer_handoff Acceptance.test_pinned_handoff Acceptance.test_expected_parts_request \
         Acceptance.test_preserve_review_inputs Acceptance.test_preserve_bound_handoff Acceptance.test_counted_handoff \
         Acceptance.test_counted_parts_and_wait Acceptance.test_required_ranges Acceptance.test_required_ranges_before_wait \
         Acceptance.test_complete_interval_before_wait Acceptance.test_partial_share_bounds \
         Acceptance.test_window_columns_before_wait Acceptance.test_per_group_budget_handoff \
         Acceptance.test_per_call_budget_handoff \
-        --next Acceptance.test_column_comparison_after_forwarding Acceptance.test_short_review_receipts \
+        Acceptance.test_column_comparison_after_forwarding Acceptance.test_short_review_receipts \
         Acceptance.test_group_share_handoff Acceptance.test_fixed_and_group_minima Acceptance.test_complete_reference_handoff \
         Acceptance.test_damaged_reference_handoff Acceptance.test_saved_reference_requires_complete_unanswered_report \
         Acceptance.test_prior_rows_handoff Acceptance.test_paired_identity_handoff Acceptance.test_prior_count_handoff \
         Acceptance.test_input_pairs_before_filter_handoff \
-        Acceptance.test_changes_handoff Acceptance.test_overall_change_handoff Acceptance.test_excess_rank_before_wait \
+        --next Acceptance.test_changes_handoff Acceptance.test_overall_change_handoff Acceptance.test_excess_rank_before_wait \
         Acceptance.test_union_change_handoff \
         Acceptance.test_growth_rate_handoff Acceptance.test_excess_cutoff_handoff Acceptance.test_integer_group_handoff \
         Acceptance.test_check_selection_handoff Acceptance.test_selection_digest_handoff Acceptance.test_group_upper_handoff \

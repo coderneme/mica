@@ -21,7 +21,7 @@ In [this build](examples/files.jsonl), one source map takes up more space than b
 
 ## Quickstart
 
-Use a Unix shell, Rust 1.89 or newer, Cargo and a C compiler for bundled SQLite. The first build needs cached dependencies or network access. Running Mica needs no API key.
+Use a Unix shell, Rust 1.89 or newer, Cargo and a C compiler for bundled SQLite. The first build needs cached dependencies or network access. Hosts that provide SQLite can [build a smaller CLI](GUIDE.md#use-system-sqlite). Running Mica needs no API key.
 
 ```sh
 git clone https://github.com/coderneme/mica.git
