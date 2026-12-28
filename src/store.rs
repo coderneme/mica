@@ -162,13 +162,17 @@ pub struct Store {
     wait: Duration,
 }
 
-// Many jobs may be waiting, while few have a deadline due. In all three
-// expiry checks, likely() helps SQLite choose the partial deadlines index
-// over a walk through every waiting job. It does not change the predicate.
-const ANY_DUE: &str = "SELECT EXISTS(
-    SELECT 1 FROM jobs WHERE likely(state='waiting') AND expires_ms <=
-    CAST(unixepoch('subsec') * 1000 AS INTEGER)
-)";
+// Keep the same indexed deadline predicate in standalone and combined reads.
+// likely() favors the partial deadlines index over walking every waiting job.
+macro_rules! any_due {
+    () => {
+        "EXISTS(
+            SELECT 1 FROM jobs WHERE likely(state='waiting') AND expires_ms <=
+            CAST(unixepoch('subsec') * 1000 AS INTEGER)
+        )"
+    };
+}
+const ANY_DUE: &str = concat!("SELECT ", any_due!());
 
 const CHECK_REPLY: &str =
     "SELECT request,phase,answer,json_type(summary,'$.reply') FROM visible_jobs WHERE id=?1";
@@ -307,12 +311,11 @@ impl Store {
         // A matching request never changes, but a waiting job can expire.
         let replay = |db: &Connection| -> Result<Option<(Value, bool)>> {
             let current: Option<(String, String, bool)> = db
-                .prepare_cached(
-                    "SELECT request, phase, EXISTS(
-                         SELECT 1 FROM jobs WHERE likely(state='waiting') AND expires_ms <=
-                             CAST(unixepoch('subsec') * 1000 AS INTEGER)
-                     ) FROM visible_jobs WHERE id=?1",
-                )?
+                .prepare_cached(concat!(
+                    "SELECT request, phase, ",
+                    any_due!(),
+                    " FROM visible_jobs WHERE id=?1"
+                ))?
                 .query_row([&job.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
                 .optional()?;
             let Some((previous, state, due)) = current else {
@@ -338,7 +341,9 @@ impl Store {
             tx.commit()?;
             return Ok(receipt);
         }
-        let count: i64 = tx.query_row("SELECT count(*) FROM jobs", [], |r| r.get(0))?;
+        let count: i64 = tx
+            .prepare_cached("SELECT count(*) FROM jobs")?
+            .query_row([], |r| r.get(0))?;
         ensure!(
             count < 10000,
             "job limit reached; archive this home before creating a new one"
@@ -570,16 +575,31 @@ impl Store {
     }
 
     pub fn show_checked(&self, id: &str, expected: Option<&str>) -> Result<Value> {
-        self.observe_expiry()?;
-        let mut st = self
-            .db
-            .prepare_cached("SELECT * FROM visible_jobs WHERE id=?1")?;
-        let mut rows = st.query([id])?;
-        let row = rows.next()?.context("job not found")?;
-        if expected.is_some() {
-            check_request(expected, row.get_ref("request")?.as_str()?)?;
+        // Check the report and pending deadlines in the same read snapshot.
+        // Release it before a sweep, then read the persisted state again.
+        let mut st = self.db.prepare_cached(concat!(
+            "SELECT id, request, phase, answer, expires_ms, input, summary, ",
+            any_due!(),
+            " AS due FROM visible_jobs WHERE id=?1"
+        ))?;
+        let read = |row: &rusqlite::Row<'_>| {
+            if expected.is_some() {
+                check_request(expected, row.get_ref("request")?.as_str()?)?;
+            }
+            Self::saved_job(row)
+        };
+        {
+            let mut rows = st.query([id])?;
+            if let Some(row) = rows.next()? {
+                if !row.get::<_, bool>("due")? {
+                    return read(row);
+                }
+            }
         }
-        Self::saved_job(row)
+        // A missing ID must still record unrelated expirations.
+        self.observe_expiry()?;
+        let mut rows = st.query([id])?;
+        read(rows.next()?.context("job not found")?)
     }
 
     // Both consumers need compact JSON. The encoded page is also the byte
@@ -593,7 +613,7 @@ impl Store {
         } else {
             "SELECT id,request FROM jobs WHERE state='waiting' AND id>?1 ORDER BY id LIMIT ?2"
         };
-        let mut st = self.db.prepare(sql)?;
+        let mut st = self.db.prepare_cached(sql)?;
         let mut rows = st.query(params![after, (limit + usize::from(details)) as i64])?;
         let mut page = br#"{"items":["#.to_vec();
         let end = page.len() + PAGE_BYTES - 2; // Both array brackets count.
@@ -736,11 +756,13 @@ impl Store {
                 .db
                 .transaction_with_behavior(TransactionBehavior::Immediate)?;
             Self::prepare_write(&tx)?;
-            changed = tx.execute(
-                "UPDATE jobs SET state=?1,answer=?2,modified=unixepoch()
+            changed = tx
+                .prepare_cached(
+                    "UPDATE jobs SET state=?1,answer=?2,modified=unixepoch()
                  WHERE id=?3 AND state='waiting' AND request=?4",
-                params![target, answer, id, request],
-            )? == 1;
+                )?
+                .execute(params![target, answer, id, request])?
+                == 1;
             tx.commit()?;
 
             // Expiry or another reply may have won since the read. Persist any
@@ -767,8 +789,10 @@ impl Store {
         self.observe_expiry()?;
         // Every job retains its summary. Only a committed reply adds answer bytes.
         // Read all counters in one snapshot, without decoding either text column.
-        let mut status = self.db.query_row(
-            "SELECT count(*) FILTER (WHERE phase='waiting') AS waiting,
+        let mut status = self
+            .db
+            .prepare_cached(
+                "SELECT count(*) FILTER (WHERE phase='waiting') AS waiting,
                     count(*) FILTER (WHERE phase='done') AS done,
                     count(*) FILTER (WHERE phase='cancelled') AS cancelled,
                     count(*) FILTER (WHERE phase='expired') AS expired,
@@ -779,15 +803,14 @@ impl Store {
                     coalesce(sum(octet_length(summary)),0) AS retained_summary_bytes,
                     coalesce(sum(octet_length(answer)),0) AS retained_answer_bytes
              FROM visible_jobs",
-            [],
-            |row| {
+            )?
+            .query_row([], |row| {
                 let mut counters = json!({});
                 for i in 0..row.as_ref().column_count() {
                     counters[row.as_ref().column_name(i)?] = row.get::<_, u64>(i)?.into();
                 }
                 Ok(counters)
-            },
-        )?;
+            })?;
         let usage = storage::usage(&self.home, &self.db)?;
         status["scan_capacity"] = slots::CAPACITY.into();
         status["version"] = env!("CARGO_PKG_VERSION").into();
@@ -837,6 +860,27 @@ mod tests {
         }
         assert_eq!(store.show("a")?["answer"], "saved");
         assert_eq!(store.db.total_changes(), before + 2);
+        // Neither an unknown ID nor a stale request may skip the sweep.
+        for (due, id, error) in [
+            ("f", "missing", "job not found"),
+            ("g", "d", "request does not match this job"),
+        ] {
+            store.db.execute(
+                "INSERT INTO jobs(id,input,request,state,summary,expires_ms)
+                 VALUES(?1,'ci.jsonl',?1,'waiting','{}',0)",
+                [due],
+            )?;
+            let before = store.db.total_changes();
+            assert_eq!(
+                store.show_checked(id, Some("old")).unwrap_err().to_string(),
+                error
+            );
+            assert_eq!(store.db.total_changes(), before + 1);
+        }
+        store
+            .db
+            .execute("UPDATE jobs SET expires_ms=0 WHERE id='d'", [])?;
+        assert_eq!(store.show_checked("d", Some("rd"))?["state"], "expired");
         Ok(())
     }
 

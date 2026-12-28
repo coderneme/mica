@@ -2742,6 +2742,7 @@ return report(run, review, reply)"""
         again = MCP(self.args)
         self.addCleanup(again.close)
         self.assertEqual(again.tool("check",script=reader,args=[arg],requests=[job],pin=True),first)
+        self.assertEqual(sha256(db.read_bytes()).digest(),before)
         receipt, = first["requests"]
         target = dict(job,request=receipt["request"],program_sha256=first["program_sha256"])
         approved = dict(script=reader, same_plan=reader, same_args=[arg], requests=[job], pin=True)
@@ -8320,8 +8321,10 @@ await llm.analyze()"""
         self.assertFalse(self.cli(*args, good["review_sha256"])["committed"])
 
     def test_mcp_tool_contract(self):
-        session = MCP(self.args)
+        home = self.home / "new-session"
+        session = MCP([EXE, "--home", home, "--quote-wide-ints"])
         self.addCleanup(session.close)
+        self.assertFalse(home.exists())
         listing = session.rpc("tools/list", {})["tools"]
         expected = {
             "mica_submit": (["id", "input"], ["script", "ttl_seconds", "args", "input_sha256", "program_sha256", "request", "receipt_only"]),
@@ -8431,7 +8434,24 @@ await llm.analyze()"""
                 workers = schema["properties"]["workers"]
                 self.assertEqual((workers["minimum"], workers["default"], workers["maximum"]), (1, 4, 4))
         script = (ROOT / "examples/triage.mica").read_text()
-        job = session.tool("submit", id="b", input="ci.jsonl", script=script, ttl_seconds=600)
+        self.assertEqual(session.rpc("ping", {}), {})
+        with self.assertRaisesRegex(ValueError, "unexpected argument or type"):
+            session.tool("check", script=script, pin="yes")
+        session.tool("check", script=script)
+        self.assertFalse(home.exists())
+        # A missing reference must not silently initialize an empty database.
+        home.mkdir(mode=0o700)
+        compare = "jsonl.sum_by(.tool,.units,1)\njsonl.above(.sum,per_group($ref))"
+        with self.assertRaisesRegex(ValueError, "missing report database"):
+            session.tool("check", script=compare, args=["ref@report=prior:" + "a" * 64])
+        pin = session.tool("check", script=script, pin=True)
+        self.assertEqual(list(home.iterdir()), [])
+        # The first job operation opens the store without replacing the pin.
+        self.assertEqual(session.tool("status")["waiting"], 0)
+        self.assertTrue((home / "jobs.sqlite").is_file())
+        shutil.copyfile(EXAMPLE, home / "inputs/ci.jsonl")
+        job = session.tool("submit", id="b", input="ci.jsonl",
+                           program_sha256=pin["program_sha256"], ttl_seconds=600)
         self.assertEqual(session.tool("pending", after="a")["items"],
                          [{"id": "b", "request": job["request"]}])
         self.assertEqual(session.tool("pending", after="b")["items"], [])

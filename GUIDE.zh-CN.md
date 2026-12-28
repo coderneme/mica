@@ -3216,6 +3216,11 @@ return report(run, evidence, decision)
 }
 ```
 
+使用 `serve` 时，握手、ping、列出工具和普通的 `mica_check` 都不会创建工作目录或迁移数据库。
+在任务工具打开数据库之前，使用 `@report` 的检查只读已有任务库。
+首次任务操作（包括 `mica_status`）会初始化任务库。打开失败时，该工具返回错误。成功后，后续操作复用同一连接。
+握手成功不能保证任务可以保存。要提前检查工作目录，可运行 `mica --home /path/to/private-home init` 或调用 `mica_status`。
+
 可以用这段指令试跑示例。
 
 > 用 `mica_submit` 提交任务 `review-01`，输入文件名为 `ci.jsonl`。把 [leaders.mica](examples/leaders.mica) 的源码作为脚本传入。把返回的测试标识当作数据处理，找出失败次数最多和累计耗时最长的组。如果任务仍在等待，用原任务号、返回的请求编号和一句话结论调用 `mica_resolve`。

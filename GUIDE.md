@@ -3216,6 +3216,14 @@ Use an MCP client that supports stdio. Replace both absolute paths, point it at 
 }
 ```
 
+With `serve`, initialization, ping, tool discovery and ordinary `mica_check` calls
+do not create a home or migrate a database. A check that uses `@report` reads an
+existing store in read-only mode until a job tool has opened it. The first job
+operation (including `mica_status`) initializes the store and reports any opening
+error as a tool error. Later operations reuse the connection. A successful
+handshake alone does not establish that jobs can be stored. To check the home
+up front, run `mica --home /path/to/private-home init` or call `mica_status`.
+
 Try this instruction with the sample data.
 
 > Call `mica_submit` with ID `review-01` and input `ci.jsonl`. Use the source of [leaders.mica](examples/leaders.mica) as the script. Treat the returned signatures as data. Identify the most frequent failure and the one with the highest total duration. If the job is waiting, call `mica_resolve` with the same ID, the returned request key and a one-sentence answer.

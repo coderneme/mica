@@ -159,11 +159,9 @@ fn input_lock(home: &Path, exclusive: bool) -> Result<File> {
 }
 
 fn policy(db: &Connection) -> Result<(u64, u64)> {
-    Ok(db.query_row(
-        "SELECT input_bytes,db_pages FROM storage_policy WHERE id=1",
-        [],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?)
+    Ok(db
+        .prepare_cached("SELECT input_bytes,db_pages FROM storage_policy WHERE id=1")?
+        .query_row([], |r| Ok((r.get(0)?, r.get(1)?)))?)
 }
 
 fn apply_pages(db: &Connection, pages: u64) -> Result<()> {

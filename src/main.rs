@@ -529,6 +529,10 @@ enum Command {
     },
     #[command(flatten)]
     Stored(Stored),
+    /// Start a single MCP session on stdin/stdout.
+    Serve,
+    /// Serve MCP sessions sequentially on HOME/mica.sock.
+    Daemon,
 }
 
 // Store operations that have no program to validate before opening the database.
@@ -588,10 +592,6 @@ enum Stored {
         #[arg(long, value_name = "SHA256")]
         apply: Option<String>,
     },
-    /// Start a single MCP session on stdin/stdout.
-    Serve,
-    /// Serve MCP sessions sequentially on HOME/mica.sock.
-    Daemon,
 }
 fn bounded(reader: impl Read, limit: usize) -> Result<String> {
     let mut s = String::new();
@@ -640,6 +640,14 @@ fn execute(cli: Cli, integers: JsonIntegers) -> Result<Option<Value>> {
     };
     let command = match cli.command {
         Command::Stored(command) => command,
+        Command::Serve => {
+            protocol::stdio(&cli.home, wait, integers)?;
+            return Ok(None);
+        }
+        Command::Daemon => {
+            protocol::daemon(&mut open()?)?;
+            return Ok(None);
+        }
         Command::Submit {
             id,
             input,
@@ -999,14 +1007,6 @@ fn execute(cli: Cli, integers: JsonIntegers) -> Result<Option<Value>> {
                 confirm_review,
             )?
         }
-        Stored::Serve => {
-            protocol::serve(&mut db, io::stdin().lock(), io::stdout().lock())?;
-            return Ok(None);
-        }
-        Stored::Daemon => {
-            protocol::daemon(&mut db)?;
-            return Ok(None);
-        }
     }))
 }
 
@@ -1088,7 +1088,7 @@ impl Cli {
             command,
         };
         let flag = match name.to_str()? {
-            "serve" if args.is_empty() => return Some(cli(Command::Stored(Stored::Serve))),
+            "serve" if args.is_empty() => return Some(cli(Command::Serve)),
             "show" if args.len() == 1 && value(&args[0]) => {
                 return Some(cli(Command::Stored(Stored::Show {
                     id: args[0].to_str()?.to_owned(),
