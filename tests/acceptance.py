@@ -1602,6 +1602,8 @@ return report(run, hits, reply)"""
                 self.assertEqual(result["state"], "waiting" if expected else "done")
 
     def test_preserve_bound_handoff(self):
+        from hashlib import sha256
+
         client = MCP([*self.args, "--quote-wide-ints"])
         self.addCleanup(client.close)
         low = 2**53 + 1
@@ -1639,6 +1641,16 @@ return report(run, hits, reply)"""
         # Both bounds keep every needed row. Rounding the approved floor
         # to binary64 would allow an extra build to leave the producer.
         bound = dict(from_same_plan=sender, same_plan=receiver, same_args=list(reversed(args)))
+        # The two stages have different approved values for the same name.
+        def proof(n):
+            return "id@digest=" + sha256(str(n).encode()).hexdigest()
+        verified = dict(bound, same_args=[args[1], proof(low+1)], from_same_args=[proof(low)])
+        self.assertEqual(client.tool("check", **check, **verified, pin=True), pair)
+        self.assertEqual(self.cli(*cli, "--from-same-plan", sender, "--from-same-arg", proof(low),
+                                  "--same-plan", receiver, "--same-arg", args[1],
+                                  "--same-arg", proof(low+1)), pair)
+        with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+            client.tool("check", **check, **dict(verified, from_same_args=[proof(low+1)]), pin=True)
         for floor in [low, low-1]:
             trusted = f"id={floor}"
             flags = [*cli, "--from-same-plan", sender, "--from-same-arg", trusted,
@@ -2747,6 +2759,37 @@ return report(run, review, reply)"""
                        program_sha256=pin["program_sha256"])
         self.assertEqual(reply["summary"]["top"],
                          [dict(key="build", count=2, sum=8, thresholds=dict(count=0))])
+
+        # On identical inputs the same host mistake now gives plausible totals.
+        # Approve the exact report before the host splits the columns.
+        raw = sp.check_output([*self.args, "run", "-e", charges + '\njsonl.report("quote_wide")'],
+                              input=usage)
+        proof = "prior@digest=" + sha256(raw).hexdigest()
+        intact = "prior=" + raw.decode()
+        top = json.loads(raw)["top"]
+        ordered = sorted(top, key=lambda r: r["key"])
+        mixed = arg(dict(json.loads(raw), top=[dict(r, count=c["count"])
+                                              for r, c in zip(top, ordered, strict=True)])) + "\n"
+        self.assertEqual(json.loads(sp.check_output([*self.args, "run", "-e", source,
+                         "--arg", mixed], input=usage))["top"][0]["key"], "build")
+        options = dict(script=source, same_plan=source, same_args=[proof])
+        full = self.cli("check", "--pin", "-e", source, "--arg", intact)
+        self.assertEqual(m.tool("check", **options, args=[intact], pin=True), full)
+        entries = [dict(options, args=[intact], id="charges")]
+        bundle = [*self.args, "check", "--scripts", "--pin"]
+        pins = json.loads(sp.check_output(bundle, input=json.dumps(entries).encode()))
+        self.assertEqual(pins["items"], [dict(full, id="charges")])
+        entries.append(dict(options, args=[mixed], id="misjoined"))
+        rejected = sp.run(bundle, input=json.dumps(entries).encode(), capture_output=True)
+        self.assertEqual((rejected.returncode, rejected.stdout), (1, b""))
+        self.assertIn("script misjoined", json.loads(rejected.stderr)["error"])
+        with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+            m.tool("check", **options, args=[mixed], pin=True)
+        with self.assertRaisesRegex(ValueError, "no matching pinned report"):
+            m.tool("submit", id="misjoined", input="charges.jsonl", program_sha256=full["program_sha256"])
+        self.assertEqual(m.tool("check", **options, args=[intact], pin=True), full)
+        correct = m.tool("submit", id="same", input="charges.jsonl", program_sha256=full["program_sha256"])
+        self.assertEqual(correct["summary"]["top"], [])
 
         for field, good, bad, data, why in [
             ("sum", prior, positive, increased, "without row filters"),

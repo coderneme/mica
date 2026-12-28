@@ -147,18 +147,18 @@ pub fn check_scripts(input: impl Read, integers: JsonIntegers, pin: bool) -> Res
             "script {}: same_args requires same_plan",
             job.id
         );
-        let (local, args) = job
+        let mut args = plan::arguments(&job.args).with_context(|| format!("script {}", job.id))?;
+        let trusted =
+            plan::trusted_arguments(job.same_args.as_deref().unwrap_or_default(), &mut args)
+                .with_context(|| format!("script {}: invalid same_plan script", job.id))?;
+        let local = job
             .template(&job.script, &mut templates)
-            .and_then(|template| job.bind(template))
+            .and_then(|template| template.bind(&args))
             .with_context(|| format!("script {}", job.id))?;
         if let Some(source) = &job.same_plan {
             let approved = job
                 .template(source, &mut templates)
-                .and_then(|t| {
-                    t.bind(&plan::arguments(
-                        job.same_args.as_deref().unwrap_or_default(),
-                    )?)
-                })
+                .and_then(|t| t.bind(&trusted))
                 .with_context(|| format!("script {}: invalid same_plan script", job.id))?;
             local
                 .require_same_plan(&approved)

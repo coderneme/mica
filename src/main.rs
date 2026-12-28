@@ -189,7 +189,7 @@ impl Upstream {
         args: &plan::Arguments<'_>,
         integers: JsonIntegers,
         options: CheckOptions<'_>,
-        from_same_plan: Option<Reference<'_>>,
+        from_same_plan: Option<(&str, &[&str])>,
     ) -> Result<(String, Preflight)> {
         let CheckOptions {
             pin,
@@ -224,11 +224,19 @@ impl Upstream {
             Self::Select(s) => ("from_select", "upstream selection", &s.script, &s.args),
             Self::Partials(p) => ("from_partials", "partial producer", &p.script, &p.args),
         };
-        let values = plan::arguments(pairs).context(label)?;
+        let mut values = plan::arguments(pairs).context(label)?;
+        let trusted = plan::trusted_arguments(
+            from_same_plan.map_or(&[][..], |(_, args)| args),
+            &mut values,
+        )
+        .context("invalid from_same_plan arguments")?;
         let (upstream, _) = program::check_plan(
             script,
             &values,
-            from_same_plan,
+            from_same_plan.map(|(source, _)| Reference {
+                source,
+                args: &trusted,
+            }),
             |s| plan::prepare(s, fields),
             false,
         )
@@ -341,13 +349,13 @@ enum Command {
         /// Match trusted source. For a pair include --from-same-plan.
         #[arg(long, value_name = "SOURCE", conflicts_with = "scripts")]
         same_plan: Option<String>,
-        /// Bind a trusted --same-plan value independently of --arg.
+        /// Trusted value or NAME@digest=HEX for the approved SHA-256 of an inline --arg value.
         #[arg(long = "same-arg", requires = "same_plan", value_name = "NAME=VALUE")]
         same_args: Vec<String>,
         /// Match trusted source for the upstream stage.
         #[arg(long, value_name = "SOURCE", requires_all = ["producer", "same_plan"])]
         from_same_plan: Option<String>,
-        /// Bind a trusted --from-same-plan value independently of --from-arg.
+        /// Trusted upstream value or NAME@digest=HEX for the corresponding --from-arg.
         #[arg(
             long = "from-same-arg",
             requires = "from_same_plan",
@@ -681,12 +689,10 @@ fn execute(cli: Cli, integers: JsonIntegers) -> Result<Option<Value>> {
                 source,
                 args: &trusted,
             });
-            let from_trusted =
-                plan::arguments(&from_same_args).context("invalid from_same_plan arguments")?;
-            let from_same_plan = from_same_plan.as_deref().map(|source| Reference {
-                source,
-                args: &from_trusted,
-            });
+            let from_values: Vec<_> = from_same_args.iter().map(String::as_str).collect();
+            let from_same_plan = from_same_plan
+                .as_deref()
+                .map(|source| (source, from_values.as_slice()));
             let jobs = requests
                 .as_deref()
                 .map(|p| file(p, 256 * 1024))

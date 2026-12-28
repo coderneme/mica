@@ -32,6 +32,21 @@ pub struct Argument<'a> {
 }
 
 impl Argument<'_> {
+    fn verify(&mut self, name: &str, expected: &str) -> Result<()> {
+        ensure!(
+            expected.len() == 64 && expected.bytes().all(|b| b.is_ascii_hexdigit()),
+            "expected 64 hexadecimal digits for argument ${name} SHA-256"
+        );
+        let digest = self
+            .verified
+            .get_or_insert_with(|| InputSha256::of(self.text.as_bytes()));
+        ensure!(
+            expected.eq_ignore_ascii_case(digest.as_str()),
+            "argument ${name} SHA-256 mismatch"
+        );
+        Ok(())
+    }
+
     pub(crate) fn text(&self) -> &str {
         self.text
     }
@@ -67,14 +82,22 @@ impl Argument<'_> {
 pub type Arguments<'a> = BTreeMap<&'a str, Argument<'a>>;
 
 pub fn arguments(values: &[impl AsRef<str>]) -> Result<Arguments<'_>> {
-    parse_arguments(values, None)
+    parse_arguments(values, None, None)
+}
+
+// Array checks and upstream stages never resolve saved jobs.
+pub fn trusted_arguments<'a>(
+    values: &'a [impl AsRef<str>],
+    candidate: &mut Arguments<'a>,
+) -> Result<Arguments<'a>> {
+    parse_arguments(values, None, Some(candidate))
 }
 
 pub fn arguments_with_reports<'a>(
     values: &'a [impl AsRef<str>],
     load: Loader<'a>,
 ) -> Result<Arguments<'a>> {
-    parse_arguments(values, Some(load))
+    parse_arguments(values, Some(load), None)
 }
 
 // A saved report's parameter name is visible in the delivered plan. Require
@@ -89,8 +112,8 @@ pub fn checked_arguments<'a, S: AsRef<str>>(
     let Some(approved) = approved else {
         return Ok((candidate, Arguments::new()));
     };
-    let mut trusted =
-        arguments_with_reports(approved, load).context("invalid same_plan arguments")?;
+    let mut trusted = parse_arguments(approved, Some(load), Some(&mut candidate))
+        .context("invalid same_plan arguments")?;
     let mismatch = "plan differs from approved script at saved report receipt";
     let mut expected = trusted
         .iter_mut()
@@ -112,9 +135,11 @@ pub fn checked_arguments<'a, S: AsRef<str>>(
 fn parse_arguments<'a>(
     values: &'a [impl AsRef<str>],
     load: Option<Loader<'a>>,
+    mut candidate: Option<&mut Arguments<'a>>,
 ) -> Result<Arguments<'a>> {
     let mut args = BTreeMap::new();
     let mut bytes = 0;
+    let mut bound_bytes = 0;
     for value in values {
         let pair = value.as_ref();
         bytes += pair.len();
@@ -124,42 +149,44 @@ fn parse_arguments<'a>(
             .split_once('@')
             .map_or((key, None), |(n, d)| (n, Some(d)));
         ensure!(identifier(name), "invalid argument name");
-        let mut saved = None;
-        let verified = if expected == Some("report") {
-            let (id, request) = text
-                .split_once(':')
-                .context("expected NAME@report=ID:REQUEST")?;
-            let receipt = ExpectedRequest::checked(id, request)?;
-            saved = Some(Box::new(Saved {
-                receipt,
-                load: load.context("saved reference needs a report loader")?,
-                shared: None,
-            }));
-            None
-        } else if let Some(expected) = expected {
-            ensure!(
-                expected.len() == 64 && expected.bytes().all(|b| b.is_ascii_hexdigit()),
-                "expected 64 hexadecimal digits for argument ${name} SHA-256"
-            );
-            let digest = InputSha256::of(text.as_bytes());
-            ensure!(
-                expected.eq_ignore_ascii_case(digest.as_str()),
-                "argument ${name} SHA-256 mismatch"
-            );
-            Some(digest)
-        } else {
-            None
+        let mut arg = Argument {
+            text,
+            verified: None,
+            saved: None,
         };
+        match expected {
+            Some("report") => {
+                let (id, request) = text
+                    .split_once(':')
+                    .context("expected NAME@report=ID:REQUEST")?;
+                let receipt = ExpectedRequest::checked(id, request)?;
+                arg.saved = Some(Box::new(Saved {
+                    receipt,
+                    load: load.context("saved reference needs a report loader")?,
+                    shared: None,
+                }));
+            }
+            Some("digest") => {
+                // Borrow the proposed bytes only after the host's independent
+                // check. A digest of a receipt string cannot approve a job.
+                let provided = candidate
+                    .as_deref_mut()
+                    .context("@digest is only for trusted same_plan arguments")?
+                    .get_mut(name)
+                    .filter(|v| v.saved.is_none())
+                    .with_context(|| format!("@digest needs inline argument ${name}"))?;
+                provided.verify(name, text)?;
+                arg.text = provided.text;
+                arg.verified = provided.verified.clone();
+            }
+            Some(hash) => arg.verify(name, hash)?,
+            None => {}
+        }
+        // Keep both the wire and the resolved name=value list within budget.
+        bound_bytes += name.len() + 1 + arg.text.len();
+        ensure!(bound_bytes <= LIMIT, "bound arguments exceed {LIMIT} bytes");
         ensure!(
-            args.insert(
-                name,
-                Argument {
-                    text,
-                    verified,
-                    saved
-                }
-            )
-            .is_none(),
+            args.insert(name, arg).is_none(),
             "duplicate argument ${name}"
         );
     }

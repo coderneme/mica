@@ -1995,10 +1995,31 @@ jsonl.group_by(.tool,.units,excess(.sum),$k)
 jsonl.above(.sum,per_group($budget))'
 ```
 
-* Repeat `--same-arg` for the host's values. The trusted script never inherits `--arg`. Derive the trusted values independently of the proposal. Each list has a separate 4,096-byte limit and accepts `name=value` or `name@sha256=value`. MCP `mica_check` takes a string array `same_args` alongside `same_plan`.
+* Repeat `--same-arg` for the host's values. It uses a proposed value only with an explicit digest check. Derive the trusted values independently of the proposal. Each list has a separate 4,096-byte limit and accepts `name=value` or `name@sha256=value`. MCP `mica_check` takes a string array `same_args` alongside `same_plan`.
 * For `@report` both sides must agree on the parameter name, job ID and request ID before any report lookup. Even a byte-identical report from another job fails. Each matching parameter reads one saved summary (up to 8 KiB) for both sides within this check. The full bound plans must still match.
 * Recheck when values change. A pin still identifies the candidate. For local execution, Rust hosts can keep two `Template` values and call `candidate.bind_checked_with_reports(values, &approved, approved_values, load)`. The loader must return the saved summary for the exact receipt.
 * For a synchronous report that will cross a host boundary, compile both rules as [`ReportTemplate`](src/request.rs). Call `candidate.bind_checked_with_reports(values, &approved, approved_values, output, load)` to get `(program, requests, program_sha256)` from the same check. You can pass `&candidate` as the trusted template when the source is already approved. Keep the trusted values independent. This avoids binding the budget a second time to [predict request IDs](#record-request-ids-before-submission). The host still checks the integer format and supplies the approved input digest.
+
+#### Check an inline value against a trusted digest
+
+A host can keep the [approved budget digest](#verify-argument-bytes-before-binding) before forwarding the report. When checking a rewrite later, pass the [original `budget`](#match-a-prior-report-by-full-key) once. The host supplies the trusted script and digest separately.
+
+```sh
+approved=7c9fac2f5028f8ca0215d7c2f45856b9cfba913ecd9b76064b1816a98b3d49a9
+./target/release/mica check --pin \
+  --same-plan 'jsonl.sum_by(.tool,.units,1)
+jsonl.above(.sum,per_group($budget))' \
+  --same-arg "budget@digest=$approved" \
+  --arg "budget=$budget" --arg k=1 -e '
+jsonl.sum_by(.tool,.units,$k)
+jsonl.above(.sum,per_group($budget))'
+```
+
+Changing `k` to 2 fails the plan check. Moving a unit between tools fails the byte check even when the overall budget stays the same.
+
+* `name@digest=HEX` in `--same-arg` checks the same named inline candidate value before binding it to the trusted script. Use 64 hexadecimal SHA-256 digits for the UTF-8 bytes after the first `=`, including any final newline. The example uses shell command substitution, which strips the final newline. Keep the digest from before the transfer. Computing it from the received copy cannot detect changes in transit.
+* Use `same_args` in `check --scripts` or MCP, and `approved_values` in Rust. For a handoff, `--from-same-arg` or `from_same_args` checks only the upstream arguments. Missing values, saved receipts and `@digest` in ordinary arguments are rejected. Each argument list and its resolved `name=value` pairs must separately fit in 4,096 bytes. For short trusted values, `name=value` is smaller.
+* The host still approves the script, input and output mode. An equivalent full binding gives the same program digest and request IDs.
 
 ### Approve both stages of a handoff
 

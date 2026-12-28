@@ -321,6 +321,67 @@ fn approve_a_report_before_choosing_its_consumer() -> Result<()> {
 }
 
 #[test]
+fn approve_inline_arguments_by_digest_before_binding() -> Result<()> {
+    let data = include_bytes!("../examples/usage.jsonl").as_slice();
+    let raw = Program::compile(
+        "jsonl.group_by(.tool,.units,.sum,all,count_if(.units > 0))\njsonl.report(\"quote_wide\")",
+    )?
+    .run(data)?;
+    let value = format!("base={}", std::str::from_utf8(&raw)?);
+    let proof = format!("base@digest={}", InputSha256::of(&raw));
+    let src = "jsonl.group_by(.tool,.units,.sum,1,count_if(.units > 0))\njsonl.above(.count,same_metric($base))";
+    let policy = ReportTemplate::compile(src)?;
+    let proposal = src.replace(".sum,1", ".sum,$k");
+    let candidate = ReportTemplate::compile(&proposal)?;
+    let mode = JsonIntegers::QuoteWide;
+    let check = |arg: &str, k: &str, approved: &[&str]| {
+        candidate.bind_checked_with_reports(&[arg, k], &policy, approved, mode, |_| {
+            panic!("must not load a report")
+        })
+    };
+    let (good, requests, pin) = check(&value, "k=1", &[&proof])?;
+    let (full, expected, other) = check(&value, "k=1", &[&value])?;
+    assert_eq!(pin, other);
+    assert!(requests == expected);
+    assert_eq!(good.run(data)?, full.run(data)?);
+    assert!(check(value.trim_end(), "k=1", &[&proof]).is_err());
+    assert!(check(&value, "k=2", &[&proof]).is_err());
+    assert!(check(&value, "k=1", &[&proof, &value]).is_err());
+    assert!(check(&value, "k=1", &["base@digest=0"]).is_err());
+    assert!(check(&value, "k=1", &[]).is_err());
+    assert!(check(&proof, "k=1", &[&proof]).is_err());
+    let receipt = format!("history:{}", "1".repeat(64));
+    let saved = format!("base@report={receipt}");
+    let receipt_hash = format!("base@digest={}", InputSha256::of(receipt.as_bytes()));
+    assert!(check(&saved, "k=1", &[&receipt_hash]).is_err());
+    assert_eq!(good.counts(data)?.groups, 0);
+
+    // A separately checked proposal can't supply the host's approval.
+    let text = "运行@A=B\n";
+    let hash = InputSha256::of(text.as_bytes());
+    let pair = format!("name@{hash}={text}");
+    let trusted = format!("name@digest={}", hash.to_string().to_uppercase());
+    let rule = Template::compile("jsonl.equals(.tool,$name)\njsonl.count_by(.tool,1)")?;
+    let bind =
+        |proof: &str| rule.bind_checked_with_reports(&[&pair], &rule, &[proof], |_| unreachable!());
+    bind(&trusted)?;
+    assert!(bind(&trusted.replace("name@", "other@")).is_err());
+    assert!(bind(&format!(
+        "name@digest={}",
+        InputSha256::of(text.trim().as_bytes())
+    ))
+    .is_err());
+    let large = "x".repeat(plan::LIMIT - 2);
+    let proposal = [format!("v={large}")];
+    let trusted = format!("v@digest={}", InputSha256::of(large.as_bytes()));
+    let values = [trusted.as_str(), "k=1"];
+    let mut args = plan::arguments(&proposal)?;
+    plan::trusted_arguments(&values[..1], &mut args)?;
+    assert!(plan::trusted_arguments(&values, &mut args).is_err());
+    Ok(())
+}
+
+#[test]
 fn bind_checked_rules_without_reparsing() -> Result<()> {
     let source = "jsonl.at_least(.bytes, 1024)\njsonl.sum_by(.extension, .bytes, 3)\njsonl.at_least(.sum, $floor)";
     let lookups = std::cell::Cell::new(0);

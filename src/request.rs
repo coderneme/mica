@@ -88,6 +88,8 @@ impl<'a> ReportTemplate<'a> {
     }
 
     /// Check independently bound reports as in [Template::bind_checked_with_reports].
+    /// Trusted `name@digest=HEX` arguments approve the exact bytes of same-name
+    /// inline values. The host supplies the digest separately from the proposal.
     /// For a trusted source, pass the same template twice and supply the
     /// approved values independently. A mismatch returns no handoff.
     /// The pinned program, request plan and digest all describe the checked

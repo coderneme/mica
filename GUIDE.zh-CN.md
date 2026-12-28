@@ -1995,10 +1995,31 @@ jsonl.group_by(.tool,.units,excess(.sum),$k)
 jsonl.above(.sum,per_group($budget))'
 ```
 
-* 宿主独立确定可信值，每个值传一次 `--same-arg`。对照脚本不会继承候选的 `--arg`。两组参数各限 4,096 字节，都支持 `name=value` 和 `name@sha256=value`。MCP 的 `mica_check` 在 `same_plan` 旁另传字符串数组 `same_args`。
+* 宿主独立确定可信值，每个值传一次 `--same-arg`。对照脚本只有在明确核对摘要时才会使用候选侧的同名值。两组参数各限 4,096 字节，都支持 `name=value` 和 `name@sha256=value`。MCP 的 `mica_check` 在 `same_plan` 旁另传字符串数组 `same_args`。
 * 用 `@report` 时，读取任何报告之前先核对两边的参数名、任务号和请求编号。即便报告内容逐字节相同，换了任务也会拒绝。每个匹配的参数在本次核对中只读一次已保存的摘要，最多 8 KiB。两边共用这份摘要，绑定后的完整计划仍须一致。
 * 参数改变后要重新核对。固定的摘要仍标识候选程序。只在本地执行时，Rust 宿主可保留两份 `Template`，调用 `candidate.bind_checked_with_reports(values, &approved, approved_values, load)`。加载函数须按完整回执返回对应的已保存摘要。
 * 跨宿主交付同步报告时，把两份规则编译成 [`ReportTemplate`](src/request.rs)。调用 `candidate.bind_checked_with_reports(values, &approved, approved_values, output, load)`，一次核对就能得到 `(program, requests, program_sha256)`。若源码本身已核准，可以把 `&candidate` 也用作对照模板，可信参数仍由宿主独立提供。这样[预先计算请求编号](#提交前记录请求编号)时无需再次绑定预算。宿主仍须检查整数格式，并提供已核准的输入摘要。
+
+#### 用可信摘要核对内联值
+
+转发配额报告前，宿主可先保留[核准的配额摘要](#在绑定前核对参数原文)。稍后检查改写时，[原来的 `budget`](#按完整键对照上期报告) 只需传一次。可信脚本和摘要由宿主另行提供。
+
+```sh
+approved=7c9fac2f5028f8ca0215d7c2f45856b9cfba913ecd9b76064b1816a98b3d49a9
+./target/release/mica check --pin \
+  --same-plan 'jsonl.sum_by(.tool,.units,1)
+jsonl.above(.sum,per_group($budget))' \
+  --same-arg "budget@digest=$approved" \
+  --arg "budget=$budget" --arg k=1 -e '
+jsonl.sum_by(.tool,.units,$k)
+jsonl.above(.sum,per_group($budget))'
+```
+
+将 `k` 改为 2 会导致计划不符。把一个单位从一个工具挪给另一个工具，即使总预算不变，也无法通过原文核对。
+
+* `--same-arg` 里的 `name@digest=HEX` 先核对候选侧的同名内联值，再将它绑定到可信脚本。SHA-256 使用 64 位十六进制，覆盖第一个 `=` 之后的 UTF-8 原文，包含实际传入的末尾换行。上例用命令替换，已去掉末尾换行。保留转发前核准的摘要，收到后才对副本计算摘要无法发现途中发生的改动。
+* `check --scripts` 和 MCP 使用 `same_args`，Rust 使用 `approved_values`。两段交接时，`--from-same-arg` 或 `from_same_args` 只核对上游参数。缺值、试图用摘要代替已保存回执、普通参数使用 `@digest` 都会被拒绝。每组传入的参数和解析后的 `name=value` 各自不超过 4,096 字节。可信值很短时直接传 `name=value` 更省。
+* 宿主仍须核准脚本、输入和输出方式。传入等价的完整可信值会得到相同的程序摘要和请求编号。
 
 ### 核对交接双方的计划
 

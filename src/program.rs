@@ -396,10 +396,7 @@ jsonl.above(.mean,ratio($n,10))"#;
                         args: &plan::arguments(&["n=7"])?,
                     }),
                 },
-                Some(Reference {
-                    source,
-                    args: &plan::arguments(&[format!("lo={n}"), format!("hi={n}")])?,
-                }),
+                Some((source, &[&format!("lo={n}"), &format!("hi={n}")])),
             )?;
             let pair: Value = serde_json::from_str(&reply)?;
             let producer = &pair["from_partials"];

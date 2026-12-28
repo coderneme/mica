@@ -49,6 +49,7 @@ case "$mode" in
             tests::counted_selection_distinguishes_empty_from_missing tests::counted_parts_check_each_end_before_delivery \
             tests::bind_checked_rules_without_reparsing tests::bind_only_scalar_operands tests::bound_criteria_must_fit_the_report \
             tests::check_exact_arguments_before_binding tests::approve_a_report_before_choosing_its_consumer \
+            tests::approve_inline_arguments_by_digest_before_binding \
             plan::tests::conditions_belong_to_fields tests::charge_and_duration_must_match_on_one_row tests::trace_billed_calls_in_one_stage \
             tests::declared_fields_locate_the_script_error tests::named_key_agrees_with_text_filters check_rules_before_opening_input \
             tests::report_spec_distinguishes_rankings tests::quote_only_wide_integer_results check_ranking_before_opening_input \

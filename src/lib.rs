@@ -38,7 +38,7 @@ pub mod cli {
         pub use crate::plan::{
             arguments, arguments_with_reports, check, checked_arguments, compile, compile_local,
             prepare, prepare_after, prepare_from_partials, prepare_preserving_matches,
-            scan_partials, Arguments, Local, Plan, Prepared, DEFAULT, LIMIT,
+            scan_partials, trusted_arguments, Arguments, Local, Plan, Prepared, DEFAULT, LIMIT,
         };
     }
     pub mod stream {
@@ -119,6 +119,8 @@ impl Template {
     }
 
     /// Check a proposal against an independently supplied template and values.
+    /// In `approved_values`, `name@digest=HEX` checks the same named inline
+    /// value against the host's SHA-256 before binding it in the trusted plan.
     /// Saved reports must have the same parameter names and receipts before
     /// the loader is called. Each such pair reads one summary for this check.
     /// Only the returned binding is approved. Check each new binding again.

@@ -208,7 +208,7 @@ fn property(key: &str) -> Value {
         "from_same_plan" => "Trusted producer source.",
         "same_args" | "from_same_args" => {
             return json!({"type":"array","items":{"type":"string"},
-                "description":"Independent trusted bindings."})
+                "description":"Trusted bindings or NAME@digest=HEX for an inline value."})
         }
         "request" => return json!({"type":"string","pattern":"^[0-9a-f]{64}$"}),
         "receipt_only" => {
@@ -358,12 +358,7 @@ fn invoke(
             "from_same_args requires from_same_plan"
         );
         let from_values = strings("from_same_args")?;
-        let from_trusted =
-            plan::arguments(&from_values).context("invalid from_same_plan arguments")?;
-        let from_same_plan = from_source.map(|source| Reference {
-            source,
-            args: &from_trusted,
-        });
+        let from_same_plan = from_source.map(|source| (source, from_values.as_slice()));
         let from = match (map.get("from_select"), map.get("from_partials")) {
             (Some(_), Some(_)) => bail!("choose either from_select or from_partials"),
             (Some(s), None) => Some(Upstream::Select(FromSelect::deserialize(s)?)),
