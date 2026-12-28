@@ -84,6 +84,8 @@ class Walkthrough(unittest.TestCase):
     def test_quickstart(self):
         for name in GUIDES:
             doc = read(name)
+            self.assertIn("](.cargo/config.toml)", doc)
+            self.assertIn("LIBSQLITE3_FLAGS='' cargo build --locked --release --bin mica", doc)
             self.assertIn("cargo build --locked --release --bin mica --no-default-features --features cli-base", doc)
             self.assertIn("MICA_SYSTEM_SQLITE=1 sh scripts/verify.sh source", doc)
         for name in HOMES:

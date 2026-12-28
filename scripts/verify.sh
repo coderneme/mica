@@ -181,7 +181,7 @@ case "$mode" in
             stream::tests::longest_run_is_not_the_total stream::tests::peak_ties_and_limits \
             stream::tests::failure_rates stream::tests::close_rates \
             stream::tests::duration_filter_precedes_grouping stream::tests::signature_storage \
-            tests::plain_invocations_match_clap protocol::tests::batch_bounds \
+            tests::plain_invocations_match_clap protocol::tests::batch_bounds storage::sqlite_job_features \
             program::tests::pinned_program_matches_rust_and_reuses_the_binding \
             program::tests::pin_partial_bindings_match_rust \
             program::tests::reuse_only_the_last_checked_source store::tests::reads_follow_state_changes store::tests::deadline_lookup \

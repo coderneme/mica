@@ -1,0 +1,5 @@
+# The job store uses ordinary tables and SQLite JSON functions.
+# Skip the bundled full-text search and spatial indexes it never uses.
+# An explicit LIBSQLITE3_FLAGS in the build environment takes precedence.
+[env]
+LIBSQLITE3_FLAGS = "-USQLITE_ENABLE_FTS3 -USQLITE_ENABLE_FTS3_PARENTHESIS -USQLITE_ENABLE_FTS5 -USQLITE_ENABLE_RTREE"

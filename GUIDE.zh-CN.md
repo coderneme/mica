@@ -1647,6 +1647,12 @@ jsonl.count_value(.signature, "publish")
 
 审批计划也有同样的风险。以十进制文本传入 `--arg since=1700000000000000000`，用 `mica check --quote-wide-ints` 核准 `require_rows` 和行筛选里的两个下界。JavaScript 按原字符串或 `BigInt` 核对。先转成 `Number` 会让相差一纳秒的这两份计划看起来相同。
 
+### 内置 SQLite
+
+从仓库根目录构建可应用 [Cargo 配置](.cargo/config.toml)。任务库使用普通表、JSON 函数和毫秒时间戳。内置版省去全文检索（FTS3、FTS4、FTS5）和空间索引（R*Tree），保留已有任务和回执的存储格式。
+
+构建环境显式指定的 `LIBSQLITE3_FLAGS` 会替代这组配置。要用原依赖的模块做对照，可运行 `LIBSQLITE3_FLAGS='' cargo build --locked --release --bin mica`。将 Mica 作为依赖的宿主自行控制 Cargo 配置。
+
 ### 使用系统 SQLite
 
 如果你管理构建和运行环境，可以直接链接系统库，省去编译 SQLite 的时间。CLI、MCP 工具和任务格式保持一致。构建机需要 SQLite 开发文件，运行机也要提供兼容的库。

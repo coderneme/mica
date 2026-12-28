@@ -24,6 +24,10 @@ pub fn check_sqlite(db: &Connection) -> Result<()> {
     if cfg!(feature = "cli") {
         return Ok(());
     }
+    check_job_functions(db)
+}
+
+fn check_job_functions(db: &Connection) -> Result<()> {
     const NEED: &str = "system SQLite needs subsecond unixepoch, json_type and json_each. Rebuild with the default cli feature";
     let supported: Option<bool> = db
         .query_row(
@@ -35,6 +39,33 @@ pub fn check_sqlite(db: &Connection) -> Result<()> {
         )
         .context(NEED)?;
     ensure!(supported == Some(true), NEED);
+    Ok(())
+}
+
+#[test]
+fn sqlite_job_features() -> Result<()> {
+    let db = Connection::open_in_memory()?;
+    check_job_functions(&db)?;
+    // Check the modules in the linked engine. An embedding workspace or
+    // an explicit environment override may choose different build flags.
+    if cfg!(feature = "cli") {
+        let flags = option_env!("LIBSQLITE3_FLAGS").unwrap_or_default();
+        for (flag, name) in [
+            ("-USQLITE_ENABLE_FTS3", "fts3"),
+            ("-USQLITE_ENABLE_FTS3", "fts4"),
+            ("-USQLITE_ENABLE_FTS5", "fts5"),
+            ("-USQLITE_ENABLE_RTREE", "rtree"),
+        ] {
+            if flags.split_whitespace().any(|f| f == flag) {
+                let present: bool = db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_module_list WHERE name = ?1)",
+                    [name],
+                    |row| row.get(0),
+                )?;
+                assert!(!present, "unexpected SQLite module {name}");
+            }
+        }
+    }
     Ok(())
 }
 

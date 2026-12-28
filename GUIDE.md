@@ -1647,6 +1647,12 @@ Use `--quote-wide-ints` when sending `.signature: text, .status: text, .time_ns:
 
 Plan approval has the same risk. Pass `--arg since=1700000000000000000` as decimal text. Use `mica check --quote-wide-ints` and verify both lower bounds, in `require_rows` and in the row filter. Compare the original strings or use `BigInt` in JavaScript. Converting to `Number` makes plans using these two timestamps look identical.
 
+### Bundled SQLite
+
+Build from the repository root to pick up the [Cargo settings](.cargo/config.toml). The job store uses ordinary tables, JSON functions and millisecond timestamps. The bundled build skips full-text search (FTS3, FTS4 and FTS5) and spatial indexes (R*Tree). Existing Mica jobs and receipts use the same storage format.
+
+An explicit `LIBSQLITE3_FLAGS` in the build environment replaces these settings. For a comparison build with the dependency's original modules, run `LIBSQLITE3_FLAGS='' cargo build --locked --release --bin mica`. A host using Mica as a dependency controls its own Cargo settings.
+
 ### Use system SQLite
 
 If you manage the build and deployment hosts, you can skip compiling SQLite and link the installed library. The CLI, MCP tools and job format stay the same. Install the SQLite development files for the build and provide a compatible library wherever you run the binary.
