@@ -510,21 +510,18 @@ impl Columns {
     // now, and compare both again after all arguments have been bound.
     pub(super) fn check_maxima(&self, params: Option<&Parameters>) -> Result<()> {
         let bounds = self.bounds();
-        let (min_count, min_sum, min_mean, min_peak) = match &self.aggregate {
-            Aggregate::Count { filter, .. } => (filter.min_total, None, None, None),
-            Aggregate::Sum { filter, .. } => (None, filter.min_total, None, None),
-            Aggregate::Max { min_peak, .. } => (None, None, None, *min_peak),
+        let (min_sum, min_mean, min_peak) = match &self.aggregate {
+            Aggregate::Count { .. } => (None, None, None),
+            Aggregate::Sum { filter, .. } => (filter.min_total, None, None),
+            Aggregate::Max { min_peak, .. } => (None, None, *min_peak),
             Aggregate::Group {
-                min_count,
-                min_sum,
-                min_mean,
-                ..
-            } => (*min_count, *min_sum, *min_mean, None),
+                min_sum, min_mean, ..
+            } => (*min_sum, *min_mean, None),
         };
         for (field, lower, upper, floor) in [
             (
                 GroupField::Count,
-                min_count,
+                self.aggregate.minimum_count(),
                 bounds.max_count,
                 i64::from(self.aggregate.count_if().is_none()),
             ),
@@ -603,6 +600,41 @@ impl Columns {
         Ok(())
     }
 
+    // A repeated hit needs at least one identity component that can vary
+    // within the group. An equality in count_if or indicator fixes a column
+    // only for that measure's hits, never for the other rows in the group.
+    pub(super) fn check_repetition(&self, measure: &str, hit: Option<&CountIf>) -> Result<()> {
+        let group = self.aggregate.fields().0;
+        let row = &self.filters.row;
+        let fixed = |name: &str| {
+            group.position(name).is_some()
+                || row.equals.iter().any(|c| c.field == name)
+                || row.equals_int.iter().any(|c| c.field == name)
+                || matches!(hit, Some(CountIf::Equals(c)) if c.field == name)
+                || matches!(hit, Some(CountIf::EqualsInt(c)) if c.field == name)
+        };
+        for (op, identity) in [
+            ("jsonl.require_unique", self.filters.identity()),
+            ("jsonl.require_pairs", self.filters.pair_identity()),
+        ] {
+            if !identity.is_empty() && identity.iter().all(|c| fixed(&c.field)) {
+                let fields: Vec<_> = identity.iter().map(|c| c.field.as_ref()).collect();
+                bail!(
+                    "{measure} cannot exceed 1 per group: the group key and equalities fix {op} identity .{}",
+                    fields.join(", .")
+                );
+            }
+        }
+        for range in self.filters.required_ranges() {
+            ensure!(
+                !range.complete || !fixed(&range.field),
+                "{measure} cannot exceed 1 per group: jsonl.require_range with complete allows each .{} only once",
+                range.field
+            );
+        }
+        Ok(())
+    }
+
     // Both periods share one scan limit. This is a feasibility check on
     // the rule, independent of how many samples the actual input contains.
     pub(super) fn check_sample_sizes(&self) -> Result<()> {
@@ -621,13 +653,11 @@ impl Columns {
             bound.value() + i64::from(matches!(bound, GroupBound::Above(_)))
         };
         let mut previous = floor(prior).max(smallest);
-        let mut current = match &self.aggregate {
-            Aggregate::Count { filter, .. } => filter.min_total,
-            Aggregate::Group { min_count, .. } => *min_count,
-            _ => None,
-        }
-        .map_or(smallest, floor)
-        .max(smallest);
+        let mut current = self
+            .aggregate
+            .minimum_count()
+            .map_or(smallest, floor)
+            .max(smallest);
         for (i, rule) in self.per_group.iter().enumerate() {
             if rule.measure == GroupField::Count && rule.prior.is_some() {
                 match rule.bound {
@@ -662,6 +692,16 @@ impl Columns {
         }
         if self.paired_counts() {
             current = current.max(previous);
+        }
+        // A comparison can raise either period's minimum even without
+        // an explicit lower bound on that count.
+        if self.aggregate.partial_count().is_none() {
+            if previous > 1 {
+                self.check_repetition(".prior_count", conditional)?;
+            }
+            if current > 1 {
+                self.check_repetition(".count", conditional)?;
+            }
         }
         ensure!(
             self.bounds()

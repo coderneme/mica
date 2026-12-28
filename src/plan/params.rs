@@ -491,7 +491,7 @@ impl Use {
                     return Ok(());
                 }
                 (Slot::Total { field, strict }, Query::Records(cols)) => {
-                    return cols.set_minimum(*field, *strict, value, n, pos)
+                    return cols.set_minimum(*field, *strict, value, n, pos, None)
                 }
                 (Slot::Maximum(field), Query::Records(cols)) => {
                     let upper = cols

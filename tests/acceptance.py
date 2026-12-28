@@ -5228,6 +5228,25 @@ return report(run, g, reply, "quote_wide")"""
         self.assertEqual(client.tool("check", script=units, fields=usage), approved)
         self.assertEqual(client.tool("check", script=milliseconds, fields=usage),
                          dict(approved, value="duration_ms"))
+        # A path identifies a file. Keeping it in the group key would
+        # silently suppress every review for repeated extensions.
+        repeated = """rows = jsonl.read(run)
+checked = jsonl.require_unique(rows, .path: text)
+counts = jsonl.count_by(checked, [.extension, .path], 3)
+review = jsonl.at_least(counts, .count, $min)
+reply = await llm.analyze(review)
+return report(run, review, reply)"""
+        fields = files + ", .path: text"
+        opts = dict(script=repeated, fields=fields, pin=True)
+        client.tool("check", **opts, args=["min=1"])
+        error = self.cli("check", "-e", repeated, "--fields", fields, "--pin",
+                         "--arg", "min=2", code=1)["error"]
+        self.assertIn("line 4, argument 3: .count cannot exceed 1 per group", error)
+        self.assertIn(".path", error)
+        response = client.rpc("tools/call", call("check", **opts, args=["min=2"]))
+        self.assertEqual(response, dict(isError=True, content=[dict(type="text", text=error)]))
+        with self.assertRaisesRegex(ValueError, "cannot exceed 1 per group"):
+            client.tool("submit", id="never", input="unused.jsonl", script=repeated, args=["min=2"])
         self.assertEqual(client.tool("status")["waiting"], 0)
         self.assertEqual(client.tool("status")["done"], 0)
         self.assertEqual(client.tool("check", script=waiting, fields=files), expected)
@@ -6102,6 +6121,12 @@ return report(run, hits, reply)"""
         reject(guarded, copied, "duplicate identity at rows 1 and 9")
         self.assertEqual(json.loads(run(guarded, encode(rows)))["top"], [])
         self.assertEqual(json.loads(run(guarded, billed))["top"], [dict(key="build", sum=14, count=3)])
+        repeat = ("jsonl.require_unique(.event_id:int)\njsonl.above(.units,0)\n"
+                  "jsonl.count_by(.tool,all)\njsonl.at_least(.count,2)")
+        repeated = json.loads(run(repeat, encode(rows)))
+        self.assertEqual((repeated["matched"], repeated["top"]), (5, [dict(key="build", count=2)]))
+        split = repeat.replace("count_by(.tool", "count_by([.tool,.event_id:int]")
+        reject(split, encode(rows), "line 4, argument 2: .count cannot exceed 1 per group")
 
         source = """rows = jsonl.read(run)
 checked = jsonl.require_unique(rows, .event_id: int)

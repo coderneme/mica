@@ -1365,6 +1365,14 @@ impl Aggregate {
         }
     }
 
+    fn minimum_count(&self) -> Option<GroupBound<i64>> {
+        match self {
+            Self::Count { filter, .. } => filter.min_total,
+            Self::Group { min_count, .. } => *min_count,
+            _ => None,
+        }
+    }
+
     // An indicator affects the sum, never the observation count.
     fn count_if(&self) -> Option<&CountIf> {
         match self {
@@ -2658,7 +2666,7 @@ impl Columns {
         } else {
             let n = value.line;
             let raw = params.operand(value.text, n, position, || Slot::Total { field, strict })?;
-            self.set_minimum(field, strict, raw, n, position)?;
+            self.set_minimum(field, strict, raw, n, position, Some(params))?;
         }
         self.check_measures(Some(params))
             .map_err(|e| anyhow::anyhow!("line {}, argument {position}: {e}", value.line))
@@ -2704,10 +2712,29 @@ impl Columns {
         value: &str,
         n: usize,
         position: usize,
+        params: Option<&Parameters>,
     ) -> Result<()> {
         let minimum = GroupBound::new(strict, lower_bound(value, n, position)?);
-        self.validate_integer_minimum(field, minimum)
-            .map_err(|e| anyhow::anyhow!("line {n}, argument {position}: {e}"))?;
+        let at = |e| anyhow::anyhow!("line {n}, argument {position}: {e}");
+        self.validate_integer_minimum(field, minimum).map_err(at)?;
+        // Only a common minimum has to be reachable for some group. A
+        // per-group threshold can intentionally exclude a particular key.
+        if !minimum.matches(1) && !params.is_some_and(|p| p.dynamic_minimum(field)) {
+            match (field, &self.aggregate) {
+                (GroupField::Count, a) if a.partial_count().is_none() => {
+                    self.check_repetition(".count", a.count_if())
+                }
+                (
+                    GroupField::Sum,
+                    Aggregate::Group {
+                        measures: Measures::Indicator { indicator, .. },
+                        ..
+                    },
+                ) => self.check_repetition("indicator .sum", Some(indicator)),
+                _ => Ok(()),
+            }
+            .map_err(at)?;
+        }
         *self.integer_minimum(field) = Some(minimum);
         Ok(())
     }

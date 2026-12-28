@@ -8580,6 +8580,49 @@ jsonl.sum_by(.team,.ms,all)"#;
     }
 
     #[test]
+    fn identities_limit_repeated_hits_per_group() -> Result<()> {
+        let unique = "jsonl.require_unique(.id:int,.project:text)";
+        let cases = [
+            format!("{unique}\njsonl.count_by([.project,.id:int],all)\njsonl.at_least(.count,2)"),
+            format!("{unique}\njsonl.equals(.id,7)\njsonl.count_by(.project,1)\njsonl.above(.count,1)"),
+            format!("{unique}\njsonl.group_by(.project,.v,.sum,1,count_if(.id == 7))\njsonl.at_least(.count,2)"),
+            format!("{unique}\njsonl.group_by(.id:int,indicator(.project == \"x\"),.sum,1)\njsonl.above(.sum,1)"),
+        ];
+        for source in cases {
+            let error = Program::compile(&source).err().unwrap().to_string();
+            assert!(
+                error.contains("cannot exceed 1 per group") && error.contains("require_unique"),
+                "{error}"
+            );
+        }
+        let seq = "jsonl.require_range(.id,7,8,\"complete\")\njsonl.count_by(.id:int,1)\njsonl.above(.count,$n)";
+        let prepared = Template::compile(seq)?;
+        assert!(prepared.bind(&["n=1"]).is_err());
+        prepared.bind(&["n=0"])?;
+        let paired = "jsonl.require_pairs(.id:int)\njsonl.equals(.p,2)\njsonl.group_by(.id:int,.v,.sum,1)\njsonl.above(.sum,same_metric(.p == 1))\njsonl.at_least(.prior_count,2)";
+        assert!(Program::compile(paired)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains(".prior_count cannot exceed 1"));
+        Program::compile(&paired.replace("group_by(.id:int", "group_by(.project"))?;
+
+        // Only the hit is unique. Both observations still contribute to
+        // the row count, and a single partial can describe many originals.
+        let input = br#"{"id":7,"project":"x","v":8,"n":3}
+{"id":8,"project":"x","v":5,"n":2}"#
+            .as_slice();
+        let hits = format!("{unique}\njsonl.group_by(.project,indicator(.id == 7),.sum,1)\njsonl.at_least(.count,2)");
+        assert_eq!(Program::compile(&hits)?.counts(input)?.groups, 1);
+        let totals = format!("{unique}\njsonl.group_by([.project,.id:int],totals(.v,.n),.sum,all)\njsonl.at_least(.count,2)");
+        assert_eq!(Program::compile(&totals)?.counts(input)?.groups, 2);
+        // A per-key minimum can legitimately exclude a particular key.
+        let by_key = format!("{unique}\njsonl.count_by([.project,.id:int],all)\njsonl.at_least(.count,per_group(.n))");
+        assert_eq!(Program::compile(&by_key)?.counts(input)?.groups, 0);
+        Ok(())
+    }
+
+    #[test]
     fn validate_typed_identity_fields() -> Result<()> {
         let header = "jsonl.require_unique(.id: int, .name: text)";
         let source = |last: &str| format!("{header}\n{last}");

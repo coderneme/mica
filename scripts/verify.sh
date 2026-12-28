@@ -110,6 +110,7 @@ case "$mode" in
             tests::rank_integer_keys_by_value_across_parts tests::preserve_mixed_keys_through_typed_selection \
             tests::check_numeric_keys_including_skipped_rows \
             tests::require_unique_before_filtering_or_forwarding tests::validate_typed_identity_fields \
+            tests::identities_limit_repeated_hits_per_group \
             tests::inventory_of_typed_identities tests::check_inventory_contract \
             tests::maximum_of_observed_values tests::compare_group_maxima_before_cutoff \
             tests::require_groups_before_the_cutoff tests::group_count_range_contracts \
