@@ -1537,7 +1537,7 @@ pub struct Plan {
 }
 
 // Only reports can enter storage or wait for a reply.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(untagged)]
 pub enum Local {
     Report(Plan),
@@ -1545,6 +1545,28 @@ pub enum Local {
 }
 
 impl Local {
+    // Compare typed, bound plans before any JSON number formatting. The
+    // serialized fields are for diagnostics only, never for acceptance.
+    pub fn require_same_plan(&self, approved: &Self) -> Result<()> {
+        if self == approved {
+            return Ok(());
+        }
+        let actual = serde_json::to_value(self)?;
+        let expected = serde_json::to_value(approved)?;
+        if let (Some(a), Some(b)) = (actual.as_object(), expected.as_object()) {
+            // Prefer the differing operation over its implicit integer format.
+            for field in a.keys().chain(b.keys()) {
+                if field != "output_integers" && a.get(field) != b.get(field) {
+                    bail!("plan differs from approved script at {field}");
+                }
+            }
+            if a.get("output_integers") != b.get("output_integers") {
+                bail!("plan differs from approved script at output_integers");
+            }
+        }
+        bail!("plan differs from approved script")
+    }
+
     pub fn output_integers(&self, requested: JsonIntegers) -> JsonIntegers {
         let required = match self {
             Self::Rows(rows) => rows.output_integers,
@@ -1625,7 +1647,7 @@ pub struct Selected {
     pub kind: Kind,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct Selection {
     pub select: Vec<Selected>,
     #[serde(skip_serializing_if = "JsonIntegers::is_numbers")]

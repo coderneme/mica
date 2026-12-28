@@ -66,6 +66,7 @@ case "$mode" in
             tests::check_selection_before_filtering tests::selection_digest_checks_combined_rows tests::check_selection_contract \
             tests::separate_inline_reports tests::inline_inputs_have_independent_checks \
             tests::scripts_reuse_only_the_checked_template tests::scripts_check_all_contracts_before_any_scan \
+            tests::approve_bound_plans_before_input tests::compare_script_plans_with_independent_bindings \
             scripts::tests::session_releases_slots_between_replies scripts::tests::session_checks_every_binding_and_frame \
             scripts::tests::session_selections_are_complete_and_explicit \
             scripts::tests::session_keeps_standalone_report_bytes \
@@ -254,7 +255,7 @@ if [ "$extended" = false ]; then
         Acceptance.test_selected_mean_after_restart Acceptance.test_combined_rate_one_unit \
         Acceptance.test_selected_budget_after_restart Acceptance.test_selected_impossible_and_empty \
         Acceptance.test_mcp_tools_and_invalid_source Acceptance.test_peak_summary Acceptance.test_failure_rate \
-        Acceptance.test_inline_inputs Acceptance.test_script_list_handoff Acceptance.test_manifest_ownership \
+        Acceptance.test_inline_inputs Acceptance.test_script_list_handoff Acceptance.test_same_plan_before_pin Acceptance.test_manifest_ownership \
         Acceptance.test_ranking_session Acceptance.test_group_count_before_wait \
         Acceptance.test_group_keys_before_wait Acceptance.test_change_keys_before_wait \
         Acceptance.test_forward_report_bytes \

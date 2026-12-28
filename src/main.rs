@@ -318,6 +318,9 @@ enum Command {
         /// Original JSONL fields, e.g. ".extension: text, .bytes: int".
         #[arg(long, conflicts_with = "scripts")]
         fields: Option<String>,
+        /// Require the bound plan of this trusted, parameter-free Mica source.
+        #[arg(long, value_name = "SOURCE", conflicts_with_all = ["scripts", "producer"])]
+        same_plan: Option<String>,
         /// Check input against the output of this upstream jsonl.select script.
         #[arg(
             long,
@@ -614,6 +617,7 @@ fn execute(cli: Cli, integers: JsonIntegers) -> Result<Option<Value>> {
         Command::Check {
             script,
             fields,
+            same_plan,
             pin,
             requests,
             values,
@@ -669,6 +673,7 @@ fn execute(cli: Cli, integers: JsonIntegers) -> Result<Option<Value>> {
                 .0
             } else {
                 let local = plan::prepare(&source, fields.as_deref())?.finish(&args)?;
+                program::check_reference(&local, same_plan.as_deref(), fields.as_deref())?;
                 let checked = if pin {
                     json!(program::describe(
                         &source,

@@ -1,8 +1,6 @@
 //! Check a proposal before opening the host's input. No external tools or model.
-use anyhow::{ensure, Result};
-use mica_runtime::{
-    FieldError, FieldType, GroupLimit, JsonIntegers, MatchConditions, Metric, Program, ReportSpec,
-};
+use anyhow::Result;
+use mica_runtime::{FieldError, FieldType, JsonIntegers, Program};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 
@@ -82,6 +80,20 @@ fn decide<'a>(source: &str, open: impl FnOnce() -> &'a [u8]) -> Result<String> {
     if conditions.at_least != BTreeMap::from([("duration_ms", 50), ("units", 1)]) {
         return Ok("check the duration and unit thresholds".into());
     }
+    // Keep the targeted repair hints above, then check all remaining
+    // operations. The host accepts exactly these two forms of the rule.
+    if program.require_same_plan(&Program::compile(RULE)?).is_err() {
+        let alternate = RULE.replace(
+            r#"count_value(.tool, "test")"#,
+            "equals(.tool, \"test\")\njsonl.count_by(.tool, 1)",
+        );
+        if program
+            .require_same_plan(&Program::compile(&alternate)?)
+            .is_err()
+        {
+            return Ok("check the full plan".into());
+        }
+    }
     // Runtime errors stay with the host. Never turn an unreadable row into a pass.
     let hits = program.matched(open())?;
     Ok(if hits == 0 { "clear" } else { "review" }.into())
@@ -98,51 +110,8 @@ fn tools_for_review<'a>(source: &str, open: impl FnOnce() -> &'a [u8]) -> Result
     }
 
     let program = Program::compile_for(source, usage)?;
-    let approved = ReportSpec {
-        output_integers: JsonIntegers::Numbers,
-        conditions: MatchConditions {
-            input_integers: JsonIntegers::Numbers,
-            input_counted: false,
-            require_selection: None,
-            inventory_sha256: None,
-            require_unique: BTreeMap::new(),
-            require_rows: &[],
-            require_ranges: &[],
-            equals_int: BTreeMap::new(),
-            equals: BTreeMap::new(),
-            at_least: BTreeMap::from([("units", 1)]),
-            above: BTreeMap::new(),
-            compare_int: &[],
-        },
-        group_by: vec!["tool"],
-        group_types: vec![FieldType::Text],
-        metric: Metric::Sum("units"),
-        require_sum: None,
-        require_groups: None,
-        group_keys_sha256: None,
-        change_keys_sha256: None,
-        require_top: &[],
-        require_pairs: BTreeMap::new(),
-        pair_before_filter: false,
-        per_group: &[],
-        min_growth_rate: None,
-        min_prior_count: None,
-        min_excess: None,
-        min_headroom: None,
-        min_count_share: None,
-        min_sum_share: None,
-        max_count_share: None,
-        max_sum_share: None,
-        max_count: None,
-        max_sum: None,
-        max_mean: None,
-        min_total: None,
-        limit: GroupLimit::Top(3),
-    };
-    ensure!(
-        program.report_spec() == Some(approved),
-        "expected the top three tools by positive units"
-    );
+    let approved = Program::compile_for(TOOLS, usage)?;
+    program.require_same_plan(&approved)?;
     let report: Report = serde_json::from_slice(&program.run(open())?)?;
     Ok(report.top.into_iter().map(|tool| tool.key).collect())
 }
@@ -176,8 +145,6 @@ fn main() -> Result<()> {
 
 #[test]
 fn check_selection_before_opening_input() -> Result<()> {
-    use mica_runtime::SelectionSpec;
-
     const COLUMNS: &str = "jsonl.select(.tool: text, .units: int)";
     const REVIEW: &str = r#"jsonl.read("quote_wide")
 jsonl.group_by(.tool, .units, .sum, 1, count_if(.units >= 1))
@@ -187,29 +154,8 @@ jsonl.at_least(.sum, 9)"#;
     // The host owns REVIEW and approves exactly two columns and every row.
     let review = |source: &str, open: fn() -> &'static [u8]| -> Result<usize> {
         let sender = Program::compile_for(source, usage)?;
-        let approved = SelectionSpec {
-            output_integers: JsonIntegers::Numbers,
-            output_counted: false,
-            conditions: MatchConditions {
-                input_integers: JsonIntegers::Numbers,
-                input_counted: false,
-                require_selection: None,
-                inventory_sha256: None,
-                require_unique: BTreeMap::new(),
-                require_rows: &[],
-                require_ranges: &[],
-                equals_int: BTreeMap::new(),
-                equals: BTreeMap::new(),
-                at_least: BTreeMap::new(),
-                above: BTreeMap::new(),
-                compare_int: &[],
-            },
-            fields: vec![("tool", FieldType::Text), ("units", FieldType::Int)],
-        };
-        ensure!(
-            sender.selection_spec() == Some(approved),
-            "unexpected columns or row filters"
-        );
+        let approved = Program::compile_for(COLUMNS, usage)?;
+        sender.require_same_plan(&approved)?;
         let receiver = Program::compile_after(REVIEW, &sender, wire)?;
         let rows = sender.run_with_integers(open(), wire)?;
         Ok(receiver.counts(rows.as_slice())?.groups)
@@ -298,6 +244,13 @@ fn check_ranking_before_opening_input() -> Result<()> {
 fn check_rules_before_opening_input() -> Result<()> {
     let any_tool = RULE.replace(r#"count_value(.tool, "test")"#, "count_by(.tool, 1)");
     let too_low = RULE.replace("50)", "40)");
+    let capped = format!("{RULE}\njsonl.require_range(top(.count),0,1)");
+    let candidate = Program::compile_for(&capped, usage)?;
+    assert_eq!(candidate.matched(SEPARATE)?, 0);
+    assert_eq!(candidate.matched(EDGE)?, 1);
+    let two = [EDGE, b"\n", EDGE].concat();
+    assert_eq!(Program::compile(RULE)?.matched(two.as_slice())?, 2);
+    assert!(candidate.matched(two.as_slice()).is_err());
     for (source, hits) in [(&any_tool, 2), (&too_low, 1)] {
         let candidate = Program::compile_for(source, usage)?;
         assert_eq!(candidate.matched(SEPARATE)?, 0);
@@ -341,6 +294,7 @@ fn check_rules_before_opening_input() -> Result<()> {
             "expected plain JSONL",
         ),
         (any_tool, "check the tool and stage"),
+        (capped, "check the full plan"),
         (too_low, "check the duration and unit thresholds"),
         (
             RULE.replace(".units", ".unit"),

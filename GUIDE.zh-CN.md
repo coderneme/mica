@@ -1682,7 +1682,7 @@ let decision = match rule.matched(&input[..])? {
 
 [Rust 宿主](examples/decision.rs)先放行[原始构建](examples/files.jsonl)，再用同一规则检查 [app.js 增大的构建](examples/files-grown.jsonl)，结果变为送审。在第二份清单上把门槛降到 2 KiB，vendor.js 也命中，宿主建议拆包。新规则运行成功后才替换旧规则。字段写错会返回错误，旧规则仍可用。
 
-**两条规则都返回零，能放心替换吗？** 在原始清单上，把 `.extension` 写成 `.path` 也得到零。两个字段都是文本。到了第二次构建，错误规则仍返回零，宿主就会放行本该送审的文件。上面的脚本由宿主提供。接受别人提议的规则时，可以在运行前核对哪些行会计入 `matched`。
+**两条规则都返回零，能放心替换吗？** 在原始清单上，把 `.extension` 写成 `.path` 也得到零。两个字段都是文本。到了第二次构建，错误规则仍返回零，宿主就会放行本该送审的文件。宿主在装入新规则前会[核对完整计划](#按可信脚本核对改写结果)。只需单独检查哪些行计入 `matched` 时，可用下面的条件。
 
 ```rust
 use std::collections::BTreeMap;
@@ -1728,57 +1728,18 @@ python3 examples/decision.py
 
 只看用量为正的调用，按工具累计用量，送审前三名。[工具日志](examples/usage.jsonl)里有五条这样的记录，涉及四个工具。按 `.units` 求和，入选的是 `build`、`lint`、`test`。误把求和列写成 `.duration_ms`，筛选和字段类型检查都通过，`test` 却被 `format, lint` 挤出前三。
 
-宿主若接受候选脚本，可以像[复核示例](examples/field_check.rs)一样，独立写明要交付的结果，打开输入前用 `Program::report_spec` 核对。核对通过后运行同一个程序。
+[复核示例](examples/field_check.rs)由宿主独立提供可信规则。可以先编译一次，打开输入之前用它核对候选脚本。通过后直接运行刚核对过的程序。
 
 ```rust
-use mica::{GroupLimit, MatchConditions, Metric, ReportSpec};
-use std::collections::BTreeMap;
+use mica::Program;
 
-let approved = ReportSpec {
-    output_integers: mica::JsonIntegers::Numbers,
-    conditions: MatchConditions {
-        input_integers: mica::JsonIntegers::Numbers,
-        input_counted: false,
-        require_selection: None,
-        inventory_sha256: None,
-        require_unique: BTreeMap::new(),
-        require_rows: &[],
-        require_ranges: &[],
-        equals_int: BTreeMap::new(),
-        equals: BTreeMap::new(),
-        at_least: BTreeMap::from([("units", 1)]),
-        above: BTreeMap::new(),
-        compare_int: &[],
-    },
-    group_by: vec!["tool"],
-    group_types: vec![mica::FieldType::Text],
-    metric: Metric::Sum("units"),
-    require_sum: None,
-    require_groups: None,
-    group_keys_sha256: None,
-    change_keys_sha256: None,
-    require_top: &[],
-    require_pairs: BTreeMap::new(),
-    pair_before_filter: false,
-    per_group: &[],
-    min_growth_rate: None,
-    min_prior_count: None,
-    min_excess: None,
-    min_headroom: None,
-    min_count_share: None,
-    min_sum_share: None,
-    max_count_share: None,
-    max_sum_share: None,
-    max_count: None,
-    max_sum: None,
-    max_mean: None,
-    min_total: None,
-    limit: GroupLimit::Top(3),
-};
-if candidate.report_spec() != Some(approved) {
-    return Err("unexpected tool ranking".into());
-}
+const TOOLS: &str = "jsonl.at_least(.units, 1)\njsonl.sum_by(.tool, .units, 3)";
+let approved = Program::compile(TOOLS)?;
+let program = Program::compile(source)?;
+program.require_same_plan(&approved)?;
 ```
+
+允许多种计划时，逐一与获准的计划比较，或用 `Program::report_spec()` 检查各项要求。
 
 Rust 的 `ReportSpec.group_by` 和 `group_types` 分别列出字段名和类型，始终保持脚本中的顺序，单字段也一样。交换[分组字段](#按多个字段分组)会改变交付的键和同分次序，宿主应核对完整列表。
 
@@ -1970,6 +1931,27 @@ Rust 宿主可用 `Program::compile_for(source, lookup)` 在打开输入前检�
 
 运行 `cargo run --locked --example field_check`，看[宿主怎样处理提议的规则](examples/field_check.rs)。恰好 50 毫秒的样例能发现把下界写成 51 的错误。改成 40，或把最后一行改成统计任意工具的 `jsonl.count_by(.tool, 1)`，原有两组样例都会通过。在[原始日志](examples/usage.jsonl)上，正确规则命中 0 次，这两种改法分别命中 1 次和 2 次。宿主核对 `match_conditions()` 后会在打开日志前拒绝这两种提案。日志本身缺列时，宿主暂缓决定。
 
+### 按可信脚本核对改写结果
+
+构建规则要求 JavaScript 文件达到 8 KiB 就送审。多加一行 `jsonl.require_range(.groups,0,0)`，[原始构建](examples/files.jsonl)仍命中零行。[下次构建](examples/files-grown.jsonl)恰好该送审时，额外的限制让脚本报错。[计费示例](examples/field_check.rs)也有同样的问题。限制 `top(.count)` 最多为一，零笔和一笔都能通过，两笔就无法交付。
+
+已有可用规则时，直接运行即可。需要检查改写结果时，由宿主独立提供可信的 Mica 源码。下面用[长写](examples/size.mica)固定门槛、分组键、求和列和名额。只有候选脚本接收 `min`。
+
+```sh
+./target/release/mica check --pin --same-plan "$(cat examples/size.mica)" \
+  --fields '.extension:text,.path:text,.bytes:int' --arg min=1024 -e '
+jsonl.at_least(.bytes, $min:int)
+jsonl.sum_by(.extension, .bytes, 3)'
+```
+
+把 `.extension` 换成 `.path` 仍能通过字段检查。计划核对会指出 `sum_by` 不同。把 1024 改成 1025 则指出 `at_least`。失败时不返回程序摘要或预期请求编号。
+
+比较发生在 JSON 编码之前。JavaScript 宿主读取默认数字格式的计划时，可能把门槛 9007199254740993 看成 9007199254740992，误批另一份规则。需要在 JavaScript 中查看这些数值时，请用 [`quote_wide`](#跨语言交付大整数)。
+
+* 比较绑定参数后的操作，包含精确整数、键顺序、筛选、名额、声明的编码和等待方式。变量名、注释和编译成同一计划的长短写可以不同。两种写法即使在样例上结果相同，甚至计算上等价，编译后的计划也可能不同。
+* `--same-plan` 接受最多 4,096 字节、不含待绑定参数的脚本文本。两边使用同一份字段声明。在 `check --scripts` 和 MCP 的 `mica_check` 中传入字符串 `same_plan`。一次核对一个阶段，上下游交接需另行核对。候选脚本使用 `@report` 时仍可能读取已保存的摘要。
+* 加 [`--pin`](#运行宿主核准的程序) 并核对实际输出方式 `output_integers`。程序摘要仍绑定候选源码和参数。另行核对输入身份。Rust 的 `Program::require_same_plan` 还检查双方是否都固定了输出格式，以及固定的格式是否一致。
+
 ### 运行宿主核准的程序
 
 [清单脚本](examples/size-short.mica)按扩展名汇总四个文件。核准后若把 `.extension` 改成 `.path`，仍命中四行，宿主却看不到合计 6,144 字节的 `js` 组。只核对输入摘要发现不了这次改动。下面用 jq 将完整计划与宿主独立给出的规则比对，通过后才取程序摘要。
@@ -2037,7 +2019,7 @@ approved=$("$exe" check --pin "$rule" | jq -er '
 {"from_select":{"script":"jsonl.at_least(.duration_ms, $n)\njsonl.select(.tool: text, .duration_ms: int)","args":["n=50"],"quote_wide_ints":false},"script":"jsonl.sum_by(.tool, .duration_ms, $n)","args":["n=1"]}
 ```
 
-两个计划都需要核对。上游先去掉退款再交出 `.tool` 和 `.units`，仍能通过类型检查，却把 `build` 的净额从 8 改为 10。[Rust 宿主示例](examples/field_check.rs)用 `Program::selection_spec()` 拒绝额外筛选和未获准的列。用 `Program::compile_after(source, &sender, format)` 或 `Template::compile_after` 对照已编译的上游检查下游。
+两个计划都需要核对。上游先去掉退款再交出 `.tool` 和 `.units`，仍能通过类型检查，却把 `build` 的净额从 8 改为 10。[Rust 宿主示例](examples/field_check.rs)用 `Program::require_same_plan` 拒绝额外筛选和未获准的列。单独查看字段可用 `selection_spec()`。用 `Program::compile_after(source, &sender, format)` 或 `Template::compile_after` 对照已编译的上游检查下游。
 
 检查后由宿主安排执行。检查选列或两段脚本时不会保留可复用的提交模板。MCP 能检查选列，实际选列由本地 CLI 或 Rust 执行。转交前先核对上游退出状态，普通 JSONL 没有匹配行时单独处理。下游拒绝零字节输入，需要转发零行时可[附上记录数](#确认清单已交付完毕)。如果中间结果没有其他用途，通常直接写成一份汇总脚本更简单。
 
@@ -2557,9 +2539,9 @@ PY
 
 `net` 的第一名是 `lint`，净用量为 9。`time` 的第一名是 `build`，累计耗时 200 毫秒。两份报告分别读同一份原始数据。宿主用各自的完整 `summary` 作决定。
 
-* **核对。** 给 `check --scripts` 传入对象数组，每项有独立的 `id` 和 `script` 源码。还可以带 `args`（由 `名称=值` 字符串组成的数组）与 `fields`（格式同 `--fields`）。检查时只传这几项。结果 `items` 中每项有 `id` 和 `plan`。加 `--pin` 可取得与[逐份核准](#运行宿主核准的程序)一致的 `program_sha256` 和 `output_integers`。宿主先按原意核对编号和计划再批准。检查阶段也能接受选列和带等待的脚本。
+* **核对。** 给 `check --scripts` 传入对象数组，每项有独立的 `id` 和 `script` 源码。还可以带 `args`（由 `名称=值` 字符串组成的数组）与 `fields`（格式同 `--fields`）。每项还可用 `same_plan` 指定[可信脚本](#按可信脚本核对改写结果)。运行已核准的程序时去掉该项。结果 `items` 中每项有 `id` 和 `plan`。加 `--pin` 可取得与[逐份核准](#运行宿主核准的程序)一致的 `program_sha256` 和 `output_integers`。宿主先按原意核对编号和计划再批准。检查阶段也能接受选列和带等待的脚本。
 * **运行。** 同步报告用 `run --scripts`，每项增加 `jsonl` 字符串，保存 UTF-8 输入原文。可用 `program_sha256` 和 `input_sha256` 核对这份程序及原始输入。跨进程交接时，给 `--input-sha256` 传入独立批准的整个数组编码摘要，把编号、顺序和完整清单也纳入核对。两次调用用相同的整数格式。转发前[保留大整数原文](#跨语言交付大整数)。
-* **复用。** `scripts_compiled` 按本次调用中的脚本原文与字段声明组合计数。每项独立绑定参数。运行时占一个扫描槽，所有绑定和已提供的摘要都通过后才依次读行。`input_scans` 每项计一次。程序与参数相同、需要复用重复输入时，选 [`--inputs`](#从内存交付多份独立报告)。两种方式都不保存任务。
+* **复用。** `scripts_compiled` 按本次调用中的脚本原文与字段声明组合计数，包括 `same_plan` 所用的脚本。每项独立绑定参数。运行时占一个扫描槽，所有绑定和已提供的摘要都通过后才依次读行。`input_scans` 每项计一次。程序与参数相同、需要复用重复输入时，选 [`--inputs`](#从内存交付多份独立报告)。两种方式都不保存任务。
 * **范围。** 编号规则与 `--inputs` 相同，共 1–100 项，整个数组编码后最多 256 KiB。单份脚本最多 4,096 字节，单份完整报告最多 8 KiB。不读取 `@report` 或输入文件，不支持 `--top-only`。有一项失败就不输出任何结果。编译或读行出错时指出脚本编号。
 * **宿主。** Rust 提供 `mica_runtime::check_scripts(reader, integers, pin)` 和 `mica_runtime::run_scripts(reader, expected.as_ref(), integers)`，其中 `expected` 是 `Option<InputSha256>`，二者均返回 JSON 字节。在已有的 MCP 会话中，用 `mica_check` 依次核对脚本。共用一个程序且需要保存任务时用[批量提交](#提交一批任务)。
 
@@ -3650,7 +3632,7 @@ sh scripts/verify.sh source
 
 日常源码检查在构建 CLI 后，同时[核对第三方许可清单](scripts/notices.py)并首次运行 `mica --version`。两项都通过后才检查第一份脚本。设置 `MICA_TEST_SERIAL=1` 时，仍在 release 构建前核对清单，构建后单独检查版本。
 
-日常检查只加载一次[文档回归](tests/readme.py)。每个 `--next` 开始下一组 unittest 检查，保留各组结果和计时。某组失败就停止后续分组。宿主按原题顺序核对结果。每份回答使用独立的临时目录。Python 逐字节核对 30 对长短计划，Mica 复核编号、题目唯一性和每类脚本节省的字节数。另用 Python 独立答案核对 91 组输入。字节差额不能推算模型费用。
+日常检查只加载一次[文档回归](tests/readme.py)。每个 `--next` 开始下一组 unittest 检查，保留各组结果和计时。某组失败就停止后续分组。宿主按原题顺序核对结果。每份回答使用独立的临时目录。Mica 用 `same_plan` 比较 30 对长短脚本，Python 用已记录的摘要和名额独立核对计划。设置 `MICA_TEST_SERIAL=1` 时，Python 还会逐字节比较两份计划。Mica 复核编号、题目唯一性和每类脚本节省的字节数。另用 Python 独立答案核对 91 组输入。字节差额不能推算模型费用。
 
 [计划对照](tests/readme.py)用 `check --scripts`。[固定对照](examples/contrasts.py)、短写、成对答案和排名上限用 [`run --scripts`](#一次核对和运行多份脚本) 分别取结果。[答题检查器](examples/check_answer.py)核准每份练习答案后，用 `run --inputs` 一次处理它的多份样例，文档回归另选样例逐份运行对照。19 个命令示例中，每个测试内相同的选项和退出码组合首次通过独立进程，重复时复用同一个 Python 入口，输入和输出各自独立。设置 `MICA_TEST_SERIAL=1` 时，19 个示例全部使用独立命令。使用 Python 3.12 或更高版本时，可在日常命令前设置 `MICA_TEST_DURATIONS=1`，让 `unittest` 逐项列出每组用时。
 

@@ -1,6 +1,6 @@
 //! Local rule change. All sources and rules are fixed and owned by the host.
 use anyhow::{ensure, Context, Result};
-use mica_runtime::{FieldType, JsonIntegers, Program};
+use mica_runtime::{FieldType, Program, Template};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{collections::BTreeMap, hint::black_box, time::Instant};
@@ -49,65 +49,41 @@ fn from_report(program: &Program, data: &[u8]) -> Result<u64> {
 
 type Count = fn(&Program, &[u8]) -> Result<u64>;
 
-// Validate the candidate on this input before installing it. An error is
-// returned to the caller. The previous program is still available for reuse.
-fn apply(
-    active: &mut Option<Program>,
-    change: Option<(&str, i64)>,
-    data: &[u8],
-    count: Count,
-) -> Result<u64> {
-    let Some((source, minimum)) = change else {
-        return count(active.as_ref().context("no rule installed")?, data);
-    };
-    let candidate = Program::compile_for(source, |name| match name {
-        "extension" | "path" => Some(FieldType::Text),
-        "bytes" => Some(FieldType::Int),
-        _ => None,
-    })?;
-    let spec = candidate.report_spec().context("expected a JSONL report")?;
-    ensure!(spec.require_sum.is_none(), "no sum range approved");
-    let conditions = spec.conditions;
-    ensure!(
-        conditions.input_integers == JsonIntegers::Numbers,
-        "expected JSON numbers"
-    );
-    ensure!(!conditions.input_counted, "expected plain JSONL");
-    ensure!(
-        conditions.require_selection.is_none(),
-        "no selection digest approved"
-    );
-    ensure!(
-        conditions.require_unique.is_empty(),
-        "no identity constraint approved"
-    );
-    ensure!(
-        conditions.require_rows.is_empty(),
-        "no required rows approved"
-    );
-    ensure!(
-        conditions.require_ranges.is_empty(),
-        "no input ranges approved"
-    );
-    ensure!(
-        conditions.equals_int.is_empty(),
-        "no integer equality approved"
-    );
-    ensure!(
-        conditions.above.is_empty() && conditions.compare_int.is_empty(),
-        "no additional integer comparisons approved"
-    );
-    ensure!(
-        conditions.equals == BTreeMap::from([("extension", "js")]),
-        "expected only the js extension"
-    );
-    ensure!(
-        conditions.at_least == BTreeMap::from([("bytes", minimum)]),
-        "expected a single .bytes minimum of {minimum}"
-    );
-    let hits = count(&candidate, data)?;
-    *active = Some(candidate);
-    Ok(hits)
+struct Rules {
+    policy: Template,
+    active: Option<Program>,
+}
+
+impl Rules {
+    fn new() -> Result<Self> {
+        let policy = Template::compile(
+            "jsonl.at_least(.bytes,$minimum:int)\njsonl.count_value(.extension,\"js\")",
+        )?;
+        Ok(Self {
+            policy,
+            active: None,
+        })
+    }
+
+    // Validate the candidate on this input before installing it. An error is
+    // returned to the caller. The previous program is still available for reuse.
+    fn apply(&mut self, change: Option<(&str, i64)>, data: &[u8], count: Count) -> Result<u64> {
+        let Some((source, minimum)) = change else {
+            return count(self.active.as_ref().context("no rule installed")?, data);
+        };
+        let candidate = Program::compile_for(source, |name| match name {
+            "extension" | "path" => Some(FieldType::Text),
+            "bytes" => Some(FieldType::Int),
+            _ => None,
+        })?;
+        // Bind the host's minimum independently. A candidate can change
+        // spelling, but may not add a condition that fails only on later data.
+        let approved = self.policy.bind(&[&format!("minimum={minimum}")])?;
+        candidate.require_same_plan(&approved)?;
+        let hits = count(&candidate, data)?;
+        self.active = Some(candidate);
+        Ok(hits)
+    }
 }
 
 fn matched(program: &Program, data: &[u8]) -> Result<u64> {
@@ -131,7 +107,7 @@ fn main() -> Result<()> {
     for turn in 0..4 {
         for (name, read) in modes {
             for decoded in [turn % 2 == 0, turn % 2 != 0] {
-                let mut active = None;
+                let mut rules = Rules::new()?;
                 let mut times = Vec::new();
                 for (raw, records, limit, change, expected) in cases {
                     let (raw, records, limit, change) = black_box((raw, records, limit, change));
@@ -147,10 +123,8 @@ fn main() -> Result<()> {
                             }
                             n
                         }
-                        (Some(count), false) => apply(&mut active, change, raw, count)?,
-                        (Some(count), true) => {
-                            apply(&mut active, change, &encode(records)?, count)?
-                        }
+                        (Some(count), false) => rules.apply(change, raw, count)?,
+                        (Some(count), true) => rules.apply(change, &encode(records)?, count)?,
                     };
                     let outcome = black_box(decide(hits));
                     let ns = start.elapsed().as_nanos();
@@ -176,20 +150,26 @@ fn main() -> Result<()> {
 
 #[test]
 fn rejected_change_keeps_previous_rule() -> Result<()> {
-    let mut active = None;
-    assert_eq!(
-        apply(&mut active, Some((DEFAULT, 8192)), GROWN, matched)?,
-        1
-    );
+    let mut rules = Rules::new()?;
+    assert_eq!(rules.apply(Some((DEFAULT, 8192)), GROWN, matched)?, 1);
     let wrong = LOWER.replace(".bytes", ".byte");
-    let error = apply(&mut active, Some((&wrong, 2048)), GROWN, matched).unwrap_err();
+    let error = rules
+        .apply(Some((&wrong, 2048)), GROWN, matched)
+        .unwrap_err();
     assert_eq!(error.to_string(), "line 1, argument 1: unknown field .byte");
-    assert_eq!(apply(&mut active, None, GROWN, matched)?, 1);
+    assert_eq!(rules.apply(None, GROWN, matched)?, 1);
     let wrong_target = DEFAULT.replace(".extension", ".path");
     let candidate = Program::compile(&wrong_target)?;
     assert_eq!(candidate.matched(BUILD)?, 0);
     assert_eq!(candidate.matched(GROWN)?, 0);
+    // An extra postcondition passes today's empty result and fails only
+    // when tomorrow's build actually needs a review.
+    let capped = format!("{DEFAULT}\njsonl.require_range(.groups,0,0)");
+    let candidate = Program::compile(&capped)?;
+    assert_eq!(candidate.matched(BUILD)?, 0);
+    assert!(candidate.matched(GROWN).is_err());
     for change in [
+        capped,
         wrong_target,
         DEFAULT.replace("at_least", "equals"),
         DEFAULT.replace("at_least", "above"),
@@ -202,13 +182,15 @@ fn rejected_change_keeps_previous_rule() -> Result<()> {
         format!("jsonl.equals(.path, \"vendor.js\")\n{DEFAULT}"),
         LOWER.to_owned(),
     ] {
-        assert!(apply(&mut active, Some((&change, 8192)), BUILD, matched).is_err());
-        assert_eq!(decide(apply(&mut active, None, GROWN, matched)?), "review");
+        assert!(rules.apply(Some((&change, 8192)), BUILD, matched).is_err());
+        assert_eq!(decide(rules.apply(None, GROWN, matched)?), "review");
     }
     let incomplete = br#"{"extension":"js"}"#;
-    assert!(apply(&mut active, Some((LOWER, 2048)), incomplete, matched).is_err());
-    assert_eq!(apply(&mut active, None, GROWN, matched)?, 1);
-    assert_eq!(apply(&mut active, Some((LOWER, 2048)), GROWN, matched)?, 2);
-    assert_eq!(apply(&mut active, None, BUILD, matched)?, 2);
+    assert!(rules
+        .apply(Some((LOWER, 2048)), incomplete, matched)
+        .is_err());
+    assert_eq!(rules.apply(None, GROWN, matched)?, 1);
+    assert_eq!(rules.apply(Some((LOWER, 2048)), GROWN, matched)?, 2);
+    assert_eq!(rules.apply(None, BUILD, matched)?, 2);
     Ok(())
 }

@@ -1,7 +1,7 @@
 //! A host may identify exactly the program it inspected, independently of
 //! which input or job it approves. Nothing here opens an input or grants work.
 use crate::plan;
-use anyhow::{bail, ensure, Result};
+use anyhow::{bail, ensure, Context, Result};
 use mica_runtime::{ExpectedRequest, JsonIntegers, PartialList, RequestPlan};
 use serde::Serialize;
 use std::sync::Arc;
@@ -43,6 +43,20 @@ pub fn describe<'a>(
         requests,
         binding,
     })
+}
+
+pub fn check_reference(
+    local: &plan::Local,
+    same_plan: Option<&str>,
+    fields: Option<&str>,
+) -> Result<()> {
+    if let Some(source) = same_plan {
+        let approved = plan::prepare(source, fields)
+            .and_then(|p| p.finish(&plan::Arguments::new()))
+            .context("invalid same_plan script")?;
+        local.require_same_plan(&approved)?;
+    }
+    Ok(())
 }
 
 pub fn compile(
@@ -139,6 +153,13 @@ pub enum Preflight {
     Pinned(String, Box<ReportProgram>, Option<Box<MergePin>>),
 }
 
+#[derive(Clone, Copy, Default)]
+pub struct CheckOptions<'a> {
+    pub pin: bool,
+    pub requests: Option<&'a str>,
+    pub same_plan: Option<&'a str>,
+}
+
 impl Preflight {
     // Publish only after the full reply has been encoded.
     pub fn encode_pin(
@@ -225,25 +246,28 @@ impl Preflight {
         fields: Option<&str>,
         args: &plan::Arguments<'_>,
         output: JsonIntegers,
-        pin: bool,
-        requests: Option<&str>,
+        options: CheckOptions<'_>,
     ) -> Result<String> {
         *self = Self::Empty;
+        let CheckOptions {
+            pin,
+            requests,
+            same_plan,
+        } = options;
         ensure!(pin || requests.is_none(), "requests require pin");
         let template = plan::prepare(source, fields)?;
         if pin {
-            let (encoded, state) = Self::encode_pin(
-                source,
-                args,
-                template.finish(args)?,
-                output,
-                requests,
-                |description| description.output_integers.encode(description),
-            )?;
+            let local = template.finish(args)?;
+            check_reference(&local, same_plan, fields)?;
+            let (encoded, state) =
+                Self::encode_pin(source, args, local, output, requests, |description| {
+                    description.output_integers.encode(description)
+                })?;
             *self = state;
             return Ok(encoded);
         }
         let local = template.bind(args)?;
+        check_reference(&local, same_plan, fields)?;
         let encoded = local.output_integers(output).encode(&local)?;
         if matches!(local, plan::Local::Report(_)) {
             *self = Self::Template(source.to_owned(), Box::new(template));
@@ -416,6 +440,10 @@ return report(run,u,a,"quote_wide")"#;
         let result: serde_json::Value = serde_json::from_slice(&local.run(row.as_slice())?)?;
         assert_eq!(result["top"][0]["sum"], "9007199254740993");
         let mut slot = Preflight::default();
+        let options = CheckOptions {
+            pin: true,
+            ..Default::default()
+        };
         let reversed = [values[1], values[0]];
         let args = plan::arguments(&reversed)?;
         let checked: serde_json::Value = serde_json::from_str(&slot.check(
@@ -423,8 +451,7 @@ return report(run,u,a,"quote_wide")"#;
             Some(".bytes: int, .extension: text"),
             &args,
             mode,
-            true,
-            None,
+            options,
         )?)?;
         assert_eq!(checked["program_sha256"], id);
         assert_eq!(checked["plan"]["at_least"]["value"], "9007199254740993");
@@ -438,7 +465,7 @@ return report(run,u,a,"quote_wide")"#;
         // An ordinary call can bind new values but cannot alter the pinned rule.
         assert_ne!(slot.compile(source, &near)?.plan, slot.pinned(&id)?.0.plan);
         assert!(slot
-            .check(source, None, &plan::Arguments::new(), mode, true, None)
+            .check(source, None, &plan::Arguments::new(), mode, options)
             .is_err());
         assert!(slot.pinned(&id).is_err());
         Ok(())
@@ -448,22 +475,22 @@ return report(run,u,a,"quote_wide")"#;
     fn reuse_only_the_last_checked_source() -> Result<()> {
         let source = include_str!("../examples/size.mica");
         let fields = Some(".extension: text, .bytes: int");
+        let options = CheckOptions::default();
         let mut slot = Preflight::default();
         let empty = plan::Arguments::new();
-        slot.check(source, fields, &empty, JsonIntegers::Numbers, false, None)?;
+        slot.check(source, fields, &empty, JsonIntegers::Numbers, options)?;
         assert!(slot.matching(source).is_some());
         assert!(slot.matching(source).is_none());
-        slot.check(source, fields, &empty, JsonIntegers::Numbers, false, None)?;
+        slot.check(source, fields, &empty, JsonIntegers::Numbers, options)?;
         assert!(slot.matching(&format!("{source}\n")).is_none());
-        slot.check(source, fields, &empty, JsonIntegers::Numbers, false, None)?;
+        slot.check(source, fields, &empty, JsonIntegers::Numbers, options)?;
         assert!(slot
             .check(
                 source,
                 Some(".extension: text"),
                 &empty,
                 JsonIntegers::Numbers,
-                false,
-                None,
+                options,
             )
             .is_err());
         assert!(slot.matching(source).is_none());

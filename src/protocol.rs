@@ -2,7 +2,7 @@
 //! No hosts, credentials or outgoing requests are configured by a script.
 use crate::{
     plan,
-    program::{Approval, Preflight},
+    program::{Approval, CheckOptions, Preflight},
     slots,
     store::{Job, Store, Submission},
     FromPartials, FromSelect, Upstream,
@@ -39,7 +39,7 @@ impl Tool {
 const TOOLS: &[Tool] = &[
     Tool {
         name: "mica_submit",
-        description: "Summarize approved JSONL. Use a new ID per job.",
+        description: "Summarize approved JSONL. New ID per job.",
         required: &["id", "input"],
         optional: &[
             "script",
@@ -93,6 +93,7 @@ const TOOLS: &[Tool] = &[
         required: &["script"],
         optional: &[
             "fields",
+            "same_plan",
             "args",
             "from_select",
             "from_partials",
@@ -125,7 +126,7 @@ fn property(key: &str) -> Value {
             // Both locations use the same job objects in mica_check. Keep
             // the reference local to this one tool's input schema.
             return json!({
-                "type":"object","description":"Complete quote_wide group_by for totals. With pin and requests, merge pins both programs. Pass each source and final request.",
+                "type":"object","description":"Full quote_wide group_by for totals. With pin and requests, merge pins both programs. Pass all request IDs.",
                 "required":["script"],"additionalProperties":false,
                 "properties":{"script":{"type":"string"},"args":{"type":"array","items":{"type":"string"}},
                   "merge":{"type":"object","required":["id"],"additionalProperties":false,
@@ -147,7 +148,7 @@ fn property(key: &str) -> Value {
         "args" => {
             return json!({
                 "type":"array","items":{"type":"string"},
-                "description":"name=value, name@sha256=value or name@report=id:request."
+                "description":"k=v, k@sha256=v or k@report=id:request."
             })
         }
         "jobs" => {
@@ -198,8 +199,9 @@ fn property(key: &str) -> Value {
             return json!({"type":"string","pattern":"^[0-9A-Fa-f]{64}$",
                 "description":"Approved bytes."})
         }
-        "script" => "Mica source. Default waits on top 5 failure signatures.",
-        "fields" => "JSONL fields, e.g. .k: text, .n: int",
+        "script" => "Default waits on the top 5 failure signatures.",
+        "fields" => "JSONL fields like .k:text,.n:int",
+        "same_plan" => "Match a trusted script. No parameters or upstream.",
         "request" => return json!({"type":"string","pattern":"^[0-9a-f]{64}$"}),
         "receipt_only" => {
             return json!({"type":"boolean","default":false,
@@ -324,6 +326,7 @@ fn invoke(
         "mica_check" => {
             let source = arg("script")?;
             let fields = args["fields"].as_str();
+            let same_plan = args["same_plan"].as_str();
             let pin = args["pin"].as_bool().unwrap_or(false);
             let jobs = map.get("requests").map(Value::to_string);
             let from = match (map.get("from_select"), map.get("from_partials")) {
@@ -333,6 +336,7 @@ fn invoke(
                 (None, None) => None,
             };
             if let Some(from) = from {
+                ensure!(same_plan.is_none(), "same_plan needs a single script");
                 let (encoded, state) = from.check(
                     source,
                     fields,
@@ -349,8 +353,11 @@ fn invoke(
                 fields,
                 &bindings,
                 store.integers,
-                pin,
-                jobs.as_deref(),
+                CheckOptions {
+                    pin,
+                    requests: jobs.as_deref(),
+                    same_plan,
+                },
             );
         }
         "mica_submit" | "mica_batch" => {

@@ -72,15 +72,14 @@ class Walkthrough(unittest.TestCase):
                     json.loads(line)
 
     def test_report_spec_in_guides(self):
-        # Compare the approval literal with the host that Rust type-checks.
-        def approval(name):
-            match = re.search(r"let approved = ReportSpec \{.*?\n\s*\};", read(name), re.S)
-            self.assertIsNotNone(match, name)
-            return re.sub(r"\s+|mica::", "", match[0])
-
-        expected = approval("examples/field_check.rs")
+        # Keep the trusted rule and the actual approval call in both guides.
+        host = read("examples/field_check.rs")
+        rule = re.search(r"^const TOOLS: .*;$", host, re.M)[0]
+        check = "program.require_same_plan(&approved)?;"
+        self.assertIn(check, host)
         for name in GUIDES:
-            self.assertEqual(approval(name), expected, name)
+            self.assertIn(rule, read(name), name)
+            self.assertIn(check, read(name), name)
 
     def test_quickstart(self):
         for name in HOMES:
@@ -649,28 +648,43 @@ class Walkthrough(unittest.TestCase):
         self.assertEqual([task for _, task, _, _ in work], [r["id"] for r in recorded])
         self.assertEqual(len(work), 30)
 
-        # Keep both variants and the order of their fields. The fixed plans
-        # have only text, integers and booleans, so verify the wire round trip
-        # before comparing the nested plan bytes.
+        # The fixed reports also record each rule's filters, key and measure.
+        # Recover the numeric limit from the trusted long script, since these
+        # summaries predate explicit limits. A named key always has one slot.
+        references = json.loads(read("evidence/tasks.json"))["results"]
+        expected_plans = []
+        for (_, task, full, _), reference in zip(work, references, strict=True):
+            self.assertEqual((task, full), (reference["id"], reference["script"]))
+            plan = {k:v for k, v in reference["summary"].items() if k not in reference["expected"]}
+            limit = 1 if "only_key" in plan else int(re.search(r"_by\([^\n]+, (\d+)\)", full)[1])
+            expected_plans.append(dict(plan, limit=limit, wait=False))
+
         def encode(value):
             return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()
 
-        jobs = [dict(id=f"{task}.{kind}", script=script)
-                for _, task, full, short in work for kind, script in [("long",full),("short",short)]]
+        separate = os.environ.get("MICA_TEST_SERIAL") == "1"
+        if separate:
+            jobs = [dict(id=f"{task}.{kind}", script=script)
+                    for _, task, full, short in work for kind, script in [("long",full),("short",short)]]
+        else:
+            jobs = [dict(id=f"{task}.short", script=short, same_plan=full) for _, task, full, short in work]
         wire = sp.check_output([BIN, "check", "--scripts"], input=encode(jobs))
         result = json.loads(wire)
         self.assertEqual(wire, encode(result) + b"\n")
-        self.assertEqual(result["scripts_compiled"], len({job["script"] for job in jobs}))
+        self.assertEqual(result["scripts_compiled"], len({s for _, _, f, q in work for s in (f, q)}))
         self.assertEqual([r["id"] for r in result["items"]], [job["id"] for job in jobs])
         plans = [encode(r["plan"]) for r in result["items"]]
+        if separate:
+            self.assertEqual(plans[::2], plans[1::2])
+            plans = plans[1::2]
         rows = []
-        for (seq, task, full, short), expected, actual in zip(work, plans[::2], plans[1::2], strict=True):
+        for (seq, task, full, short), plan, actual in zip(work, expected_plans, plans, strict=True):
+            expected = json.dumps(plan, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
             self.assertEqual(actual, expected, task)
             rows.append(dict(seq=seq, task=task, suite=task.partition("-")[0],
                              mismatch=int(expected != actual), saved=len(full.encode())-len(short.encode())))
 
-        # Check our own regression log with Mica. Keep the independent byte
-        # comparisons above and compute expected totals from checked-in evidence.
+        # Check our own regression log with Mica after the independent comparison.
         audit = """jsonl.require_unique(.task:text)
 jsonl.require_range(.seq,1,30,"complete")
 jsonl.require_range(.mismatch,0,0)

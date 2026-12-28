@@ -492,6 +492,19 @@ impl Program {
             .unwrap_or_else(|| self.local.output_integers(requested))
     }
 
+    /// Require the same bound plan and output pin as a trusted program.
+    /// This compares the compiled operations, including their checks and
+    /// integer conventions. It ignores source spelling and parameter names.
+    /// Approve the reference independently. Check input identity separately.
+    pub fn require_same_plan(&self, approved: &Self) -> Result<()> {
+        self.local.require_same_plan(&approved.local)?;
+        ensure!(
+            self.pinned_output == approved.pinned_output,
+            "plan differs from approved script at pinned integer format"
+        );
+        Ok(())
+    }
+
     /// Inspect a projection before letting it send any rows to another program.
     pub fn selection_spec(&self) -> Option<SelectionSpec<'_>> {
         let plan::Local::Rows(rows) = &self.local else {
@@ -1472,6 +1485,81 @@ return report(run, g,
         assert!(sum.run_with_integers(&overflow[..], format).is_err());
         let missing = b"{\"label\":\"a\",\"id\":9007199254740993}\n{\"label\":\"b\"}\n";
         assert!(select.run_with_integers(&missing[..], format).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn approve_bound_plans_before_input() -> Result<()> {
+        use JsonIntegers::{Numbers, QuoteWide};
+        let original = include_str!("../examples/size.mica");
+        let short = include_str!("../examples/size-short.mica");
+        let proposed = short.replace("1024", "$n:int");
+        let template = Template::compile(&proposed)?;
+        let approved = Program::compile(original)?;
+        template.bind(&["n=1024"])?.require_same_plan(&approved)?;
+        let changed = template.bind(&["n=1025"])?;
+        let error = changed
+            .require_same_plan(&approved)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("at_least") && !error.contains("1025"));
+        // Today's results agree even with a wider cutoff.
+        let four = Program::compile(&short.replace("3)", "4)"))?;
+        let data = include_bytes!("../examples/files.jsonl").as_slice();
+        assert_eq!(four.run(data)?, approved.run(data)?);
+        assert!(four.require_same_plan(&approved).is_err());
+        let (fixed, id) = Program::compile_with_digest(original, &[], Numbers)?;
+        let (other, next) = Program::compile_with_digest(&proposed, &["n=1024"], Numbers)?;
+        fixed.require_same_plan(&other)?;
+        assert_ne!(id, next);
+        let (quoted, _) = Program::compile_with_digest(short, &[], QuoteWide)?;
+        assert!(fixed.require_same_plan(&quoted).is_err());
+        assert!(approved.require_same_plan(&fixed).is_err());
+        let select = Program::compile("jsonl.select(.id:int,.name:text)")?;
+        for altered in [
+            "jsonl.select(.name:text,.id:int)",
+            "jsonl.select(.id:text,.name:text)",
+            "jsonl.select(.id:int,.name:text,\"counted\")",
+            "jsonl.count_by(.name,1)",
+        ] {
+            assert!(Program::compile(altered)?
+                .require_same_plan(&select)
+                .is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn compare_script_plans_with_independent_bindings() -> Result<()> {
+        use serde_json::{json, Value};
+        let template = "jsonl.equals(.account,$id:int)\njsonl.count_by(.tool,1)";
+        let approved = template.replace("$id:int", "9007199254740993");
+        let item = json!({"id":"first","script":template,"args":["id=9007199254740993"],"same_plan":approved});
+        let mut jobs = json!([item, item]);
+        jobs[1]["id"] = json!("second");
+        let check =
+            |v: &Value| check_scripts(v.to_string().as_bytes(), JsonIntegers::Numbers, true);
+        let result: Value = serde_json::from_slice(&check(&jobs)?)?;
+        assert_eq!(result["scripts_compiled"], 2);
+        assert_eq!(result["items"][0]["plan"], result["items"][1]["plan"]);
+        jobs[1]["args"] = json!(["id=9007199254740992"]);
+        let error = format!("{:#}", check(&jobs).unwrap_err());
+        assert!(
+            error.contains("script second: plan differs") && !error.contains("900719925474099")
+        );
+        for invalid in [json!(null), json!(template), json!(""), json!(123)] {
+            jobs[1]["same_plan"] = invalid;
+            assert!(check(&jobs).is_err());
+        }
+        let mut execution = item;
+        execution["jsonl"] = json!(r#"{"account":1,"tool":"test"}"#);
+        let err = run_scripts(
+            json!([execution]).to_string().as_bytes(),
+            None,
+            JsonIntegers::Numbers,
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("same_plan is for check only"));
         Ok(())
     }
 

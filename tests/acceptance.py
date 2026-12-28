@@ -454,6 +454,58 @@ class Acceptance(unittest.TestCase):
         self.assertEqual(self.cli("show", "legacy")["request"], original["request"])
         self.assertEqual(self.cli("run", "--parts", manifest, "-e", "jsonl.sum_by(.tool, .units, 1)")["rows"], 8)
 
+    def test_same_plan_before_pin(self):
+        from hashlib import sha256
+
+        original = (ROOT / "examples/size.mica").read_text()
+        short = (ROOT / "examples/size-short.mica").read_text()
+        candidate = short.replace("1024", "$minimum:int")
+        fields = ".extension:text,.path:text,.bytes:int"
+        cli = ["check", "-e", candidate, "--fields", fields, "--pin", "--arg", "minimum=1024"]
+        checked = self.cli(*cli, "--same-plan", original)
+        self.assertEqual(checked, self.cli(*cli))
+        self.assertNotEqual(checked["program_sha256"], self.cli("check", "-e", original, "--pin")["program_sha256"])
+        for bad, hint in [(original.replace(".extension", ".path"), "sum_by"),
+                          (original.replace("1024", "1025"), "at_least"),
+                          (original.replace("3)", "4)"), "limit"),
+                          (candidate, "invalid same_plan"),
+                          (original.replace(".bytes", ".unknown"), "invalid same_plan")]:
+            self.assertIn(hint, self.cli(*cli, "--same-plan", bad, code=1)["error"])
+        conflict = sp.run([*self.args, *cli, "--same-plan", original, "--from-select",
+                           ROOT / "examples/size.mica"], capture_output=True)
+        self.assertEqual((conflict.returncode, conflict.stdout), (2, b""))
+        raw = (ROOT / "examples/files.jsonl").read_bytes()
+        job = dict(id="approved", input="files.jsonl", input_sha256=sha256(raw).hexdigest())
+        opts = dict(script=candidate, fields=fields, pin=True, args=["minimum=1024"], requests=[job])
+        host = MCP(self.args)
+        self.addCleanup(host.close)
+        # A binary64 client can mistake two different minimums for the same rule.
+        wide = [short.replace("1024", str(n)) for n in (2**53, 2**53 + 1)]
+        wire = [json.dumps(host.tool("check", script=s)).encode() for s in wide]
+        self.assertNotEqual(*wire)
+        self.assertEqual(*(through_binary64(plan) for plan in wire))
+        with self.assertRaisesRegex(ValueError, "plan differs.*at_least"):
+            host.tool("check", script=wide[0], same_plan=wide[1], pin=True)
+        pin = host.tool("check", **opts, same_plan=original)
+        self.assertEqual(pin["program_sha256"], checked["program_sha256"])
+        # A failed comparison must clear even a previously usable pin.
+        with self.assertRaisesRegex(ValueError, "plan differs.*limit"):
+            host.tool("check", **opts, same_plan=original.replace("3)", "4)"))
+        submit = dict(job, request=pin["requests"][0]["request"], program_sha256=pin["program_sha256"])
+        with self.assertRaisesRegex(ValueError, "no matching pinned report"):
+            host.tool("submit", **submit)
+        for bad in [dict(same_plan=None), dict(same_plan=original, from_select=dict(script=short))]:
+            with self.assertRaises(ValueError):
+                host.tool("check", **opts, **bad)
+        with self.assertRaisesRegex(ValueError, "wait"):
+            host.tool("check", script=short+"await llm.analyze()", same_plan=short)
+        self.assertEqual(host.tool("check", **opts, same_plan=original), pin)
+        (self.inputs / job["input"]).write_bytes(raw)
+        self.assertEqual(host.tool("submit", **submit)["state"], "done")
+        host.close()
+        saved = self.cli("show", job["id"], "--request", submit["request"])
+        self.assertEqual(saved["summary"]["top"][0], dict(key="map", sum=8192))
+
     def test_script_list_handoff(self):
         from hashlib import sha256
         from report_session import read_report
@@ -7911,7 +7963,7 @@ await llm.analyze()"""
             "mica_cancel": (["id", "request"], []),
             "mica_status": ([], []),
             "mica_batch": (["jobs"], ["script", "ttl_seconds", "workers", "args", "program_sha256"]),
-            "mica_check": (["script"], ["fields", "args", "from_select", "from_partials", "pin", "requests"]),
+            "mica_check": (["script"], ["fields", "same_plan", "args", "from_select", "from_partials", "pin", "requests"]),
         }
         self.assertEqual([t["name"] for t in listing], list(expected))
         for tool in listing:

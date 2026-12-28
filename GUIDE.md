@@ -1682,7 +1682,7 @@ let decision = match rule.matched(&input[..])? {
 
 The [Rust host](examples/decision.rs) clears the [original build](examples/files.jsonl), reuses the rule on a [larger app.js](examples/files-grown.jsonl) and requests review. Lower the limit to 2 KiB on that same build and vendor.js qualifies too. The host suggests a split. It installs a new rule only after a successful run. A bad field returns an error and leaves the last rule available.
 
-**Can you replace a rule if both versions return zero?** On the first build, changing `.extension` to `.path` also gives zero. Both fields are text. On the second build the changed rule still gives zero, so the host would clear a file that needs review. The host supplied the script above. For a proposed replacement, check which rows contribute to `matched` before running it.
+**Can you replace a rule if both versions return zero?** On the first build, changing `.extension` to `.path` also gives zero. Both fields are text. On the second build the changed rule still gives zero, so the host would clear a file that needs review. The host checks the [whole plan](#check-a-rewrite-against-a-trusted-script) before installing a replacement. For a policy on matching rows alone, inspect `matched` conditions separately.
 
 ```rust
 use std::collections::BTreeMap;
@@ -1728,57 +1728,18 @@ python3 examples/decision.py
 
 Keep calls with positive units, total those units by tool and review the top three. Five calls in the [log](examples/usage.jsonl) qualify across four tools. Summing `.units` picks `build`, `lint` and `test`. Summing `.duration_ms` instead passes the same filter and type checks, but `format, lint` takes the place of `test` on the list.
 
-The [review host](examples/field_check.rs) specifies the required report independently. It checks a proposed script with `Program::report_spec` before opening the input and runs the same compiled program on acceptance.
+The [review host](examples/field_check.rs) keeps a trusted rule. It can compile that rule once and compare proposals before opening any input. On success, run the exact candidate that passed.
 
 ```rust
-use mica::{GroupLimit, MatchConditions, Metric, ReportSpec};
-use std::collections::BTreeMap;
+use mica::Program;
 
-let approved = ReportSpec {
-    output_integers: mica::JsonIntegers::Numbers,
-    conditions: MatchConditions {
-        input_integers: mica::JsonIntegers::Numbers,
-        input_counted: false,
-        require_selection: None,
-        inventory_sha256: None,
-        require_unique: BTreeMap::new(),
-        require_rows: &[],
-        require_ranges: &[],
-        equals_int: BTreeMap::new(),
-        equals: BTreeMap::new(),
-        at_least: BTreeMap::from([("units", 1)]),
-        above: BTreeMap::new(),
-        compare_int: &[],
-    },
-    group_by: vec!["tool"],
-    group_types: vec![mica::FieldType::Text],
-    metric: Metric::Sum("units"),
-    require_sum: None,
-    require_groups: None,
-    group_keys_sha256: None,
-    change_keys_sha256: None,
-    require_top: &[],
-    require_pairs: BTreeMap::new(),
-    pair_before_filter: false,
-    per_group: &[],
-    min_growth_rate: None,
-    min_prior_count: None,
-    min_excess: None,
-    min_headroom: None,
-    min_count_share: None,
-    min_sum_share: None,
-    max_count_share: None,
-    max_sum_share: None,
-    max_count: None,
-    max_sum: None,
-    max_mean: None,
-    min_total: None,
-    limit: GroupLimit::Top(3),
-};
-if candidate.report_spec() != Some(approved) {
-    return Err("unexpected tool ranking".into());
-}
+const TOOLS: &str = "jsonl.at_least(.units, 1)\njsonl.sum_by(.tool, .units, 3)";
+let approved = Program::compile(TOOLS)?;
+let program = Program::compile(source)?;
+program.require_same_plan(&approved)?;
 ```
+
+For policies that allow several plans, compare against each permitted plan or inspect the individual fields with `Program::report_spec()`.
 
 Rust's `ReportSpec.group_by` and `group_types` list field names and types in script order, even for one field. Check both lists. Reordering [grouping fields](#group-by-multiple-fields) changes both the delivered key and the tie order.
 
@@ -1970,6 +1931,27 @@ For example, the [review rule](examples/paid-check.mica) uses `.stage` as text o
 
 Run `cargo run --locked --example field_check` for a [host that checks a proposed rule](examples/field_check.rs). A sample at exactly 50 ms catches a cutoff of 51. Lowering the cutoff to 40 or counting any tool with `jsonl.count_by(.tool, 1)` passes both original samples. On the [original log](examples/usage.jsonl) the correct rule matches zero calls. Those changes match one and two calls respectively. The host checks `match_conditions()` and rejects both proposals before opening the log. A missing field in the log suspends the decision.
 
+### Check a rewrite against a trusted script
+
+A build rule asks for review when a JavaScript file reaches 8 KiB. Append `jsonl.require_range(.groups,0,0)` and the [original build](examples/files.jsonl) still has zero matches. On the [next build](examples/files-grown.jsonl) the extra requirement stops the very review the host needs. A similar cap on `top(.count)` passes the zero and one-call checks in the [paid-call example](examples/field_check.rs) and fails on two calls.
+
+If the host already has a working rule, it can run it directly. To check a rewrite, have the host supply the approved Mica source independently. Here the [long form](examples/size.mica) fixes the minimum, group, value column and cutoff. Only the candidate receives `min`.
+
+```sh
+./target/release/mica check --pin --same-plan "$(cat examples/size.mica)" \
+  --fields '.extension:text,.path:text,.bytes:int' --arg min=1024 -e '
+jsonl.at_least(.bytes, $min:int)
+jsonl.sum_by(.extension, .bytes, 3)'
+```
+
+Changing `.extension` to `.path` passes the field check. The plan check reports `sum_by`. Changing 1024 to 1025 reports `at_least`. No pin or predicted requests are returned on failure.
+
+This comparison runs before JSON encoding. A JavaScript host reading the default numeric plans can mistake a minimum of 9007199254740993 for 9007199254740992 and approve the wrong rule. Use [`quote_wide`](#passing-large-integers-between-languages) when inspecting such values in JavaScript.
+
+* The compiler compares bound operations, including exact integers, key order, filters, limits, declared encodings and waits. Names of local variables, comments and equivalent short forms can differ. Different plans can agree on all your examples. Even equivalent ways to compute a result may compile to different plans.
+* `--same-plan` takes source text up to 4,096 bytes, with no parameters. Both scripts use the same field declaration. For `check --scripts` and MCP `mica_check` use the string `same_plan`. Check one stage at a time. An upstream handoff needs its own checks. A candidate using `@report` can still read a saved summary.
+* Use [`--pin`](#run-the-exact-program-the-host-checked) and check the effective `output_integers`. The digest still binds the candidate source and its arguments. Verify input identity separately. Rust's `Program::require_same_plan` also compares the two output pins, including whether a format was pinned.
+
 ### Run the exact program the host checked
 
 The [inventory rule](examples/size-short.mica) groups four files by extension. Change `.extension` to `.path` after approval and the same four files still match, but the host loses the 6,144-byte `js` group. Checking the input bytes alone would miss this edit. The following host uses jq to compare the complete plan with its own rule before saving the program digest.
@@ -2037,7 +2019,7 @@ The response contains the upstream `from_select` plan, its `output_integers` for
 {"from_select":{"script":"jsonl.at_least(.duration_ms, $n)\njsonl.select(.tool: text, .duration_ms: int)","args":["n=50"],"quote_wide_ints":false},"script":"jsonl.sum_by(.tool, .duration_ms, $n)","args":["n=1"]}
 ```
 
-Inspect both plans. A sender that filters out refunds before sending `.tool` and `.units` passes type checking but changes the net for `build` from 8 to 10. The [Rust host example](examples/field_check.rs) uses `Program::selection_spec()` to reject extra predicates and unapproved columns. Use `Program::compile_after(source, &sender, format)` or `Template::compile_after` to check the consumer against a compiled sender.
+Inspect both plans. A sender that filters out refunds before sending `.tool` and `.units` passes type checking but changes the net for `build` from 8 to 10. The [Rust host example](examples/field_check.rs) uses `Program::require_same_plan` to reject extra predicates and unapproved columns. Use `selection_spec()` to inspect individual fields. Use `Program::compile_after(source, &sender, format)` or `Template::compile_after` to check the consumer against a compiled sender.
 
 Checking leaves execution to the host. A selection or a pair of plans creates no reusable submission template. MCP can inspect a selection. Only the CLI and Rust API run it. Check the sender's exit status and handle an empty selection before passing rows on. A downstream reader rejects zero bytes. To deliver zero rows, [send a final row count](#check-the-final-row-count). If no other component needs the intermediate rows, one report can usually do the work directly.
 
@@ -2557,9 +2539,9 @@ PY
 
 The two leaders are `lint` with 9 net units and `build` with 200 ms. Use each complete `summary` for its own decision. These two reports read the same bytes independently.
 
-* **Check.** Give `check --scripts` an array of objects with unique `id` and source text in `script`. Each can include `args` (an array of `name=value` strings) and `fields` (the same text as `--fields`). Pass only these fields. Each `items` entry has an `id` and `plan`. Add `--pin` for the same `program_sha256` and `output_integers` as a single [pinned check](#run-the-exact-program-the-host-checked). Check the plan and IDs against the host's intent before approving. Scripts may include selections or waits at check time.
+* **Check.** Give `check --scripts` an array of objects with unique `id` and source text in `script`. Each can include `args` (an array of `name=value` strings) and `fields` (the same text as `--fields`). The optional `same_plan` is a [trusted script](#check-a-rewrite-against-a-trusted-script) for that entry. Omit it when running the pinned program. Each `items` entry has an `id` and `plan`. Add `--pin` for the same `program_sha256` and `output_integers` as a single [pinned check](#run-the-exact-program-the-host-checked). Check the plan and IDs against the host's intent before approving. Scripts may include selections or waits at check time.
 * **Run.** For synchronous reports, add the original UTF-8 input as a `jsonl` string per entry. Optional `program_sha256` and `input_sha256` check that entry's binding and raw input. To protect the IDs, order and complete set of entries across a handoff, pass `--input-sha256` with the independently approved digest of the entire encoded array. Use the same integer mode for both calls. Preserve large integers as [original text](#passing-large-integers-between-languages) before forwarding.
-* **Reuse.** `scripts_compiled` counts distinct pairs of script text and field declaration within this call. Mica binds arguments separately, checks all bindings and supplied digests before scanning any rows, then runs in order with one scan slot. `input_scans` counts one scan per entry. For a single bound rule use [`--inputs`](#separate-reports-from-memory) to reuse identical inputs. Neither mode creates stored jobs.
+* **Reuse.** `scripts_compiled` counts distinct pairs of script text and field declaration within this call, including `same_plan` references. Mica binds arguments separately, checks all bindings and supplied digests before scanning any rows, then runs in order with one scan slot. `input_scans` counts one scan per entry. For a single bound rule use [`--inputs`](#separate-reports-from-memory) to reuse identical inputs. Neither mode creates stored jobs.
 * **Limits.** Use the same IDs and limits as `--inputs` (1–100 entries, 256 KiB for the whole array). Each script is at most 4,096 bytes and each full report at most 8 KiB. No `@report` lookup, file input, `--top-only` or partial results. Any failure leaves stdout empty. Compilation and row errors include the script ID.
 * **Hosts.** Rust exposes `mica_runtime::check_scripts(reader, integers, pin)` and `mica_runtime::run_scripts(reader, expected.as_ref(), integers)` with `expected: Option<InputSha256>`, both returning JSON bytes. In a live MCP session, check each script with `mica_check`. Keep [batch submission](#submit-a-batch) for stored jobs that share one program.
 
@@ -3650,7 +3632,7 @@ sh scripts/verify.sh source
 
 The daily source check runs the [license notice comparison](scripts/notices.py) alongside the first `mica --version` after building the CLI. Both must succeed before the first script check. Set `MICA_TEST_SERIAL=1` to check the notices before the release builds and run the version check on its own.
 
-The daily suite loads the [walkthrough](tests/readme.py) once. Each `--next` starts a new unittest group with its own result and timing. A failure stops later groups. The host compares results in question order. Each answer check has its own temporary directory. Python compares 30 pairs of plans byte for byte. Mica checks numbering, unique task IDs and script bytes saved per family. Independent Python answers cover 91 inputs. Byte differences do not predict model cost.
+The daily suite loads the [walkthrough](tests/readme.py) once. Each `--next` starts a new unittest group with its own result and timing. A failure stops later groups. The host compares results in question order. Each answer check has its own temporary directory. Mica checks 30 pairs of long and short scripts with `same_plan`. Python checks the returned plans against the recorded summaries and limits. With `MICA_TEST_SERIAL=1` Python compares both plan encodings byte for byte. Mica checks numbering, unique task IDs and script bytes saved per family. Independent Python answers cover 91 inputs. Byte differences do not predict model cost.
 
 The [plan comparisons](tests/readme.py) use `check --scripts`. The [fixed alternatives](examples/contrasts.py), short queries, paired answers and limit checks use [`run --scripts`](#check-and-run-independent-scripts). The [answer checker](examples/check_answer.py) pins each practice answer and runs its samples with `run --inputs`. The walkthrough also checks selected cases one input at a time. For the 19 command examples, each option and exit status combination in a test goes through a separate Python process once. Repeats use the same entry point with private streams. `MICA_TEST_SERIAL=1` runs all 19 as standalone commands. With Python 3.12 or later, set `MICA_TEST_DURATIONS=1` on the daily command to have `unittest` print individual times within each group.
 

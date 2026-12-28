@@ -24,6 +24,8 @@ struct Script {
     #[serde(default, deserialize_with = "text")]
     fields: Option<String>,
     #[serde(default, deserialize_with = "text")]
+    same_plan: Option<String>,
+    #[serde(default, deserialize_with = "text")]
     jsonl: Option<String>,
     #[serde(default, deserialize_with = "parts::expected_digest")]
     input_sha256: Option<InputSha256>,
@@ -52,8 +54,12 @@ fn read(input: impl Read, expected: Option<&InputSha256>) -> Result<Vec<plan::Na
 type Templates<'a> = HashMap<(&'a str, Option<&'a str>), plan::Prepared>;
 
 impl Script {
-    fn template<'a, 'c>(&'a self, cache: &'c mut Templates<'a>) -> Result<&'c plan::Prepared> {
-        let key = (self.script.as_str(), self.fields.as_deref());
+    fn template<'a, 'c>(
+        &'a self,
+        script: &'a str,
+        cache: &'c mut Templates<'a>,
+    ) -> Result<&'c plan::Prepared> {
+        let key = (script, self.fields.as_deref());
         Ok(match cache.entry(key) {
             Entry::Occupied(e) => e.into_mut(),
             Entry::Vacant(e) => e.insert(plan::prepare(key.0, key.1)?),
@@ -71,6 +77,7 @@ impl Script {
         integers: JsonIntegers,
         allow_select: bool,
     ) -> Result<(&[u8], plan::Local)> {
+        ensure!(self.same_plan.is_none(), "same_plan is for check only");
         let (local, args) = self.bind(template)?;
         if let Some(hash) = &self.program_sha256 {
             local.verify_program(&self.script, &args, integers, hash)?;
@@ -107,7 +114,7 @@ impl<T: Serialize> Output<T> {
     }
 }
 
-/// Check 1..=100 independent `{id,script,args?,fields?}` entries from a JSON
+/// Check 1..=100 independent `{id,script,args?,fields?,same_plan?}` entries from a JSON
 /// array of at most 256 KiB. With `pin` each plan also carries its effective
 /// integer encoding and program digest. No input data or saved jobs are read.
 pub fn check_scripts(input: impl Read, integers: JsonIntegers, pin: bool) -> Result<Vec<u8>> {
@@ -127,13 +134,22 @@ pub fn check_scripts(input: impl Read, integers: JsonIntegers, pin: bool) -> Res
     for plan::Named(job) in &jobs {
         ensure!(
             job.jsonl.is_none() && job.input_sha256.is_none() && job.program_sha256.is_none(),
-            "script {}: check accepts only id, script, args and fields",
+            "script {}: check accepts only id, script, args, fields and same_plan",
             job.id
         );
         let (local, args) = job
-            .template(&mut templates)
+            .template(&job.script, &mut templates)
             .and_then(|template| job.bind(template))
             .with_context(|| format!("script {}", job.id))?;
+        if let Some(source) = &job.same_plan {
+            let approved = job
+                .template(source, &mut templates)
+                .and_then(|t| t.bind(&plan::Arguments::new()))
+                .with_context(|| format!("script {}: invalid same_plan script", job.id))?;
+            local
+                .require_same_plan(&approved)
+                .with_context(|| format!("script {}", job.id))?;
+        }
         let output = local.output_integers(integers);
         // Match the object key order of a standalone CLI check.
         let plan = output.encode(&serde_json::to_value(&local)?)?;
@@ -169,7 +185,7 @@ pub fn run_scripts(
     let mut ready = Vec::with_capacity(jobs.len());
     for plan::Named(job) in &jobs {
         let (raw, local) = job
-            .template(&mut templates)
+            .template(&job.script, &mut templates)
             .and_then(|template| job.checked(template, integers, false))
             .with_context(|| format!("script {}", job.id))?;
         ready.push((job.id.as_str(), raw, local.into_report()?));
