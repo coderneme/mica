@@ -55,7 +55,7 @@ def repair(cmd, data, expected):
                 feedback="invalid\n", correction_bytes=len(good.encode()))
 
 
-def report(home, *, with_jq=False):
+def report(home, *, with_jq=False, map_python=map):
     instructions, questions = load_questions()
     tools = dict(TOOLS, function=HELPER)
     rows = []
@@ -69,10 +69,15 @@ def report(home, *, with_jq=False):
                     python=[*PYTHON, "-c", source["python"]])
         if with_jq:
             cmds["jq"] = ["jq", "-sc", source["jq"]]
-        for raw in inputs.values():
+        def run_python(raw):
+            return sp.check_output(cmds["python"], input=raw)
+
+        for raw, reply in zip(inputs.values(), map_python(run_python, inputs.values()), strict=True):
             expected = answer(task, raw)["top"]
-            for cmd in cmds.values():
-                receive(sp.check_output(cmd, input=raw), expected)
+            receive(reply, expected)
+            receive(sp.check_output(cmds["mica"], input=raw), expected)
+            if with_jq:
+                receive(sp.check_output(cmds["jq"], input=raw), expected)
             receive(rank(BytesIO(raw), *json.loads(source["function"])), expected)
 
         question = body(prompt, data)

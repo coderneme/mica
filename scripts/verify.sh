@@ -64,6 +64,7 @@ case "$mode" in
             tests::scripts_reuse_only_the_checked_template tests::scripts_check_all_contracts_before_any_scan \
             scripts::tests::session_releases_slots_between_replies scripts::tests::session_checks_every_binding_and_frame \
             scripts::tests::session_selections_are_complete_and_explicit \
+            scripts::tests::session_keeps_standalone_report_bytes \
             tests::preserve_matches_for_each_binding tests::preserve_required_rows_and_duplicate_checks \
             tests::check_ranges_before_selection_and_counting tests::check_range_declarations_and_handoffs \
             tests::complete_intervals_span_parts_before_filters tests::bind_complete_intervals_without_rounding \
@@ -230,6 +231,7 @@ if [ "$extended" = false ]; then
         Acceptance.test_selected_budget_after_restart Acceptance.test_selected_impossible_and_empty \
         Acceptance.test_mcp_tools_and_invalid_source Acceptance.test_peak_summary Acceptance.test_failure_rate \
         Acceptance.test_inline_inputs Acceptance.test_script_list_handoff Acceptance.test_manifest_ownership \
+        Acceptance.test_forward_report_bytes \
         Acceptance.test_manifest_all_or_nothing Acceptance.test_parts_rank_globally Acceptance.test_approved_parts_list \
         Acceptance.test_parts_verified_before_delivery Acceptance.test_run_stdout Acceptance.test_run_requires_local_result \
         Acceptance.test_inline_script Acceptance.test_select Acceptance.test_top_only Acceptance.test_forwarded_release_window \

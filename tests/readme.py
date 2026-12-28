@@ -1,4 +1,5 @@
 """Keep the public walkthrough and its two translations tied to measured behavior."""
+from contextlib import contextmanager, nullcontext
 import json
 import os
 from pathlib import Path
@@ -28,6 +29,24 @@ def check_pool():
     # Only independent local CLI calls. Keep the input order for diagnostics.
     from concurrent.futures import ThreadPoolExecutor
     return ThreadPoolExecutor(max_workers=2)
+
+
+def text_session(home):
+    from report_session import report_session
+    if os.environ.get("MICA_TEST_SERIAL") == "1":
+        return nullcontext()
+    return report_session([BIN, "--home", home, "run", "--scripts"], summary_text=True)
+
+
+@contextmanager
+def python_checks():
+    # Run at most two fixed Python producers beside the single Mica reader.
+    # Both maps yield in fixture order. No nested pools or shared inputs on disk.
+    if os.environ.get("MICA_TEST_SERIAL") == "1":
+        yield map
+    else:
+        with check_pool() as pool:
+            yield pool.map
 
 
 class Walkthrough(unittest.TestCase):
@@ -503,8 +522,8 @@ class Walkthrough(unittest.TestCase):
         # Daily checks have no jq dependency. The optional replay also checks jq.
         for row in saved["tasks"]:
             row["exchanges"].pop("jq")
-        with tempfile.TemporaryDirectory() as tmp:
-            self.assertEqual(report(Path(tmp)), saved)
+        with tempfile.TemporaryDirectory() as tmp, python_checks() as project:
+            self.assertEqual(report(Path(tmp), map_python=project), saved)
 
     def test_questions(self):
         from question import GUIDE, handout
@@ -797,8 +816,8 @@ jsonl.sum_by(.suite,.saved,all)"""
     def test_handoff(self):
         from handoff import receive, report
 
-        with tempfile.TemporaryDirectory() as tmp:
-            actual = report(Path(tmp))
+        with tempfile.TemporaryDirectory() as tmp, text_session(tmp) as send, python_checks() as project:
+            actual = report(Path(tmp), session=send, map_python=project)
         saved = json.loads(read("evidence/handoff.json"))
         self.assertEqual(saved.pop("jq_version"), "jq-1.7.1")
         self.assertEqual(len(saved["results"]), 18)
@@ -840,8 +859,8 @@ jsonl.sum_by(.suite,.saved,all)"""
         from named_sum import report
 
         expected = json.loads(read("evidence/named-sum.json"))
-        with tempfile.TemporaryDirectory() as tmp:
-            self.assertEqual(report(Path(tmp)), expected)
+        with tempfile.TemporaryDirectory() as tmp, text_session(tmp) as send:
+            self.assertEqual(report(Path(tmp), session=send), expected)
         cases = expected["results"]
         self.assertEqual([(r["all_scopes"], r["summary"]["top"][0]["sum"]) for r in cases[:3]],
                          [(8212, 8192), (0, 5), (95, 80)])
@@ -871,8 +890,13 @@ jsonl.sum_by(.suite,.saved,all)"""
         self.assertEqual(len(data["results"]), 12)
         docs = [read(name) for name in GUIDES]
         peaks = dict.fromkeys(TOOLS, 0)
-        with tempfile.TemporaryDirectory() as tmp:
-            for case, row in zip(cases(), data["results"], strict=True):
+        with tempfile.TemporaryDirectory() as tmp, python_checks() as project:
+            def run_python(case):
+                task, _, raw = case
+                return sp.check_output(commands(Path(tmp), task)["python"], input=raw)
+
+            samples = list(cases())
+            for case, row, reply in zip(samples, data["results"], project(run_python, samples), strict=True):
                 task, variant, raw = case
                 self.assertEqual((row["id"], row["variant"]), (task, variant))
                 self.assertEqual(row["input_sha256"], sha256(raw).hexdigest())
@@ -881,10 +905,9 @@ jsonl.sum_by(.suite,.saved,all)"""
                 expected = encode(ref["top"])
                 self.assertEqual(row["stdout_bytes"], len(expected))
                 self.assertEqual(rank(BytesIO(raw), *ARGS[task]), expected)
-                cmd = commands(Path(tmp), task)
                 # jq stays optional. Reproduce the Mica and Python outputs without timing.
-                for mode in ("mica", "python"):
-                    self.assertEqual(sp.check_output(cmd[mode], input=raw), expected)
+                self.assertEqual(reply, expected, (task, variant))
+                self.assertEqual(sp.check_output(commands(Path(tmp), task)["mica"], input=raw), expected)
                 if variant in ("tie", "below"):
                     self.assertNotIn("runs", row)
                     keys = [entry["key"] for entry in ref["top"]]

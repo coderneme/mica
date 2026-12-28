@@ -541,6 +541,59 @@ class Acceptance(unittest.TestCase):
         invoke("run",entries,"--receipts",code=2)
         self.assertFalse((home/"jobs.sqlite").exists())
 
+    def test_forward_report_bytes(self):
+        from hashlib import sha256
+        from report_session import read_report, report_session
+
+        # The input integers fit in binary64. Only the sum crosses the boundary.
+        limit = 2**53
+        raw = b'{"tool":"build","units":9007199254740991}\n{"tool":"build","units":2}\n'
+        src = 'jsonl.sum_by(.tool,.units,1)'
+        digest = self.cli("check", "-e", src, "--pin")["program_sha256"]
+        approved = (digest, sha256(raw).hexdigest())
+        entry = dict(id="bill", script=src, program_sha256=digest, jsonl=raw.decode(),
+                     input_sha256=approved[1])
+        wire = json.dumps(entry).encode() + b"\n"
+        cmd = [*self.args, "run", "--session", "--scripts", "--receipts"]
+        ordinary = through_binary64(sp.check_output(cmd, input=wire))
+        rounded = read_report(ordinary, "bill", approved)
+        self.assertEqual(rounded["top"][0]["sum"], limit)
+
+        expected = sp.check_output([*self.args, "run", "-e", src, "--program-sha256", digest], input=raw)
+        text = through_binary64(sp.check_output([*cmd, "--summary-text"], input=wire))
+        delivered = read_report(text, "bill", approved, summary_text=True)
+        self.assertEqual(delivered, expected)
+        self.assertEqual(json.loads(delivered)["top"][0]["sum"], limit + 1)
+        self.assertEqual(json.loads(text)["output_sha256"], sha256(expected).hexdigest())
+        with self.assertRaisesRegex(ValueError, "report digest"):
+            altered = dict(json.loads(text), summary_text=through_binary64(expected).decode())
+            read_report(json.dumps(altered).encode()+b"\n", "bill", approved, summary_text=True)
+        with self.assertRaisesRegex(ValueError, "report text"):
+            read_report(ordinary, "bill", approved, summary_text=True)
+        with self.assertRaisesRegex(ValueError, "expected one report"):
+            read_report(text, "bill", approved)
+
+        # A single session may forward both types. Requesting report text
+        # alone must never grant permission to release individual rows.
+        select = 'jsonl.select(.tool:text,.units:int)'
+        sender = self.cli("check", "-e", select, "--pin")["program_sha256"]
+        send = dict(entry, id="rows", script=select, program_sha256=sender)
+        mixed = json.dumps(send).encode() + b"\n" + wire
+        result = sp.run([*cmd, "--summary-text"], input=mixed, capture_output=True)
+        self.assertEqual(result.returncode, 2)
+        rejected, good = result.stdout.splitlines(keepends=True)
+        self.assertEqual(set(json.loads(rejected)), {"id", "error"})
+        self.assertEqual(read_report(good, "bill", approved, summary_text=True), expected)
+        approvals = {"rows": (sender, approved[1]), "bill": approved}
+        with report_session([*self.args, "run", "--scripts"], approvals=approvals,
+                            summary_text=True, allow_select=True) as run:
+            selected = run("rows", raw, script=select, program_sha256=sender, select=True)
+            self.assertEqual(selected, raw)
+            self.assertEqual(run("bill", selected, script=src, program_sha256=digest), expected)
+        proc = sp.run([*self.args, "run", "--summary-text", "-e", src], input=raw, capture_output=True)
+        self.assertEqual((proc.returncode, proc.stdout), (2, b""))
+        self.assertIn(b"--session", proc.stderr)
+
     def test_inline_inputs(self):
         from hashlib import sha256
         from report_session import read_report

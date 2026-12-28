@@ -6,7 +6,7 @@ import subprocess as sp
 import tempfile
 
 
-def read_report(line, request_id, expected=None, *, select=False):
+def read_report(line, request_id, expected=None, *, select=False, summary_text=False):
     """Match the entire reply to the host's copy of the approved request."""
     if not line.endswith(b"\n"):
         raise ValueError("incomplete Mica reply")
@@ -19,15 +19,19 @@ def read_report(line, request_id, expected=None, *, select=False):
         actual = (reply.pop("program_sha256", None), reply.pop("input_sha256", None))
         if actual != expected:
             raise ValueError("unexpected Mica receipt")
-    if select:
-        # Pass the original text across the host without parsing any row.
-        if not isinstance(reply.get("jsonl"), str):
-            raise ValueError("expected a selection")
-        raw = reply.pop("jsonl").encode("utf-8")
+    if select or summary_text:
+        # Return the original UTF-8 bytes. Never reconstruct them by
+        # serializing the receiver's interpretation of the numbers.
+        key, kind = ("jsonl", "selection") if select else ("summary_text", "report")
+        if not isinstance(reply.get(key), str):
+            raise ValueError(f"expected {kind} text")
+        raw = reply.pop(key).encode("utf-8")
         if expected is not None and reply.pop("output_sha256", None) != sha256(raw).hexdigest():
-            raise ValueError("unexpected selection digest")
+            raise ValueError(f"unexpected {kind} digest")
         if set(reply) != {"id"} or (raw and not raw.endswith(b"\n")):
-            raise ValueError("expected one complete selection")
+            raise ValueError(f"expected one complete {kind}")
+        if not select and (raw.count(b"\n") != 1 or not isinstance(json.loads(raw), dict)):
+            raise ValueError("expected one complete report")
         return raw
     if set(reply) != {"id", "summary"} or not isinstance(reply["summary"], dict):
         raise ValueError("expected one report")
@@ -35,11 +39,13 @@ def read_report(line, request_id, expected=None, *, select=False):
 
 
 @contextmanager
-def report_session(command, *, approvals=None, allow_select=False):
+def report_session(command, *, approvals=None, allow_select=False, summary_text=False):
     """For forwarded replies keep (program, input) digests by ID in the host."""
     options = ["--session"]
     if allow_select:
         options.append("--allow-select")
+    if summary_text:
+        options.append("--summary-text")
     if approvals is not None:
         options.append("--receipts")
     with sp.Popen([*command, *options], stdin=sp.PIPE, stdout=sp.PIPE) as proc:
@@ -56,7 +62,8 @@ def report_session(command, *, approvals=None, allow_select=False):
             wire = json.dumps(item, ensure_ascii=False, separators=(",", ":")).encode() + b"\n"
             proc.stdin.write(wire)
             proc.stdin.flush()
-            return read_report(proc.stdout.readline(), request_id, expected, select=select)
+            return read_report(proc.stdout.readline(), request_id, expected,
+                               select=select, summary_text=summary_text)
 
         yield report
         proc.stdin.close()

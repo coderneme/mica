@@ -370,6 +370,9 @@ enum Command {
         /// Require both digests and include the verified pair in each successful session reply.
         #[arg(long, requires = "session")]
         receipts: bool,
+        /// Return each full report as the exact run output in summary_text, including its final LF.
+        #[arg(long, requires = "session")]
+        summary_text: bool,
         /// Also allow jsonl.select to return exact JSONL in the reply's jsonl string.
         #[arg(long, requires = "session")]
         allow_select: bool,
@@ -686,6 +689,7 @@ fn execute(cli: Cli, integers: JsonIntegers) -> Result<Option<Value>> {
             inputs,
             session,
             receipts,
+            summary_text,
             allow_select,
             parts,
             partials,
@@ -728,6 +732,7 @@ fn execute(cli: Cli, integers: JsonIntegers) -> Result<Option<Value>> {
                     mica_runtime::cli::SessionOptions {
                         integers,
                         receipts,
+                        summary_text,
                         allow_select,
                     },
                     || slots::acquire(&cli.home, 1, wait),

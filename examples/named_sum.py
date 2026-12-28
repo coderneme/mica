@@ -42,20 +42,22 @@ def named_sum(rows, fields):
     return count, [{"key": wanted, "sum": total}] if count else []
 
 
-def report(home):
+def report(home, *, session=None):
     results = []
     for case, fields, rows in fixtures():
         scope, selected, key, wanted, value = fields
         data = b"".join((json.dumps(r, separators=(",", ":")) + "\n").encode() for r in rows)
 
-        def run(source):
+        def run(source, label):
+            if session is not None:
+                return session(f"{case}-{label}", data, script=source)
             return sp.check_output([BIN, "--home", home, "run", "-e", source], input=data)
 
         where = f'jsonl.equals(.{scope}, "{selected}")\n'
         which = f'jsonl.equals(.{key}, "{wanted}")\n'
         source = where + f'jsonl.sum_value(.{key}, .{value}, "{wanted}")'
         matched, top = named_sum(rows, fields)
-        actual = json.loads(run(source))
+        actual = json.loads(run(source, "exact"))
         expected = dict(rows=len(rows), input_bytes=len(data), matched=matched,
                         groups=len(top), top=top, only_key=wanted, sum_by=key, value=value,
                         equals=dict(field=scope, value=selected))
@@ -63,7 +65,7 @@ def report(home):
             raise ValueError((case, actual, expected))
 
         def ranking(prefix, field, name):
-            raw = run(prefix + f"jsonl.sum_by(.{field}, .{value}, 20)")
+            raw = run(prefix + f"jsonl.sum_by(.{field}, .{value}, 20)", field)
             ranked = json.loads(raw)
             listed = [item["sum"] for item in ranked["top"] if item["key"] == name]
             if len(ranked["top"]) == ranked["groups"] and listed != [v["sum"] for v in top]:

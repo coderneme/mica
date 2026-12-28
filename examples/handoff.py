@@ -67,16 +67,21 @@ def producers(kind):
     return python, select, typed
 
 
-def report(home, with_jq=False):
+def report(home, with_jq=False, *, session=None, map_python=map):
     records = []
     for kind, (key, number, minimum) in FIELDS.items():
         script = f"jsonl.at_least(.{number}, {minimum})\njsonl.sum_by(.{key}, .{number}, 20)"
         cmd = [BIN, "--home", home, "run", "-e", script]
         python, select, typed = producers(kind)
         summaries = {}
-        for label, data, expected in cases(kind):
+        # Only independent fixed Python projections can run ahead. Consume
+        # results in input order and keep the Mica session single-owner.
+        def project(sample):
+            return sp.run(python, input=sample[1], capture_output=True)
+
+        samples = list(cases(kind))
+        for (label, data, expected), result in zip(samples, map_python(project, samples), strict=True):
             record = dict(source=kind, case=label, expected=expected)
-            result = sp.run(python, input=data, capture_output=True)
             record["python"] = receive(result, expected, diagnostic=b"expected text and integer fields")
             if with_jq:
                 strict = sp.run(["jq", "-nc", typed], input=data, capture_output=True)
@@ -84,15 +89,19 @@ def report(home, with_jq=False):
                 if expected is not None:
                     direct = sp.run(["jq", "-c", select], input=data, capture_output=True)
                     record["jq"] = receive(direct, expected)
-            proc = sp.run(cmd, input=data, capture_output=True)
             if expected is None:
+                proc = sp.run(cmd, input=data, capture_output=True)
                 if proc.returncode != 1 or proc.stdout or b"invalid record at row 2" not in proc.stderr:
                     raise ValueError("expected a rejected row without a summary")
                 record["mica"] = dict(rejected=True, discarded_lines=0)
             else:
-                proc.check_returncode()
-                summaries[label] = proc.stdout
-                report_row = json.loads(proc.stdout)
+                # Compare each reversed result with an independent CLI run.
+                if session is None or label == "original":
+                    raw = sp.check_output(cmd, input=data)
+                else:
+                    raw = session(f"{kind}-{label}", data, script=script)
+                summaries[label] = raw
+                report_row = json.loads(raw)
                 record["mica"] = dict(rejected=False, matched=report_row["matched"],
                                       groups=report_row["groups"], top=report_row["top"])
                 if report_row["matched"] != len(expected):

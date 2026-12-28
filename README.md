@@ -68,7 +68,7 @@ Leave off `--top-only` for the full report. It tells you how many rows matched a
 | Charges and refunds for one tool span files | Use [`run --parts`](GUIDE.md#one-report-across-files) to filter and rank groups after reading all records |
 | Compare the winner of each run | Wrap original JSONL text with [`run --inputs`](GUIDE.md#separate-reports-from-memory) to keep reports independent and wide integers exact |
 | Compare different scripts or arguments | [Check and run a list](GUIDE.md#check-and-run-independent-scripts) with `--scripts`. A failed entry stops the whole delivery |
-| Choose the next input after seeing a result | Keep [one local process](GUIDE.md#reuse-a-program-between-requests) with `run --session`. For forwarded replies, add `--receipts` and check the ID and digests |
+| Choose the next input after seeing a result | Keep [one local process](GUIDE.md#reuse-a-program-between-requests) with `run --session`. For forwarded replies, add `--receipts` and check the ID and digests. Use [`--summary-text`](GUIDE.md#forward-the-exact-report) for the original report bytes |
 | Forward selected rows without rounding build numbers | [Allow selections in the session](GUIDE.md#forward-selected-rows-in-a-session) and pass the `jsonl` string intact |
 | Complete sums and counts arrive in parts | [Check both scripts](GUIDE.md#check-a-partial-report-handoff), [keep the original fields](GUIDE.md#keep-the-original-grouping-fields) and [combine observations](GUIDE.md#combine-partial-reports) with `totals(.sum, .count)` |
 | Different thresholds or names for one rule | [Pass values with `--arg`](GUIDE.md#pass-values-to-the-same-script) or reuse a Rust `Template` |

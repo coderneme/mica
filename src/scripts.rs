@@ -242,6 +242,7 @@ enum Frame<'a> {
 pub struct SessionOptions {
     pub integers: JsonIntegers,
     pub receipts: bool,
+    pub summary_text: bool,
     pub allow_select: bool,
 }
 
@@ -249,6 +250,12 @@ pub struct SessionOptions {
 #[serde(untagged)]
 enum Reply<'a> {
     Report(Report<'a>),
+    SummaryText {
+        id: &'a str,
+        summary_text: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        output_sha256: Option<String>,
+    },
     Selection {
         id: &'a str,
         jsonl: String,
@@ -273,22 +280,33 @@ impl<'a> Reply<'a> {
         options: SessionOptions,
     ) -> Result<Self> {
         match local {
-            plan::Local::Report(plan) => Ok(Self::Report(scan(id, raw, plan, options.integers)?)),
+            plan::Local::Report(plan) if !options.summary_text => {
+                return Ok(Self::Report(scan(id, raw, plan, options.integers)?));
+            }
             plan::Local::Rows(_) => {
                 ensure!(options.allow_select, "--session needs a synchronous report");
-                // Keep the CLI's complete JSONL, including its final LF and
-                // any count trailer. An outer JSON parser sees only a string.
-                let bytes = stream::run_local(&mut raw, local, options.integers, None)?;
-                let output_sha256 = options
-                    .receipts
-                    .then(|| InputSha256::of(&bytes).to_string());
-                Ok(Self::Selection {
-                    id,
-                    jsonl: String::from_utf8(bytes)?,
-                    output_sha256,
-                })
             }
+            plan::Local::Report(_) => (),
         }
+        // Use the same writer as a standalone run. The relay only parses
+        // the envelope. Even a numeric report keeps its exact integers.
+        let bytes = stream::run_local(&mut raw, local, options.integers, None)?;
+        let output_sha256 = options
+            .receipts
+            .then(|| InputSha256::of(&bytes).to_string());
+        let text = String::from_utf8(bytes)?;
+        Ok(match local {
+            plan::Local::Report(_) => Self::SummaryText {
+                id,
+                summary_text: text,
+                output_sha256,
+            },
+            plan::Local::Rows(_) => Self::Selection {
+                id,
+                jsonl: text,
+                output_sha256,
+            },
+        })
     }
 
     fn encode(self, pins: Option<(&str, &str)>) -> Result<Vec<u8>> {
@@ -300,7 +318,7 @@ impl<'a> Reply<'a> {
                 result: self,
             })?,
         };
-        // Reserve the final newline. Escaping JSONL can expand the frame.
+        // Reserve the final newline. Escaping embedded text can expand the frame.
         ensure!(
             (bytes.len() as u64) < parts::INLINE_LIMIT,
             "session reply over 256 KiB"
@@ -482,6 +500,55 @@ mod tests {
             .unwrap()
             .contains("duplicate identity"));
         assert!(lines[1].get("summary").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn session_keeps_standalone_report_bytes() -> Result<()> {
+        let source = "jsonl.sum_by(.tool,.units,1)";
+        let raw = r#"{"tool":"编译 \"X\"","units":9007199254740991}
+{"tool":"编译 \"X\"","units":2}"#;
+        let input_sha256 = InputSha256::of(raw.as_bytes()).to_string();
+        for integers in [JsonIntegers::Numbers, JsonIntegers::QuoteWide] {
+            let (program, digest) = crate::Program::compile_with_digest(source, &[], integers)?;
+            let bytes = program.run(raw.as_bytes())?;
+            let expected = std::str::from_utf8(&bytes)?;
+            assert!(expected.ends_with("}\n"));
+            let frames = [
+                json!({"id":"bad","jsonl":raw,"input_sha256":"0".repeat(64)}),
+                json!({"id":"good","jsonl":raw,"input_sha256":input_sha256}),
+            ]
+            .map(|item| format!("{item}\n"))
+            .concat();
+            let options = SessionOptions {
+                integers,
+                receipts: true,
+                summary_text: true,
+                ..Default::default()
+            };
+            let mut out = Vec::new();
+            let errors = session(
+                frames.as_bytes(),
+                &mut out,
+                Some((&program.local, Some(&digest))),
+                options,
+                || Ok(()),
+            )?;
+            let replies: Vec<Value> = std::str::from_utf8(&out)?
+                .lines()
+                .map(serde_json::from_str)
+                .collect::<serde_json::Result<_>>()?;
+            assert_eq!((errors, replies.len()), (1, 2));
+            assert_eq!(
+                replies[0],
+                json!({"id":"bad","error":"input SHA-256 mismatch"})
+            );
+            assert_eq!(
+                replies[1],
+                json!({"id":"good","program_sha256":digest,"input_sha256":input_sha256,
+                "summary_text":expected,"output_sha256":InputSha256::of(&bytes).to_string()})
+            );
+        }
         Ok(())
     }
 
