@@ -28,7 +28,8 @@ pub struct GroupReference {
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct MeasuresByKey {
-    count: Option<NonZeroU32>,
+    // A hit count of zero still belongs to a present group.
+    count: Option<u32>,
     // The bound report supplies either sums or maxima. Check the
     // requested measure and every item before sharing this slot.
     amount: Option<i64>,
@@ -36,16 +37,16 @@ pub(crate) struct MeasuresByKey {
 
 impl MeasuresByKey {
     pub(crate) fn count(&self) -> Option<u32> {
-        self.count.map(NonZeroU32::get)
+        self.count
     }
 
     pub(crate) fn bound(&self, measure: GroupField) -> Option<MeanBound> {
         Some(match measure {
-            GroupField::Count => MeanBound::Integer(self.count?.get().into()),
+            GroupField::Count => MeanBound::Integer(self.count?.into()),
             GroupField::Sum | GroupField::Max => MeanBound::Integer(self.amount?),
             GroupField::Mean => MeanBound::Ratio {
                 numerator: self.amount?,
-                denominator: self.count?,
+                denominator: NonZeroU32::new(self.count?)?,
             },
         })
     }
@@ -152,7 +153,7 @@ fn check_filter<T: serde::de::DeserializeOwned, U: PartialEq>(
 // This encoding belongs only to quote_wide reports.
 #[derive(Deserialize)]
 #[serde(remote = "CountIf", rename_all = "snake_case")]
-enum Indicator {
+enum MeasureTest {
     AtLeast(#[serde(deserialize_with = "integer_condition")] Condition<i64>),
     Above(#[serde(deserialize_with = "integer_condition")] Condition<i64>),
     Equals(#[serde(deserialize_with = "named")] Condition<String>),
@@ -160,8 +161,8 @@ enum Indicator {
     CompareInt(#[serde(deserialize_with = "named")] ColumnTest),
 }
 
-fn indicator<'de, D: Deserializer<'de>>(d: D) -> Result<Option<CountIf>, D::Error> {
-    Indicator::deserialize(d).map(Some)
+fn measure_test<'de, D: Deserializer<'de>>(d: D) -> Result<Option<CountIf>, D::Error> {
+    MeasureTest::deserialize(d).map(Some)
 }
 
 #[derive(Deserialize)]
@@ -169,7 +170,7 @@ fn indicator<'de, D: Deserializer<'de>>(d: D) -> Result<Option<CountIf>, D::Erro
 struct Item {
     key: Value,
     #[serde(default, deserialize_with = "present")]
-    count: Option<NonZeroU32>,
+    count: Option<u32>,
     #[serde(default, deserialize_with = "sum")]
     sum: Option<i64>,
     #[serde(default, deserialize_with = "peak")]
@@ -268,8 +269,10 @@ struct Report<'a> {
     value: Option<String>,
     #[serde(default, deserialize_with = "present")]
     rank_by: Option<GroupOrder>,
-    #[serde(default, deserialize_with = "indicator")]
+    #[serde(default, deserialize_with = "measure_test")]
     indicator: Option<CountIf>,
+    #[serde(default, deserialize_with = "measure_test")]
+    count_if: Option<CountIf>,
     // Keep borrowed bytes for typed validation with field-specific errors.
     #[serde(default, borrow, deserialize_with = "present")]
     at_least: Option<&'a RawValue>,
@@ -371,8 +374,7 @@ impl Report<'_> {
                 && (u64::from(self.rows)..=crate::stream::MAX_INPUT).contains(&self.input_bytes),
             "per_group needs a complete all report with quote_wide and consistent counts"
         );
-        // Only row filters and input requirements can accompany a complete
-        // ranking. A hidden group or a conditional denominator changes it.
+        // A reference must keep every group, including zero-hit groups.
         if let Some(Named(bounds)) = self.require_groups {
             bounds.check_groups(self.groups)?;
         }
@@ -381,11 +383,18 @@ impl Report<'_> {
                 matches!(field.as_str(), "input_counted" | "input_integers" | "require_unique"
                     | "inventory_sha256" | "require_rows" | "require_ranges" | "require_selection")
                     || (field == "require_sum" && (self.sum_by.is_some() || self.group_by.is_some())),
-                "unsupported reference field {field}, use a single ranking without group filters, count_if or totals"
+                "unsupported reference field {field}, use a single ranking without group filters or totals"
             );
         }
         let value = self.value.as_deref().is_some_and(identifier);
         let indicator = self.indicator.is_some();
+        let conditional = self.count_if.is_some();
+        if let Some(test) = &self.count_if {
+            ensure!(
+                self.group_by.is_some() && !indicator && cols.aggregate.count_if() == Some(test),
+                "reference count_if must match the current test"
+            );
+        }
         let (keys, has_count, has_sum, has_max) = match (
             self.count_by,
             self.sum_by,
@@ -402,6 +411,7 @@ impl Report<'_> {
                 if (value && !indicator) || (self.value.is_none() && indicator) =>
             {
                 rank.check_single("reference needs a single ranking")?;
+                ensure!(!conditional || !rank.uses_mean(), "{MEAN_WITH_COUNT_IF}");
                 (k, true, true, false)
             }
             _ => bail!("expected a complete count_by, sum_by, max_by or group_by reference"),
@@ -412,39 +422,36 @@ impl Report<'_> {
             keys.matches(group),
             "reference grouping must match names, order and types"
         );
-        let (expected, conditional_count) = match &cols.aggregate {
+        let expected = match &cols.aggregate {
             Aggregate::Group {
                 measures: Measures::Indicator { indicator, .. },
                 ..
-            } => (Some(indicator.as_ref()), false),
-            Aggregate::Group {
-                measures: Measures::Column { count_if, .. },
-                ..
-            } => (None, count_if.is_some()),
-            _ => (original.and_then(|m| m.indicator.as_deref()), false),
+            } => Some(indicator.as_ref()),
+            _ => original.and_then(|m| m.indicator.as_deref()),
         };
         ensure!(
             self.indicator.as_ref() == expected,
             "reference indicator must match the current test"
         );
+        let missing_test = !conditional && cols.aggregate.count_if().is_some();
         if cols.bounds().min_prior_count.is_some() {
             ensure!(
                 has_count,
                 ".prior_count needs a count_by or group_by reference with counts"
             );
             ensure!(
-                !conditional_count,
+                !missing_test,
                 ".prior_count cannot compare count_if with an unconditional reference count"
             );
         }
         for rule in cols.per_group.iter().filter(|t| t.field() == name) {
             ensure!(
-                rule.measure != GroupField::Count || !conditional_count,
+                rule.measure != GroupField::Count || !missing_test,
                 "cannot compare count_if with an unconditional reference count"
             );
             ensure!(
                 match rule.measure {
-                    GroupField::Mean => has_count && has_sum,
+                    GroupField::Mean => has_count && has_sum && !conditional,
                     GroupField::Count => has_count,
                     GroupField::Sum => has_sum,
                     GroupField::Max => has_max,
@@ -456,7 +463,7 @@ impl Report<'_> {
             .growth_index()
             .map(|i| &cols.per_group[i])
             .filter(|rule| rule.field() == name);
-        let mut counts = 0u64;
+        let mut minimum_rows = 0u64;
         let mut values = BTreeMap::new();
         for Named(Item {
             key,
@@ -472,10 +479,16 @@ impl Report<'_> {
                 "reference item does not match report measures"
             );
             if let Some(n) = count {
-                counts += u64::from(n.get());
+                ensure!(
+                    conditional || n > 0,
+                    "an ordinary group count must be positive"
+                );
+                // A zero-hit group still needs at least one observation.
+                // With count_if the summary does not give the number of misses.
+                minimum_rows += u64::from(n.max(1));
                 if indicator {
                     ensure!(
-                        sum.is_some_and(|s| (0..=i64::from(n.get())).contains(&s)),
+                        sum.is_some_and(|s| (0..=i64::from(n)).contains(&s)),
                         "invalid reference indicator total"
                     );
                 }
@@ -500,10 +513,18 @@ impl Report<'_> {
                 "duplicate reference key"
             );
         }
-        ensure!(
-            !has_count || counts == u64::from(self.matched),
-            "reference counts disagree with matched rows"
-        );
+        let matched = u64::from(self.matched);
+        if conditional {
+            ensure!(
+                minimum_rows <= matched,
+                "reference count_if needs at least {minimum_rows} matched rows, found {matched}"
+            );
+        } else if has_count {
+            ensure!(
+                minimum_rows == matched,
+                "reference counts disagree with matched rows"
+            );
+        }
         if let Some(expected) = self.group_keys_sha256 {
             crate::stream::check_group_keys(group, values.keys().map(String::as_str), &expected)?;
         }

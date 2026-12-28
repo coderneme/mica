@@ -2676,6 +2676,27 @@ return report(run,g,a,"quote_wide")"""
             with self.assertRaisesRegex(ValueError,"invalid value"):
                 check(job)
 
+        # Rank rising charge counts by net usage. Dropping refunds would put test first.
+        now = (self.inputs/"raw.jsonl").read_bytes().replace(b'"units":0', b'"units":7')
+        past = now.replace(b'"units":4', b'"units":0').replace(b'"units":7', b'"units":0')
+        (self.inputs/"now.jsonl").write_bytes(now)
+        (self.inputs/"past.jsonl").write_bytes(past)
+        group = "jsonl.group_by(.tool,.units,.sum,all,count_if(.units > 0))"
+        job = m.tool("submit", id="charges", input="past.jsonl",
+                     script=group + '\njsonl.report("quote_wide")')
+        arg = f'ref@report=charges:{job["request"]}'
+        rule = (group.replace("all", "1").replace("> 0", "> $minimum")
+                + "\njsonl.above(.count,same_metric($ref))\njsonl.at_least(.prior_count,0)")
+        with self.assertRaisesRegex(ValueError, "invalid value"):
+            m.tool("check", script=rule, args=[arg, "minimum=1"], pin=True)
+        checked = m.tool("check", script=rule, args=[arg, "minimum=0"], pin=True)
+        result = m.tool("submit", id="rising", input="now.jsonl",
+                        program_sha256=checked["program_sha256"])
+        self.assertEqual(result["summary"]["top"],
+                         [dict(key="build", count=2, sum=8, thresholds=dict(count=1), prior_count=1)])
+        self.assertEqual(self.cli("show", "rising", "--request", result["request"])["summary"],
+                         result["summary"])
+
     def test_damaged_reference_handoff(self):
         from hashlib import sha256
 

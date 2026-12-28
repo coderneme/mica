@@ -662,7 +662,7 @@ jsonl.above(.sum, per_group($budget))' < examples/usage.jsonl
 
 The result is `[{"key":"build","sum":8,"thresholds":{"sum":7}}]`. Use `require_unique` when each tool should have exactly one budget row. For account IDs, use `.id:int` in both scripts. Preserve the original bytes or forward the `quote_wide` values. JavaScript’s `Number(key)` collapses `9007199254740992` and `9007199254740993` into one key.
 
-* **Reference.** Pass the complete `summary` via `--arg` or MCP `args`. You can spell `per_group($budget)` as `per_group($budget: report)`. All argument strings together must fit in 4,096 UTF-8 bytes. You can [bind a saved reference by receipt](#bind-a-saved-reference-by-receipt). Use one `all` ranking from `count_by`, `sum_by`, `max_by` or `group_by` with `quote_wide` and the required measure. Row filters are allowed. Omit group filters, single-key selection, `count_if` and `totals` from the reference. A current conditional count cannot be compared to a plain count. For larger references use [columns on each row](#compare-each-group-with-its-own-threshold) or an existing exact host function.
+* **Reference.** Pass the complete `summary` via `--arg` or MCP `args`. You can spell `per_group($budget)` as `per_group($budget: report)`. All argument strings together must fit in 4,096 UTF-8 bytes. You can [bind a saved reference by receipt](#bind-a-saved-reference-by-receipt). Use one `all` ranking from `count_by`, `sum_by`, `max_by` or `group_by` with `quote_wide` and the required measure. Row filters are allowed. Omit group filters, single-key selection and `totals`. A reference with [`count_if`](#compare-conditional-counts) requires the same test in the current script. Keep conditional counts separate from plain counts. For larger references use [columns on each row](#compare-each-group-with-its-own-threshold) or an existing exact host function.
 * **Checks.** Names, order, types and the entire set of matched keys must agree. A missing, extra or duplicate key or an incomplete report stops delivery before group filters and ranking. The host decides how to handle new or retired accounts and approves the source, periods, filters and units.
 * **Comparison.** `jsonl.above(.mean, per_group($previous))` compares exact fractions using the previous sum and count for the same key. An `indicator` must use the same test. A previous share of 100% cannot grow. Other groups can still qualify. Several measures can share one reference.
 * **Delivery.** A report reference keeps output in `quote_wide` automatically. In `check --pin`, `mica_check` or Rust’s `ReportSpec.per_group` inspect `reference.groups` and `reference.sha256`. For an inline reference compare the digest of the exact argument bytes after the equals sign, including whitespace, with an independently approved copy. The summary carries the digest, group count, optional source receipt and actual thresholds for ranked items. In Rust set `reference: None` and `prior: None` when constructing a column threshold.
@@ -759,6 +759,27 @@ The result is `[{"key":"js","count":2,"sum":10240,"thresholds":{"sum":6144}}]`.
 * **Filters.** Columns, operators, types and bound values must agree. Independent filters can appear in a different order in the scripts. Mica treats `> 12` and `>= 13` as distinct rules. To compare usage with a budget, or to use different date filters for two periods, use `per_group($prior)` and approve the differences explicitly. With both sets of original rows, [compare two periods in one scan](#compare-two-periods-in-one-scan).
 * **Delivery.** Check for `reference.same_metric` set to `true` on the relevant `per_group` entry in `check --pin`, `mica_check` or the full report. Rust exposes `GroupReference.same_metric`. Preserve exact `quote_wide` IDs. Both sides can still select the same wrong project. Independently approve the project, sources, periods, units, input requirements and [expected request](#record-request-ids-before-submission).
 
+### Compare conditional counts
+
+Among tools with more charges than last time, which has the highest net usage? Count positive entries and include refunds in the sum. Start from the [usage sample](examples/usage.jsonl) and add two charges.
+
+```sh
+previous=$(./target/release/mica run -e 'jsonl.group_by(.tool,.units,.sum,all,count_if(.units > 0))
+jsonl.report("quote_wide")' < examples/usage.jsonl)
+{
+  cat examples/usage.jsonl
+  printf '%s\n' '{"tool":"build","units":1}' '{"tool":"test","units":7}'
+} | ./target/release/mica run --top-only --arg "previous=$previous" -e '
+jsonl.group_by(.tool,.units,.sum,1,count_if(.units > 0))
+jsonl.above(.count,same_metric($previous))
+jsonl.at_least(.prior_count,0)'
+```
+
+`build` wins with three charges, up from two, and a net of 9. `test` has two charges, up from one, and a net of 7. Filtering out refunds would put `test` first, 12 to 11.
+
+* Match the `count_if` column, operator, type and bound value exactly, even with `per_group`. A zero-hit group can grow from zero. A missing key still stops delivery. Growth rates require a positive base and conditional counts cannot supply a mean.
+* Each group needs at least one matching row and at least as many rows as hits. Mica checks that these minima fit in `matched`. The summary cannot establish how many misses belong to each group. Approve the original report or its receipt independently.
+
 ### Compare two periods in one scan
 
 When both builds appear in a log or [a set of files](#one-report-across-files), use `jsonl.equals` for the current build and `same_metric(.build == $old: int)` for the reference. The IDs below differ by one, yet JavaScript's `Number` maps them to the same value. Keep the decimal strings. Compare total size by extension and review only the fastest growing group above 50%.
@@ -812,7 +833,7 @@ The result is `[{"key":"test","count":2,"sum":102,"thresholds":{"sum":40},"prior
 A JavaScript host can use the approved ranking directly. To verify an increase, convert both totals with [`micaInt`](#passing-large-integers-between-languages) and compute `micaInt(item.sum) - micaInt(item.thresholds.sum)`. In the [handoff test](tests/acceptance.py), every row holds a safe integer but the totals exceed that range. The two groups gained 2 and 3. Converting each total to `Number` before subtraction gives 4 and 2, reversing the ranking.
 
 * **Source.** `.prior_count` uses the comparison group's `.count` for the same key. For a combined scan use `group_by` or `count_by`. For a [separate report](#match-a-prior-report-by-full-key) use `same_metric($prior)` or `per_group($prior)` and retain counts. Several measures can share the report. A sum alone, a threshold column, a ratio denominator or multiple distinct sources cannot establish a single prior count.
-* **What counts.** With `indicator`, counts include misses, which is useful for comparing timeout rates. With `count_if` in a combined scan, only qualifying rows count in each period, possibly zero. A conditional count cannot use a separate report's plain count. Both periods share the 500,000-row limit in a single scan. Separate reports have independent limits. Missing groups, overflow and invalid growth rate bases still stop delivery even for small samples.
+* **What counts.** With `indicator`, counts include misses, which is useful for comparing timeout rates. With `count_if` in a combined scan or a saved report, only qualifying rows count in each period, possibly zero. A conditional count cannot use a separate report's plain count. Both periods share the 500,000-row limit in a single scan. Separate reports have independent limits. Missing groups, overflow and invalid growth rate bases still stop delivery even for small samples.
 * **Approval.** `at_least` includes equality and `above` is strict. The prior count bound takes a nonnegative integer or a parameter. Check `min_prior_count` in the plan and report, and `prior_count` and `count` on each ranked item. In a combined scan `prior_matched` covers all matched rows in the prior period. In Rust inspect `ReportSpec.min_prior_count` and use `None` when absent. Equal counts alone cannot establish object identity.
 
 ### Check that both periods cover the same objects

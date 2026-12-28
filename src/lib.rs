@@ -4821,6 +4821,56 @@ jsonl.report("quote_wide")"#;
     }
 
     #[test]
+    fn saved_conditional_counts_keep_zero_and_net_totals() -> Result<()> {
+        use serde_json::{json, Value};
+        let past = r#"{"k":"a","n":6,"id":9007199254740992}
+{"k":"a","n":-2,"id":0}
+{"k":"b","n":1,"id":9007199254740993}"#;
+        let group = "jsonl.group_by(.k,.n,.sum,all,count_if(.id == $target:int))";
+        let exact = "target=9007199254740993";
+        let prior = Template::compile(&format!("{group}\njsonl.report(\"quote_wide\")"))?
+            .bind(&[exact])?
+            .run(past.as_bytes())?;
+        let report: Value = serde_json::from_slice(&prior)?;
+        assert_eq!(
+            report["count_if"]["equals_int"]["value"],
+            "9007199254740993"
+        );
+        assert_eq!(report["top"][0], json!({"key":"a","count":0,"sum":4}));
+        let old = format!("old={report}");
+        let src = format!(
+            "{group}\njsonl.above(.count,same_metric($old))\njsonl.at_least(.prior_count,0)"
+        );
+        let rule = Template::compile(&src)?;
+        let p = rule.bind(&[&old, exact])?;
+        assert!(rule.bind(&[&old, "target=9007199254740992"]).is_err());
+        let now = past.replace("9007199254740992", "9007199254740993");
+        let r: Value = serde_json::from_slice(&p.run(now.as_bytes())?)?;
+        assert_eq!(
+            r["top"],
+            json!([{"key":"a","count":1,"sum":4,"thresholds":{"count":0},"prior_count":0}])
+        );
+        assert!(p.run(now.lines().last().unwrap().as_bytes()).is_err());
+        let bind = |code: &str| Template::compile(code)?.bind(&[exact, &old]);
+        assert_eq!(
+            bind(&src.replace(".prior_count,0", ".prior_count,1"))?
+                .counts(now.as_bytes())?
+                .groups,
+            0
+        );
+        assert!(bind(&src.replace(".sum,all", "growth_rate(.count),all")).is_err());
+        assert!(bind(&src.replace(".id ==", ".n ==")).is_err());
+        for damaged in [
+            old.replace(r#""count":1"#, r#""count":3"#),
+            old.replace(r#""rank_by":"sum""#, r#""rank_by":"mean""#),
+            old.replace(r#""9007199254740993""#, "9007199254740993"),
+        ] {
+            assert!(damaged != old && rule.bind(&[exact, &damaged]).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn report_bound_reuses_statistics_and_checks_indicator() -> Result<()> {
         use serde_json::{json, Value};
         let old = br#"{"k":"a","v":2}

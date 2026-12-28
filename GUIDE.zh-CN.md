@@ -662,7 +662,7 @@ jsonl.above(.sum, per_group($budget))' < examples/usage.jsonl
 
 结果为 `[{"key":"build","sum":8,"thresholds":{"sum":7}}]`。配额表每个工具应有一行，所以先用 `require_unique` 防止重复累加。若按账号分组，两段都写 `.id:int`。保留原始字节或转发 `quote_wide` 值。JavaScript 的 `Number(key)` 会把 `9007199254740992` 和 `9007199254740993` 合成同一个键。
 
-* **基准**　用 `--arg` 或 MCP 的 `args` 传入完整 `summary`。`per_group($budget)` 也可写作 `per_group($budget: report)`。所有参数文本合计最多 4,096 个 UTF-8 字节。已保存的报告可[按回执绑定](#按回执绑定已保存的基准)。传入 `quote_wide`、`all`、单一排名的 `count_by`、`sum_by`、`max_by` 或 `group_by` 报告，须包含待比较的指标。基准可筛行，不能筛组、限单键或使用 `count_if`、`totals`。本期的条件计数不能与普通次数相比。过大的基准可沿用[逐行附列](#每组有自己的门槛)或宿主已有的精确函数。
+* **基准**　用 `--arg` 或 MCP 的 `args` 传入完整 `summary`。`per_group($budget)` 也可写作 `per_group($budget: report)`。所有参数文本合计最多 4,096 个 UTF-8 字节。已保存的报告可[按回执绑定](#按回执绑定已保存的基准)。传入 `quote_wide`、`all`、单一排名的 `count_by`、`sum_by`、`max_by` 或 `group_by` 报告，须包含待比较的指标。基准可筛行，不能筛组、限单键或使用 `totals`。带 [`count_if`](#比较两期的条件计数) 的基准要求本期使用相同条件。条件计数不能与普通次数相比。过大的基准可沿用[逐行附列](#每组有自己的门槛)或宿主已有的精确函数。
 * **核对**　分组列名、顺序、类型和匹配后的整套键都要相同。在任何组筛选和排名之前，缺组、多组、重键或不完整报告都会停止交付。新增或退出的账号需先由宿主确定处理规则。宿主还要核准来源、时间段、筛选条件和单位。
 * **比较**　`jsonl.above(.mean, per_group($previous))` 用同一组上期的原始合计和次数作精确比较。`indicator` 必须使用相同条件。上期已经达到 100% 的组不会增长，其他组仍可入选。多个指标可以共用一份基准。
 * **交付**　使用报告基准时，输出自动保留 `quote_wide`。在 `check --pin`、`mica_check` 或 Rust 的 `ReportSpec.per_group` 里核对 `reference.groups` 和 `reference.sha256`。内联时摘要覆盖等号后实际传入的报告字节，空白也算在内。把它与独立核准的副本比对。完整结果保留基准摘要、组数、可选的来源回执和上榜项的实际门槛。Rust 构造列门槛时用 `reference: None`、`prior: None`。
@@ -759,6 +759,27 @@ jsonl.above(.growth_rate, ratio(1, 2))' < examples/files-grown.jsonl
 * **筛选条件**　两边需要相同的列、比较符、类型和绑定后的值。脚本中独立筛选条件的先后顺序可以不同。`> 12` 和 `>= 13` 按不同规则处理。若有意把用量与配额相比，或两期在脚本中按不同日期筛行，用 `per_group($prior)` 并自行核准差异。两期明细齐备时可以[一次扫描比较两期明细](#一次扫描比较两期明细)。
 * **交付**　在 `check --pin`、`mica_check` 或完整报告的对应 `per_group` 项里核对 `reference.same_metric` 为 `true`，Rust 用 `GroupReference.same_metric`。转发 `quote_wide` 编号时保留精确值。若两边都误选同一项目，条件仍相同。宿主还须独立核对项目、来源、期间、单位、输入约束和[核准的请求编号](#提交前记录请求编号)。
 
+### 比较两期的条件计数
+
+哪些工具的扣款次数增加了？其中谁的净用量最高？次数只算正数，求和时保留退款。以上期的[用量样例](examples/usage.jsonl)为基础，本期再加两笔扣款。
+
+```sh
+previous=$(./target/release/mica run -e 'jsonl.group_by(.tool,.units,.sum,all,count_if(.units > 0))
+jsonl.report("quote_wide")' < examples/usage.jsonl)
+{
+  cat examples/usage.jsonl
+  printf '%s\n' '{"tool":"build","units":1}' '{"tool":"test","units":7}'
+} | ./target/release/mica run --top-only --arg "previous=$previous" -e '
+jsonl.group_by(.tool,.units,.sum,1,count_if(.units > 0))
+jsonl.above(.count,same_metric($previous))
+jsonl.at_least(.prior_count,0)'
+```
+
+`build` 从两笔增加到三笔，净用量 9，排名第一。`test` 从一笔增加到两笔，净用量 7。若先筛掉退款，`test` 就会以 12 比 11 排在前面。
+
+* `count_if` 的列、比较符、类型和绑定值须完全相同，使用 `per_group` 时也一样。有记录但零次命中的组可以从零增加。缺键仍会停止交付。计算增长率需要正基数，条件计数不能作均值的分母。
+* 每组至少有一行匹配，且行数不小于命中次数。Mica 检查各组最少行数之和是否超过 `matched`。仅凭汇总无法还原每组有多少行未命中，宿主须独立核准原始报告或回执。
+
 ### 一次扫描比较两期明细
 
 两次构建的明细在同一份日志或[一组文件](#多份文件合计一次)里时，用 `jsonl.equals` 指定本期，再用 `same_metric(.build == $old: int)` 指定对照期。下面两个编号相差 1，转成 JavaScript 的 `Number` 就会合并。保留十进制文本，直接比较两期各类文件的大小，只复核增长超过 50% 的第一名。
@@ -812,7 +833,7 @@ DATA
 JavaScript 宿主可直接采用核准后的排名。若要核对增量，用 [`micaInt`](#跨语言交付大整数) 分别转换两期合计，再算 `micaInt(item.sum) - micaInt(item.thresholds.sum)`。[交接测试](tests/acceptance.py)中每笔都是安全整数，合计却超出了安全范围。两组实际分别增加 2 和 3，若将合计转成 `Number` 再相减，会得到 4 和 2，选错第一名。
 
 * **计数来源**　`.prior_count` 取同一键在对照期的 `.count`。合读明细时用 `group_by` 或 `count_by`。传入[独立报告](#按完整键对照上期报告)时，用 `same_metric($prior)` 或 `per_group($prior)`，报告须保留次数。多个指标可以共用同一份报告。只有合计、只附带门槛列、只有比值分母或同时使用不同对照来源时，无法确定上期次数。
-* **计数口径**　`indicator` 的次数包含未命中的观测，适合核对两期的超时占比。合读明细时，`count_if` 只统计各期符合该条件的行，可能为零。不能把条件计数与独立报告中的普通次数混用。两期的明细共用 500,000 行上限，分开的报告各自计数。缺组、越界或无效的增长率基准仍会停止交付，样本门槛不会掩盖错误。
+* **计数口径**　`indicator` 的次数包含未命中的观测，适合核对两期的超时占比。合读明细或使用已保存的报告时，`count_if` 只统计各期符合该条件的行，可能为零。不能把条件计数与独立报告中的普通次数混用。两期的明细共用 500,000 行上限，分开的报告各自计数。缺组、越界或无效的增长率基准仍会停止交付，样本门槛不会掩盖错误。
 * **核准**　`at_least` 包含等号，`above` 严格超过。上期次数下界为非负整数，可用参数。核对计划和报告中的 `min_prior_count`、上榜项的 `prior_count` 及本期 `count`。合读时，`prior_matched` 是上期所有匹配行数。Rust 在 `ReportSpec.min_prior_count` 中核对下界，未要求时填 `None`。样本量相同也不保证对象相同。
 
 ### 核对两期是否是同一批对象
