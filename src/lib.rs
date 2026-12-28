@@ -4215,6 +4215,16 @@ jsonl.at_least(.prior_count,$n)";
         let current = item(check("phase=2", "n=0")?)?;
         assert_eq!(current["count"], 1);
         assert_eq!(current["prior_count"], 0);
+        // Binding the upper endpoint must recheck the prior population.
+        let history = "jsonl.require_range(.n,0,$max)
+jsonl.equals(.period,2)
+jsonl.group_by(.k,.n,.sum,1,count_if(.n >= 3))
+jsonl.above(.sum,same_metric(.period == 1))
+jsonl.at_least(.prior_count,1)";
+        let t = Template::compile(history)?;
+        let err = t.bind(&["max=2"]).err().unwrap();
+        assert!(err.to_string().contains(".prior_count cannot be positive"));
+        assert_eq!(item(t.bind(&["max=4"])?)?["prior_count"], 1);
         let base = src
             .replace("$phase: int", "2")
             .replace("$old: int", "1")
@@ -6095,6 +6105,42 @@ jsonl.at_least(.count, 1)"#;
             assert!(template.bind(&[bad]).is_err());
             assert!(template.bind(&[valid])?.counts(data)?.groups > 0);
         }
+        let query = "jsonl.require_range(.duration_ms,0,130)
+jsonl.group_by(.tool,.units,.sum,1,count_if(.duration_ms > 130))";
+        // Nobody exceeds the ceiling. We still want the net amount.
+        let summary: serde_json::Value =
+            serde_json::from_slice(&Program::compile(query)?.run(data)?)?;
+        assert_eq!(
+            summary["top"],
+            serde_json::json!([{"key":"lint","count":0,"sum":9}])
+        );
+        let positive = format!("{query}\njsonl.above(.count,0)");
+        for test in ["> 130", ">= 131", "== -1", "== 131"] {
+            let err = Template::compile(&positive.replace("> 130", test))
+                .err()
+                .unwrap();
+            assert!(
+                format!("{err:#}").contains("jsonl.require_range and count_if"),
+                "{err:#}"
+            );
+        }
+        for test in ["> 129", ">= 130", "== 0", "== 130"] {
+            assert!(
+                Program::compile(&positive.replace("> 130", test))?
+                    .counts(data)?
+                    .groups
+                    > 0
+            );
+        }
+        let edge = "jsonl.require_range(.ns,$start,$end)
+jsonl.group_by(.tool,.units,.sum,1,count_if(.ns == $refund:int))
+jsonl.at_least(.count,$n)";
+        let t = Template::compile(edge)?;
+        let args = ["start=9007199254740993", "end=9007199254740994"];
+        let bind = |at, n| t.bind(&[args[0], args[1], at, n]);
+        assert!(bind("refund=9007199254740992", "n=1").is_err());
+        bind("refund=9007199254740992", "n=0")?;
+        bind("refund=9007199254740993", "n=1")?;
         Ok(())
     }
 
@@ -6559,6 +6605,27 @@ jsonl.at_least(.count, 1)"#;
     fn indicator_validation_and_binding() -> Result<()> {
         use serde_json::{json, Value};
         let base = "jsonl.group_by(.k, indicator(.v >= 3), .mean, 1)";
+        // Touching closed ranges allow equality but not a strict overrun.
+        let pair = "jsonl.require_range(.v,-10,7)
+jsonl.require_range(.budget,$lo,20)
+jsonl.group_by(.k,indicator(.v > .budget),.mean,1)
+jsonl.above(.mean,0)";
+        for (op, last) in [(">", 6), (">=", 7), ("==", 7)] {
+            let template = Template::compile(&pair.replace(">", op))?;
+            template.bind(&[&format!("lo={last}")])?;
+            let err = template.bind(&[&format!("lo={}", last + 1)]).err().unwrap();
+            assert!(err
+                .to_string()
+                .contains("jsonl.require_range and indicator"));
+        }
+        let mixed = format!("jsonl.require_range(.v,.lo,$hi)\n{base}\njsonl.above(.sum,0)");
+        let t = Template::compile(&mixed)?;
+        assert!(t.bind(&["hi=2"]).is_err());
+        t.bind(&["hi=3"])?;
+        // An unrelated placeholder must not hide a fixed contradiction.
+        assert!(Template::compile(&mixed.replace(".lo,$hi", "$lo,2")).is_err());
+        // A column upper bound supplies no constant ceiling.
+        Template::compile(&mixed.replace(".lo,$hi", "0,.hi"))?;
         let percentage = Template::compile(&format!("{base}\njsonl.at_least(.mean, $pct)"))?;
         let err = percentage.bind(&["pct=67"]).err().unwrap();
         assert!(err.to_string().contains("ratio(67, 100) in the script"));

@@ -82,6 +82,40 @@ impl CountIf {
             Self::CompareInt(c) => &c.field,
         }
     }
+
+    // Every row must satisfy these bounds before filtering. A column
+    // endpoint supplies no constant limit of its own. Keep zero hits
+    // valid unless the calling aggregate actually requires a positive hit.
+    fn excluded_by_ranges(&self, ranges: &[InputRange]) -> bool {
+        if ranges.is_empty() {
+            return false;
+        }
+        let bounds = |name: &str| {
+            ranges
+                .iter()
+                .find(|r| r.field == name)
+                .map(|r| r.bounds.constants())
+                .unwrap_or(IntegerBounds {
+                    min: i64::MIN,
+                    max: i64::MAX,
+                })
+        };
+        let left = bounds(self.field());
+        match self {
+            Self::AtLeast(c) => left.max < c.value,
+            Self::Above(c) => left.max <= c.value,
+            Self::EqualsInt(c) => !left.contains(c.value),
+            Self::Equals(_) => false,
+            Self::CompareInt(c) => {
+                let right = bounds(&c.other);
+                match c.op {
+                    ColumnOp::AtLeast => left.max < right.min,
+                    ColumnOp::Above => left.max <= right.min,
+                    ColumnOp::Equals => left.max < right.min || right.max < left.min,
+                }
+            }
+        }
+    }
 }
 
 // Never infer equality from a host schema or the spelling of an argument's
@@ -400,6 +434,11 @@ impl RangeTarget {
                 return Ok(InputBound::Field { field: name.into() });
             }
             let raw = params.operand(arg.text, arg.line, position, || slot)?;
+            // An unbound input endpoint cannot rule out a hit. Leave
+            // just that side open until binding rechecks the measures.
+            if matches!(self, Self::Input(_)) && params::parameter(arg.text).is_some() {
+                return Ok(InputBound::Integer(if lower { i64::MIN } else { i64::MAX }));
+            }
             Ok(InputBound::Integer(if lower {
                 lower_bound(raw, arg.line, position)?
             } else {
@@ -2144,17 +2183,17 @@ impl Columns {
         row: &RowRequirement,
         test: &'a CountIf,
     ) -> Option<(&'a str, &'static str)> {
-        let (name, comparison) = match test {
-            CountIf::CompareInt(c) => (&c.field, self.filters.excludes_pair(row, c)?),
-            CountIf::Equals(c) if row.excludes(&c.field, &c.value) => (&c.field, "jsonl.equals"),
-            CountIf::Above(c) if c.value == i64::MAX => (&c.field, "signed 64-bit maximum"),
+        let comparison = match test {
+            CountIf::CompareInt(c) => self.filters.excludes_pair(row, c),
+            CountIf::Equals(c) if row.excludes(&c.field, &c.value) => Some("jsonl.equals"),
+            CountIf::Above(c) if c.value == i64::MAX => Some("signed 64-bit maximum"),
             CountIf::Above(c)
                 if row
                     .equals_int
                     .iter()
                     .any(|x| x.field == c.field && x.value <= c.value) =>
             {
-                (&c.field, "jsonl.equals")
+                Some("jsonl.equals")
             }
             CountIf::EqualsInt(c)
                 if row
@@ -2162,7 +2201,7 @@ impl Columns {
                     .iter()
                     .any(|x| x.field == c.field && x.value >= c.value) =>
             {
-                (&c.field, "jsonl.above")
+                Some("jsonl.above")
             }
             CountIf::AtLeast(c)
                 if row
@@ -2170,7 +2209,7 @@ impl Columns {
                     .iter()
                     .any(|x| x.field == c.field && x.value < c.value) =>
             {
-                (&c.field, "jsonl.equals")
+                Some("jsonl.equals")
             }
             CountIf::EqualsInt(c)
                 if row
@@ -2178,7 +2217,7 @@ impl Columns {
                     .iter()
                     .any(|x| x.field == c.field && x.value != c.value) =>
             {
-                (&c.field, "jsonl.equals")
+                Some("jsonl.equals")
             }
             CountIf::EqualsInt(c)
                 if row
@@ -2186,11 +2225,15 @@ impl Columns {
                     .iter()
                     .any(|x| x.field == c.field && x.value > c.value) =>
             {
-                (&c.field, "jsonl.at_least")
+                Some("jsonl.at_least")
             }
-            _ => return None,
-        };
-        Some((name, comparison))
+            _ => None,
+        }
+        .or_else(|| {
+            test.excluded_by_ranges(self.filters.required_ranges())
+                .then_some("jsonl.require_range")
+        })?;
+        Some((test.field(), comparison))
     }
 
     fn validate_share(bound: GroupBound<MeanBound>, field: Option<&str>) -> Result<()> {

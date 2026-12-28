@@ -1195,6 +1195,44 @@ return report(run, review, reply)'''
                                   "--arg", args[1], "--arg", args[0], "--program-sha256", key),
                          dict(first, created=False))
 
+        self.check_pinned_windows(restarted, data)
+
+    def check_pinned_windows(self, client, data):
+        from report_session import report_session
+
+        # Only the original window includes the refund. Both handoffs
+        # preserve every row the proposed consumer needs.
+        start = 1_700_000_000_000_000_000
+        rows = [json.loads(line) for line in data.splitlines()]
+        raw = b"".join(json.dumps(dict(r, time_ns=start if r["units"] == -2 else start+1)).encode()+b"\n"
+                       for r in rows)
+        sender = "jsonl.at_least(.time_ns,$start)\njsonl.select(.tool:text,.units:int,.time_ns:int)"
+        receiver = 'jsonl.read("quote_wide")\njsonl.at_least(.time_ns,$start)\njsonl.sum_by(.tool,.units,1)'
+        plans = []
+        command = [*self.args, "run", "--scripts"]
+        with report_session([*command, "--quote-wide-ints"], allow_select=True) as send, \
+             report_session(command) as receive:
+            for offset, winner in enumerate([dict(key="lint", sum=9), dict(key="build", sum=10)]):
+                value = str(start+offset)
+                args = ["start="+value]
+                proposal = dict(script=receiver, args=args, from_select=dict(
+                    script=sender, args=args, quote_wide_ints=True, preserve_matches=True))
+                checked = client.tool("check", **proposal)
+                pair = client.tool("check", **proposal, pin=True)
+                for stage, key in [("from_select", "from_select"), ("consumer", "plan")]:
+                    plan = pair[stage]["plan"]
+                    self.assertEqual(plan, checked[key])
+                    self.assertEqual(plan["at_least"]["value"], value)
+                self.assertIs(pair["preserves_matches"], True)
+                plans.append(pair)
+                sent = send(value, raw, script=sender, args=args, select=True,
+                            program_sha256=pair["from_select"]["program_sha256"])
+                result = receive(value, through_binary64(sent), script=receiver, args=args,
+                                 program_sha256=pair["consumer"]["program_sha256"])
+                self.assertEqual(result["top"], [winner])
+        if shutil.which("node"):
+            self.javascript("pinned_handoff", json.dumps(plans).encode())
+
     def test_pinned_handoff(self):
         client = MCP(self.args)
         self.addCleanup(client.close)
@@ -1210,6 +1248,11 @@ return report(run, review, reply)'''
                            from_select=dict(script=sender, quote_wide_ints=True))
         self.assertEqual(pair, self.cli("check", "--pin", "--from-select", path, "--from-quote-wide-ints",
                                        "-e", receiver, *options))
+        # Either stage can require an exact joint check. Quoting the
+        # displayed plan must not repin the consumer's actual output.
+        bound = previous["plan"]["require_rows"][0]["at_least"]
+        self.assertEqual(bound["value"], lower)
+        bound["value"] = str(lower)
         self.assertEqual(pair["consumer"], previous)
         flag = "--quote-wide-ints"
         self.assertEqual(pair["from_select"], self.cli("check", "--pin", path, flag))
@@ -1805,6 +1848,29 @@ return report(run, review, reply)"""
         for expected in [True, False]:
             result = again.tool("resolve", id="review", request=job["request"], answer="reviewed")
             self.assertEqual(result["committed"], expected)
+
+        # A deadline equal to the legal maximum makes a strict overrun
+        # impossible. It must not clear a review by returning an empty list.
+        usage = ROOT/"examples/usage.jsonl"
+        shutil.copyfile(usage, self.inputs/usage.name)
+        slow = """jsonl.require_range(.duration_ms,0,$max)
+jsonl.group_by(.tool,indicator(.duration_ms > $ms),.mean,1)
+jsonl.above(.mean,0)
+await llm.analyze()"""
+        valid = dict(script=slow, args=["max=130", "ms=129"])
+        invalid = dict(script=slow, args=["max=130", "ms=130"])
+        pin = again.tool("check", **valid, pin=True)
+        task = dict(id="overrun", input=usage.name)
+        with self.assertRaisesRegex(ValueError,"require_range and indicator"):
+            again.tool("check", **invalid, pin=True)
+        with self.assertRaisesRegex(ValueError,"no matching pinned report"):
+            again.tool("submit", **task, program_sha256=pin["program_sha256"])
+        with self.assertRaisesRegex(ValueError,"require_range and indicator"):
+            again.tool("submit", **task, **invalid)
+        self.assertIn("job not found", self.cli("show", task["id"], code=1)["error"])
+        review = again.tool("submit", **task, **valid)
+        self.assertEqual(review["state"], "waiting")
+        self.assertEqual(review["summary"]["top"], [dict(key="build", count=3, sum=1)])
 
     def test_complete_interval_before_wait(self):
         q = 2**53

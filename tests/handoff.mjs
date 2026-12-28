@@ -6,6 +6,15 @@ import { partialInput, coveredPartialInput } from '../examples/partials.mjs'
 import { reviewJobReply, reviewReply, reviewByKeys, confirmedItems, selectedItems } from '../examples/review.mjs'
 
 const checks = {
+  pinned_handoff(pairs) {
+    const start = 1700000000000000000n
+    for (const stage of ["from_select", "consumer"]) {
+      const bounds = pairs.map(p => p[stage].plan.at_least.value)
+      assert.equal(Number(bounds[0]), Number(bounds[1]))
+      assert.deepEqual(bounds.map(BigInt), [start, start + 1n])
+    }
+  },
+
   peak_handoff([ticket, job, reply, receipt]) {
     const [item] = job.summary.top
     assert.equal(Number(item.max), Number(item.thresholds.max))

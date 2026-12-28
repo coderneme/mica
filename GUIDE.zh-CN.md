@@ -1296,6 +1296,7 @@ jsonl.at_least(.sum, 8)
 * 若要计算占比，用 [`indicator`](#按命中占比排名)。`count_if` 只作用于 `.count`，不改变 `matched` 或 `.sum`。次数为零的组也有合计。如果只希望为次数大于零的组等待回复，加 `jsonl.at_least(.count, 1)`。
 * 最多写一个比较。`>` 和 `>=` 用于有符号 64 位整数，`==` 用于文本或整数。右侧可用参数，比较整数时还可用[另一列](#每次调用都有自己的时限)。涉及的输入字段都遵守 `--fields` 和逐行校验。例如 `jsonl.group_by(.signature, .duration_ms, .sum, 3, count_if(.status == "failed"))` 只数失败，耗时包含成功的尝试。
 * 若行筛选和 `count_if` 在同一字段上无法同时满足，并且次数下界为正，检查会报错。允许零次时可保留这组的合计。
+* [输入范围](#交付前检查整数范围)也会限制 `count_if` 和 `indicator`。例如已声明 `jsonl.require_range(.duration_ms,0,130)`，则 `indicator(.duration_ms > 130)` 恒为零。再要求 `jsonl.above(.mean,0)`，会在扫描前报错。若恰好 130 也算命中，用 `>= 130`。比较两列时，耗时最大为 130、预算最小为 130 也能排除严格超时。Mica 检查已知边界，每次绑定参数后再核对。条件可行时，实际数据仍可能没有命中。
 
 ### 给同一份脚本传入不同的值
 
@@ -2052,7 +2053,8 @@ approved=$("$exe" check --pin "$rule" | jq -er '
 
 结果分别列出上游计划 `from_select`、它的输出格式 `output_integers` 和下游计划 `plan`。可选的 `--fields` 描述最初的输入。上游仅用于筛选的列不会自动交给下游。若把这里的求和列改成 `.units`，即使原日志中有该列也会报错。
 
-* [转发大整数](#读回宿主转发的大整数)时，可在 `jsonl.select` 中声明 [`"quote_wide"`](#重启后保留大整数)。若由宿主选择格式，检查命令加 `--from-quote-wide-ints`，真正运行上游时加 `--quote-wide-ints`。如果下游读取整数列，就要用 `jsonl.read("quote_wide")`。两段脚本中任一段要求给大整数加引号，合并检查结果中的大整数都会加引号。每份程序摘要仍按各自的输出格式核对。
+* [转发大整数](#读回宿主转发的大整数)时，可在 `jsonl.select` 中声明 [`"quote_wide"`](#重启后保留大整数)。若由宿主选择格式，检查命令加 `--from-quote-wide-ints`，真正运行上游时加 `--quote-wide-ints`。如果下游读取整数列，就要用 `jsonl.read("quote_wide")`。任一段使用大整数加引号的格式，联合检查就会给**两份计划**中的大整数加引号。带不带 `--pin` 都一样，也适用于 `--from-quote-wide-ints` 和 MCP 的 `from_select.quote_wide_ints`。每份程序摘要仍按各自的实际输出格式核对。
+* 窗口起点从 `1700000000000000000` 改为 `1700000000000000001`，可能刚好丢掉起点上的一笔退款。JavaScript 的 `Number` 会把两个门槛读成相同值。用 [`micaInt`](#跨语言交付大整数) 分别与宿主保存的原值比较。`--preserve-matches` 检查的是候选窗口的行能否保留，仍要[核对宿主批准的窗口](#独立绑定可信参数)。
 * 上游用 `--from-arg`、下游用 `--arg` 传参。两边同名的参数可以取不同值。通过 `mica_check` 检查时可以这样传入两段源码。
 
 ```json

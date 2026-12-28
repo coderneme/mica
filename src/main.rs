@@ -250,9 +250,12 @@ impl Upstream {
         };
         let (next, _) =
             program::check_plan(source, args, same_plan, downstream, false).context("consumer")?;
-        // One JSON document carries both plans. Keep wide literals in
-        // either plan exact when either script requires quoted output.
-        let display = upstream.output_integers(next.output_integers(integers));
+        // Use the effective sender mode, including --from-quote-wide-ints.
+        // Both plans share a JSON document, but keep separate output pins.
+        let display = match output {
+            JsonIntegers::QuoteWide => JsonIntegers::QuoteWide,
+            JsonIntegers::Numbers => next.output_integers(integers),
+        };
         if pin && matches!(self, Self::Partials(_)) {
             #[derive(serde::Serialize)]
             struct Pair<'a, 'b> {
