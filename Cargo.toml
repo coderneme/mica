@@ -50,3 +50,7 @@ strip = true
 # for the scanner and compiler.
 [profile.release.package.libsqlite3-sys]
 opt-level = "s"
+
+# Keep full diagnostics and help, but favor smaller code for CLI parsing.
+[profile.release.package.clap_builder]
+opt-level = "s"
