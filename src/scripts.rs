@@ -7,6 +7,7 @@ use serde_json::value::RawValue;
 use std::{
     collections::{hash_map::Entry, HashMap, HashSet},
     io::{BufRead, Read, Write},
+    rc::Rc,
 };
 
 // Only omission opts out. An explicit null must not silently remove a check.
@@ -55,39 +56,42 @@ fn read(input: impl Read, expected: Option<&InputSha256>) -> Result<Vec<plan::Na
 
 // A declaration is part of the input contract even when it has no effect on
 // the serialized plan. Never reuse an untyped check for a typed submission.
-type Templates<'a> = HashMap<(&'a str, Option<&'a str>), plan::Prepared>;
+type Templates<'a> = HashMap<(&'a str, Option<&'a str>), plan::SharedTemplate>;
 
 impl Script {
     fn template<'a, 'c>(
         &'a self,
         script: &'a str,
         cache: &'c mut Templates<'a>,
-    ) -> Result<&'c plan::Prepared> {
+    ) -> Result<&'c plan::SharedTemplate> {
         let key = (script, self.fields.as_deref());
         Ok(match cache.entry(key) {
             Entry::Occupied(e) => e.into_mut(),
-            Entry::Vacant(e) => e.insert(plan::prepare(key.0, key.1)?),
+            Entry::Vacant(e) => e.insert(plan::prepare(key.0, key.1)?.shared()),
         })
     }
 
-    fn bind(&self, template: &plan::Prepared) -> Result<(plan::Local, plan::Arguments<'_>)> {
+    fn bind(
+        &self,
+        template: &plan::SharedTemplate,
+    ) -> Result<(Rc<plan::Local>, plan::Arguments<'_>)> {
         let args = plan::arguments(&self.args)?;
         Ok((template.bind(&args)?, args))
     }
 
     fn checked(
         &self,
-        template: &plan::Prepared,
+        template: &plan::SharedTemplate,
         integers: JsonIntegers,
         allow_select: bool,
-    ) -> Result<(&[u8], plan::Local)> {
+    ) -> Result<(&[u8], Rc<plan::Local>)> {
         ensure!(self.same_plan.is_none(), "same_plan is for check only");
         ensure!(self.same_args.is_none(), "same_args is for check only");
         let (local, args) = self.bind(template)?;
         if let Some(hash) = &self.program_sha256 {
             local.verify_program(&self.script, &args, integers, hash)?;
         }
-        match &local {
+        match &*local {
             plan::Local::Report(plan) => ensure!(!plan.wait, "--scripts cannot wait for a reply"),
             plan::Local::Rows(_) => ensure!(allow_select, "--scripts needs a synchronous report"),
         }
@@ -166,7 +170,7 @@ pub fn check_scripts(input: impl Read, integers: JsonIntegers, pin: bool) -> Res
         }
         let output = local.output_integers(integers);
         // Match the object key order of a standalone CLI check.
-        let plan = output.encode(&serde_json::to_value(&local)?)?;
+        let plan = output.encode(&serde_json::to_value(&*local)?)?;
         items.push(Checked {
             id: &job.id,
             plan: RawValue::from_string(plan)?,
@@ -228,13 +232,16 @@ fn reports(
             .template(&job.script, &mut templates)
             .and_then(|template| job.checked(template, integers, false))
             .with_context(|| format!("script {}", job.id))?;
-        ready.push((job.id.as_str(), raw, local.into_report()?));
+        ready.push((job.id.as_str(), raw, local));
     }
     let scripts_compiled = templates.len();
     drop(templates);
     let mut items = Vec::with_capacity(ready.len());
-    for (id, raw, plan) in ready {
-        items.push(scan(id, raw, &plan, integers).with_context(|| format!("script {id}"))?);
+    for (id, raw, local) in ready {
+        let plan::Local::Report(plan) = &*local else {
+            anyhow::bail!("--scripts needs a synchronous report");
+        };
+        items.push(scan(id, raw, plan, integers).with_context(|| format!("script {id}"))?);
     }
     Output {
         scripts_compiled,
@@ -327,7 +334,7 @@ fn scan<'a>(
 struct Last {
     script: String,
     fields: Option<String>,
-    template: plan::Prepared,
+    template: plan::SharedTemplate,
 }
 
 impl Last {
@@ -335,11 +342,11 @@ impl Last {
         last: &mut Option<Self>,
         job: &'a Script,
         options: SessionOptions,
-    ) -> Result<(&'a [u8], plan::Local)> {
+    ) -> Result<(&'a [u8], Rc<plan::Local>)> {
         let cached = match last {
             Some(prev) if prev.script == job.script && prev.fields == job.fields => prev,
             _ => last.insert(Self {
-                template: plan::prepare(&job.script, job.fields.as_deref())?,
+                template: plan::prepare(&job.script, job.fields.as_deref())?.shared(),
                 script: job.script.clone(),
                 fields: job.fields.clone(),
             }),
@@ -756,6 +763,11 @@ mod tests {
 
     #[test]
     fn session_checks_every_binding_and_frame() -> Result<()> {
+        let fixed = plan::prepare("jsonl.count_by(.k,1)", None)?.shared();
+        let empty = plan::Arguments::new();
+        let first = fixed.bind(&empty)?;
+        assert!(Rc::ptr_eq(&first, &fixed.bind(&empty)?));
+
         let script = "jsonl.equals(.k,$name)\njsonl.count_by(.k,1)";
         let raw = "{\"k\":\"a\"}\n{\"k\":\"b\"}";
         let job = |id: &str, name: &str| json!({"id":id, "script":script, "args":[format!("name={name}")], "jsonl":raw});
@@ -777,7 +789,10 @@ mod tests {
         assert_eq!(rows.len(), 4);
         assert_eq!(rows[0]["summary"]["top"][0]["key"], "a");
         assert!(rows[1]["error"].as_str().unwrap().contains(".k is int"));
-        assert!(rows[2]["error"].is_string());
+        assert!(rows[2]["error"]
+            .as_str()
+            .unwrap()
+            .contains("missing argument $name"));
         assert_eq!(rows[3]["summary"]["top"][0]["key"], "b");
 
         let first = format!("{}\n", job("one", "a"));

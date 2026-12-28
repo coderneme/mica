@@ -13,6 +13,7 @@ mod syntax;
 mod thresholds;
 pub(super) use pairs::{ColumnCheck, Purpose};
 pub use pairs::{ColumnOp, ColumnTest};
+pub(crate) use params::SharedTemplate;
 pub use params::{
     arguments, arguments_with_reports, checked_arguments, trusted_arguments, Arguments, Prepared,
 };

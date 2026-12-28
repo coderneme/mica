@@ -370,8 +370,12 @@ impl Parameters {
             .any(|u| matches!(u.slot, Slot::Numerator(t) | Slot::Denominator(t) if t == target))
     }
 
+    fn needs_binding(&self, args: &Arguments<'_>) -> bool {
+        !self.uses.is_empty() || !args.is_empty()
+    }
+
     fn apply(&self, local: &mut Local, args: &Arguments<'_>) -> Result<()> {
-        if self.uses.is_empty() && args.is_empty() {
+        if !self.needs_binding(args) {
             return Ok(());
         }
         for (name, uses) in &self.uses {
@@ -793,7 +797,31 @@ pub struct Prepared {
     pub(super) params: Parameters,
 }
 
+// CLI arrays and sessions are synchronous. Share only the unbound plan.
+pub(crate) struct SharedTemplate {
+    local: Rc<Local>,
+    params: Parameters,
+}
+
+impl SharedTemplate {
+    pub(crate) fn bind(&self, args: &Arguments<'_>) -> Result<Rc<Local>> {
+        if !self.params.needs_binding(args) {
+            return Ok(Rc::clone(&self.local));
+        }
+        let mut local = self.local.as_ref().clone();
+        self.params.apply(&mut local, args)?;
+        Ok(Rc::new(local))
+    }
+}
+
 impl Prepared {
+    pub(crate) fn shared(self) -> SharedTemplate {
+        SharedTemplate {
+            local: Rc::new(self.local),
+            params: self.params,
+        }
+    }
+
     pub(crate) fn parse(source: &str, lookup: Lookup<'_>) -> Result<Self> {
         Self::parse_with_partials(source, lookup, None)
     }

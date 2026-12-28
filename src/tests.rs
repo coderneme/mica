@@ -936,6 +936,9 @@ fn scripts_reuse_only_the_checked_template() -> Result<()> {
         "-9007199254740993"
     );
     assert!(run_scripts(wire.as_slice(), Some(&outer), Numbers).is_err());
+    jobs[1]["args"] = json!([]);
+    let err = run_scripts(jobs.to_string().as_bytes(), None, QuoteWide).unwrap_err();
+    assert!(format!("{err:#}").contains("missing argument $name"));
     jobs[1]["args"] = json!(["name=one"]);
     let err = run_scripts(jobs.to_string().as_bytes(), None, QuoteWide).unwrap_err();
     assert!(format!("{err:#}").contains("script a: program SHA-256 mismatch"));
@@ -961,6 +964,7 @@ fn scripts_check_all_contracts_before_any_scan() -> Result<()> {
             "cannot wait",
         ),
         ("fields", json!(".k:int"), ".k is int"),
+        ("args", json!(["unused=7"]), "unused argument $unused"),
         (
             "program_sha256",
             json!("0".repeat(64)),
