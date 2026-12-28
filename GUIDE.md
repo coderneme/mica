@@ -130,9 +130,35 @@ jsonl.at_least(.sum, 11)
 
 * Declare the identity once, after the optional `jsonl.read` and before any row filters. The named form is `checked = jsonl.require_unique(rows, .event_id: int)`. The check covers every input row, including rows that subsequent filters discard. Multiple fields form a single identity. Text compares by decoded UTF-8 bytes and cannot be blank. Signed 64-bit integers follow the [input convention](#reading-integers-forwarded-by-a-host).
 * `check`, `mica_check` and summary reports list the identity fields and types in `require_unique`, sorted by field name. Rust hosts can inspect `MatchConditions.require_unique`. Fields used only for validation stay out of `select` output. A duplicate fails the entire scan. In a stored batch, no job depending on that scan is created. Other inputs proceed independently.
-* The index retains identities and row numbers for one scan. Memory grows with the number and length of identities. Omit the instruction if repeated identities are valid. Existing scripts still keep repeated rows. [One scan of multiple files](#one-report-across-files) also detects duplicates across files. Separate calls have independent indexes. The check cannot detect missing rows. To detect changes in transit, also [check the approved input](#check-the-input-approved-by-the-host).
+* The index retains identities and row numbers for one scan. Memory grows with the number and length of identities. Omit the instruction if repeated identities are valid. Existing scripts still keep repeated rows. [One scan of multiple files](#one-report-across-files) also detects duplicates across files. Separate calls have independent indexes. Uniqueness alone cannot detect missing rows. To detect changes in transit, also [check the approved input](#check-the-input-approved-by-the-host).
 
 Forwarding the event IDs 2⁵³ and 2⁵³ + 1 through JavaScript can round both to the same number, producing a duplicate error. If only the second event is present, its rounded ID remains unique. Send with `--quote-wide-ints` and put `jsonl.read("quote_wide")` before `require_unique` in the receiver to preserve both IDs.
+
+### Check an approved inventory
+
+If both builds replace `app.js` with `aux.js`, the paths remain unique and every file still has a partner. A host can approve paths before it knows the sizes. Take the expected names from an independent build plan. Hashing the data under review would miss the substitution.
+
+```sh
+expected=$(python3 - <<'PY'
+import hashlib, json
+
+paths = ["app.js", "app.css", "mark.svg", "vendor.js", "app.js.map", "theme.css"]
+lines = [(json.dumps({"path": p}, sort_keys=True, ensure_ascii=False,
+                     separators=(",", ":")) + "\n").encode("utf-8") for p in paths]
+print(hashlib.sha256(b"".join(sorted(lines))).hexdigest())
+PY
+)
+./target/release/mica run --arg "expected=$expected" -e '
+jsonl.require_unique(.path:text, inventory($expected))
+jsonl.at_least(.bytes,8192)
+jsonl.sum_by(.extension,.bytes,1)' < examples/files-grown.jsonl
+```
+
+In [this build](examples/files-grown.jsonl), `js` leads with 8,192 bytes. Reordering rows still works. Removing or renaming `theme.css` stops delivery with `inventory SHA-256 mismatch` even though the file falls below the size cutoff.
+
+* End `require_unique` with `inventory($expected)` or supply a quoted 64-digit hexadecimal digest inside `inventory(...)`. Each identity must occur exactly once across all input parts. Count trailers contribute no keys. For two builds, use `jsonl.require_unique(.build:int,.path:text,inventory($expected))` and approve every path in each build. Add [`require_pairs`](#pair-inputs-before-filtering) to catch objects moving between groups.
+* Encode each identity as one compact UTF-8 JSON object with names in lexical order and a final LF. Escape strings as above. Write integers as decimal numbers even for `quote_wide` input. Sort whole lines by bytes, concatenate and take SHA-256. The empty inventory hashes zero bytes. The host must retain every digit of wide integers.
+* `check`, `mica_check` and full summaries include `inventory_sha256` only when enabled. Rust hosts can inspect `MatchConditions.inventory_sha256`. Add `inventory_sha256: None` to existing struct literals. This option stores canonical keys and sorts their index. Other fields can change. To check all original bytes including the sizes, also [check the input digest](#check-the-input-approved-by-the-host).
 
 ### Require a matching input row
 
@@ -1584,6 +1610,7 @@ let approved = mica::MatchConditions {
     input_integers: mica::JsonIntegers::Numbers,
     input_counted: false,
     require_selection: None,
+    inventory_sha256: None,
     require_unique: BTreeMap::new(),
     require_rows: &[],
     require_ranges: &[],
@@ -1598,7 +1625,7 @@ if rule.match_conditions() != Some(approved) {
 }
 ```
 
-The host supplies the approved conditions independently. Comparing all conditions in full catches extra constraints as well as omissions. `Program::match_conditions` inspects a compiled JSONL report without reading input. Field names omit the dot. The `equals` map includes the key specified by `count_value` or `sum_value`, with JSON strings decoded. The `equals_int` map holds exact integers. The `at_least` and `above` maps hold inclusive and strict lower bounds respectively. The `compare_int` slice lists row filters comparing two columns. The `require_unique` map holds the types of the [identity fields](#reject-duplicate-identities). The `require_rows` slice holds [row requirements](#require-a-matching-input-row) in declaration order. A ranking without these constraints yields empty maps and empty slices for `compare_int`, `require_rows` and [`require_ranges`](#check-integer-ranges-before-delivery). Selections and CI programs return `None`. Before submitting, hosts can also inspect `require_unique`, `require_rows`, `require_ranges`, `equals`, `equals_int`, `at_least`, `above`, `compare_int` and the grouping field for any `only_key` in the plan from [`mica check` or `mica_check`](#check-fields-before-submission).
+The host supplies the approved conditions independently. Comparing all conditions in full catches extra constraints as well as omissions. `Program::match_conditions` inspects a compiled JSONL report without reading input. Field names omit the dot. The `equals` map includes the key specified by `count_value` or `sum_value`, with JSON strings decoded. The `equals_int` map holds exact integers. The `at_least` and `above` maps hold inclusive and strict lower bounds respectively. The `compare_int` slice lists row filters comparing two columns. The `require_unique` map holds the types of the [identity fields](#reject-duplicate-identities). `inventory_sha256` holds the optional [inventory digest](#check-an-approved-inventory). The `require_rows` slice holds [row requirements](#require-a-matching-input-row) in declaration order. A ranking without these constraints yields empty maps and empty slices for `compare_int`, `require_rows` and [`require_ranges`](#check-integer-ranges-before-delivery). Selections and CI programs return `None`. Before submitting, hosts can also inspect `require_unique`, `inventory_sha256`, `require_rows`, `require_ranges`, `equals`, `equals_int`, `at_least`, `above`, `compare_int` and the grouping field for any `only_key` in the plan from [`mica check` or `mica_check`](#check-fields-before-submission).
 
 These conditions describe which rows count on a successful run. They cannot verify the intended grouping, sum or ranking. `Program::matched` gives the host the count before ranking. Mica still validates and encodes the complete report. A top-one report may match many rows. For `jsonl.select` use `run` to get the rows.
 
@@ -1633,6 +1660,7 @@ let approved = ReportSpec {
         input_integers: mica::JsonIntegers::Numbers,
         input_counted: false,
         require_selection: None,
+        inventory_sha256: None,
         require_unique: BTreeMap::new(),
         require_rows: &[],
         require_ranges: &[],
@@ -1944,7 +1972,7 @@ The response includes `"preserves_matches":true`. Change `ms=80` to `ms=49` and 
 | [Individual files](examples/files-grown.jsonl) of at least 4,096 bytes | Review extensions totaling at least 9,000 bytes | Dropping the 2,048-byte `js` file leaves 8,192 bytes and misses a qualifying group |
 
 * The consumer's row filters and any key named by `count_value` or `sum_value` must imply **every** upstream condition. The consumer may be stricter. For example, a specific build number of 42 satisfies an upstream minimum of 40. A consumer filtering on `.used > .cap` satisfies an upstream `.used >= .cap`. Reversing the two could discard equality. Group minima, ranking, `indicator` and `count_if` cannot justify dropping input rows.
-* Mica checks each downstream `require_row` separately. If the consumer uses `require_unique` and upstream filters could drop rows, check the same identity fields before filtering in the producer. [Read all parts together](#one-report-across-files) in the producer. Checking files separately can miss duplicates across files.
+* Mica checks each downstream `require_row` separately. If the consumer uses `require_unique` and upstream filters could drop rows, check the same identity fields before filtering in the producer. If the consumer also requires an [inventory](#check-an-approved-inventory), preserve every input row. [Read all parts together](#one-report-across-files) in the producer. Checking files separately can miss duplicates across files.
 * If the consumer uses an ordinary [`require_range`](#check-integer-ranges-before-delivery) on an input column, a producer that can drop rows must check the same or tighter bounds on that column before filtering. Tighter bounds can reject more inputs and need host approval. The consumer checks bounds on sums after computing them.
 * In `mica_check`, set `"preserve_matches":true` inside `from_select`. In Rust use `Program::compile_preserving_matches(source, &sender, format)` or `Template::compile_preserving_matches`. Each binding checks the actual values. With [`--pin`](#run-the-exact-program-the-host-checked), approve the pair of plans and keep both program digests. Recheck the pair if the scripts, bindings or producer change.
 * This assumes valid original records, execution of the approved programs and an intact transfer. The check cannot enforce undeclared conditions on dropped rows or approve extra output fields. `rows` and `input_bytes` describe what the receiver actually read. Stop if the sender failed and handle an empty plain JSONL selection separately. To verify the transferred bytes, [check the input digest](#check-the-input-approved-by-the-host).

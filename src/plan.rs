@@ -435,11 +435,36 @@ pub struct RequiredSelection {
     pub fields: Vec<Selected>,
 }
 
-impl RequiredSelection {
-    fn digest(value: &str, line: usize, position: usize) -> Result<crate::InputSha256> {
+#[derive(Clone, Copy)]
+enum DigestTarget {
+    Selection,
+    Inventory,
+}
+
+impl DigestTarget {
+    fn parse(self, value: &str, line: usize, position: usize) -> Result<crate::InputSha256> {
+        let name = match self {
+            Self::Selection => "selection",
+            Self::Inventory => "inventory",
+        };
         value.parse().map_err(|error: &str| {
-            anyhow::anyhow!("line {line}, argument {position}: selection SHA-256: {error}")
+            anyhow::anyhow!("line {line}, argument {position}: {name} SHA-256: {error}")
         })
+    }
+
+    fn operand(
+        self,
+        digest: Arg<'_>,
+        position: usize,
+        params: &mut Parameters,
+    ) -> Result<crate::InputSha256> {
+        let raw = params.operand(digest.text, digest.line, position, || Slot::Digest(self))?;
+        if digest.text.starts_with('$') {
+            // Replaced at binding, before the plan can be run or inspected.
+            Ok(crate::InputSha256::of(&[]))
+        } else {
+            self.parse(&text_literal(raw, digest.line)?, digest.line, position)
+        }
     }
 }
 
@@ -449,6 +474,8 @@ struct InputRequirements {
     require_selection: Option<Box<RequiredSelection>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     require_unique: Vec<Selected>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    inventory_sha256: Option<crate::InputSha256>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     require_pairs: Vec<Selected>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -2485,6 +2512,10 @@ impl Predicates {
         self.required.as_ref().map_or(&[], |r| &r.require_unique)
     }
 
+    pub(crate) fn inventory_sha256(&self) -> Option<&crate::InputSha256> {
+        self.required.as_ref()?.inventory_sha256.as_ref()
+    }
+
     pub(crate) fn pair_identity(&self) -> &[Selected] {
         self.required.as_ref().map_or(&[], |r| &r.require_pairs)
     }
@@ -2555,13 +2586,7 @@ impl Predicates {
                     "line {n}: jsonl.require_selection must come first after any jsonl.read"
                 );
                 let layout = fields.typed(columns, second, "selection field")?;
-                let raw = params.operand(digest.text, digest.line, first, || Slot::Selection)?;
-                let sha256 = if digest.text.starts_with('$') {
-                    // Replaced at binding, before the plan can be run or inspected.
-                    crate::InputSha256::of(&[])
-                } else {
-                    RequiredSelection::digest(&text_literal(raw, digest.line)?, digest.line, first)?
-                };
+                let sha256 = DigestTarget::Selection.operand(*digest, first, params)?;
                 let required = self.required.get_or_insert_default();
                 for (i, col) in layout.iter().enumerate() {
                     required.field(&col.field, col.kind).selection = Some(i);
@@ -2659,15 +2684,24 @@ impl Predicates {
                     self.row.is_empty(),
                     "line {n}: {op} must precede row filters"
                 );
-                let (columns, before_filter) = match args {
+                let (columns, before_filter, inventory) = match args {
                     [cols @ .., mode] if pairs && mode.text == r#""before_filter""# => {
                         ensure!(
                             !cols.is_empty(),
                             "line {n}: jsonl.require_pairs needs at least one identity field"
                         );
-                        (cols, true)
+                        (cols, true, None)
                     }
-                    _ => (args, false),
+                    [cols @ .., last] if !pairs && last.text.starts_with("inventory(") => {
+                        ensure!(!cols.is_empty(), "line {n}: jsonl.require_unique needs at least one identity field");
+                        let call = last.call()?;
+                        let [digest] = call.args.as_slice() else {
+                            bail!("line {n}: inventory needs one SHA-256")
+                        };
+                        let pin = DigestTarget::Inventory.operand(*digest, first + cols.len(), params)?;
+                        (cols, false, Some(pin))
+                    }
+                    _ => (args, false, None),
                 };
                 // Reordering an identity does not change which rows conflict.
                 // Canonicalize it once, before binding and scanning.
@@ -2687,6 +2721,7 @@ impl Predicates {
                     requirements.pair_before_filter = before_filter;
                 } else {
                     requirements.require_unique = identity;
+                    requirements.inventory_sha256 = inventory;
                 }
                 return Ok(None);
             }

@@ -1,9 +1,21 @@
 //! Scan-local identity checks. Neither the keys nor the index cross a wait.
 use super::required::Value;
+use crate::{plan::Selected, InputSha256};
 use anyhow::{ensure, Context, Result};
 use hashbrown::{hash_table::Entry, HashTable};
 use serde::de::Error;
+use sha2::{Digest, Sha256};
 use std::hash::{BuildHasher, RandomState};
+
+struct Inventory {
+    expected: InputSha256,
+    prefixes: Vec<Vec<u8>>,
+}
+
+fn key<'a>(bytes: &'a [u8], offsets: &[u32], n: u32) -> &'a [u8] {
+    let i = n as usize;
+    &bytes[offsets[i - 1] as usize..offsets[i] as usize]
+}
 
 pub(super) struct Unique {
     parts: Vec<Vec<u8>>,
@@ -11,11 +23,31 @@ pub(super) struct Unique {
     offsets: Vec<u32>,
     seen: HashTable<u32>,
     hasher: RandomState,
+    inventory: Option<Box<Inventory>>,
 }
 
 impl Unique {
-    pub fn new(width: usize) -> Option<Box<Self>> {
-        (width != 0).then(|| Box::new(Self::index(width)))
+    pub fn new(fields: &[Selected], expected: Option<&InputSha256>) -> Option<Box<Self>> {
+        if fields.is_empty() {
+            return None;
+        }
+        let mut index = Self::index(fields.len());
+        index.inventory = expected.map(|digest| {
+            // The plan already sorted these ASCII identifiers by name.
+            let prefixes = fields
+                .iter()
+                .enumerate()
+                .map(|(i, col)| {
+                    let separator = if i == 0 { '{' } else { ',' };
+                    format!("{separator}\"{}\":", col.field).into_bytes()
+                })
+                .collect();
+            Box::new(Inventory {
+                expected: digest.clone(),
+                prefixes,
+            })
+        });
+        Some(Box::new(index))
     }
 
     fn index(width: usize) -> Self {
@@ -25,6 +57,7 @@ impl Unique {
             offsets: vec![0],
             seen: HashTable::new(),
             hasher: RandomState::new(),
+            inventory: None,
         }
     }
 
@@ -33,12 +66,22 @@ impl Unique {
     pub fn write<E: Error>(&mut self, slot: usize, name: &str, value: Value<'_>) -> Result<(), E> {
         let part = &mut self.parts[slot];
         debug_assert!(part.is_empty());
+        if matches!(value, Value::Text(s) if s.trim().is_empty()) {
+            return Err(E::custom(format_args!("blank identity field .{name}")));
+        }
+        if let Some(inventory) = &self.inventory {
+            // One representation for exact duplicate detection and the digest.
+            // Decoded integers always use decimal digits, even on quote_wide input.
+            part.extend_from_slice(&inventory.prefixes[slot]);
+            serde_json::to_writer(&mut *part, &value).map_err(E::custom)?;
+            if slot + 1 == inventory.prefixes.len() {
+                part.extend_from_slice(b"}\n");
+            }
+            return Ok(());
+        }
         match value {
             Value::Int(n) => part.extend(n.to_le_bytes()),
             Value::Text(s) => {
-                if s.trim().is_empty() {
-                    return Err(E::custom(format_args!("blank identity field .{name}")));
-                }
                 // Length prefixes keep arbitrary text components unambiguous.
                 part.extend((s.len() as u32).to_le_bytes());
                 part.extend_from_slice(s.as_bytes());
@@ -57,10 +100,7 @@ impl Unique {
         let n = u32::try_from(self.offsets.len())?;
         self.offsets
             .push(u32::try_from(self.bytes.len()).context("identity index too large")?);
-        let key = |n: u32| {
-            let i = n as usize;
-            &self.bytes[self.offsets[i - 1] as usize..self.offsets[i] as usize]
-        };
+        let key = |n| key(&self.bytes, &self.offsets, n);
         let hash = |&n: &u32| self.hasher.hash_one(key(n));
         // A hash match alone never makes two rows equal.
         match self
@@ -85,6 +125,28 @@ impl Unique {
         ensure!(
             u64::from(first) == row,
             "duplicate identity at rows {first} and {row}"
+        );
+        Ok(())
+    }
+
+    pub fn check_inventory(self) -> Result<()> {
+        let Some(inventory) = self.inventory else {
+            return Ok(());
+        };
+        // Release the hash table before sorting just the slot numbers. Read
+        // the canonical lines directly from the combined, scan-local index.
+        drop(self.seen);
+        drop(self.parts);
+        let line = |&n: &u32| key(&self.bytes, &self.offsets, n);
+        let mut order: Vec<u32> = (1..=u32::try_from(self.offsets.len() - 1)?).collect();
+        order.sort_unstable_by(|a, b| line(a).cmp(line(b)));
+        let mut hash = Sha256::new();
+        for n in &order {
+            hash.update(line(n));
+        }
+        ensure!(
+            format!("{:x}", hash.finalize()) == inventory.expected.as_str(),
+            "jsonl.require_unique: inventory SHA-256 mismatch"
         );
         Ok(())
     }

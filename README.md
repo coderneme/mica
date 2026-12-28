@@ -79,6 +79,7 @@ Leave off `--top-only` for the full report. It tells you how many rows matched a
 | Recover a missing receipt after an input changes | [Record request IDs before submission](GUIDE.md#record-request-ids-before-submission) and check the saved job with `show --request` |
 | Detect missing rows or whole files in transit | Use [`--input-sha256`](GUIDE.md#check-the-input-approved-by-the-host) for one input or [the ordered file list](GUIDE.md#check-the-whole-file-list) |
 | Stop on a repeated file path or billing event | Declare the [unique identity](GUIDE.md#reject-duplicate-identities) before filtering |
+| Did both builds measure the intended files? | Check an [approved inventory](GUIDE.md#check-an-approved-inventory) for omissions or substitutions shared by both builds |
 | Select one billing cycle or build ID | [Match an exact integer](GUIDE.md#match-an-exact-integer) with `jsonl.equals` |
 | Distinguish a small file from a missing inventory entry | [Require a matching input row](GUIDE.md#require-a-matching-input-row) before filtering |
 | A host that accepts only a limited integer range | Check each input value or final group sum with [`jsonl.require_range`](GUIDE.md#check-integer-ranges-before-delivery) |

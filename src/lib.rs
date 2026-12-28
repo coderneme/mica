@@ -140,6 +140,8 @@ pub struct MatchConditions<'a> {
     pub require_selection: Option<&'a RequiredSelection>,
     /// The identity checked across all input rows, before filters. Empty disables it.
     pub require_unique: BTreeMap<&'a str, FieldType>,
+    /// Optional digest of the sorted, typed identities before filtering.
+    pub inventory_sha256: Option<&'a InputSha256>,
     /// Each requirement must hold on at least one complete row before filtering.
     pub require_rows: &'a [RowRequirement],
     /// Every row must satisfy these inclusive bounds, even if filtered out.
@@ -160,6 +162,7 @@ impl<'a> MatchConditions<'a> {
             input_integers: filters.input_integers,
             input_counted: filters.input_counted,
             require_selection: filters.required_selection(),
+            inventory_sha256: filters.inventory_sha256(),
             require_rows: filters.required_rows(),
             require_ranges: filters.required_ranges(),
             compare_int: &filters.row.compare_int,
@@ -5706,6 +5709,7 @@ jsonl.count_value(.tool, "format,\u0020lint")"#;
             input_integers: JsonIntegers::Numbers,
             input_counted: false,
             require_selection: None,
+            inventory_sha256: None,
             require_unique: BTreeMap::new(),
             require_rows: &[],
             require_ranges: &[],
@@ -7995,6 +7999,92 @@ jsonl.equals(.project, $project)"#;
         // No earlier success or failure may leave identifiers in a later scan.
         assert_eq!(web.matched(&rows[..])?, 2);
         assert_eq!(select.run_with_integers(&rows[..], QuoteWide)?, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn inventory_of_typed_identities() -> Result<()> {
+        // Fixed independently of both the measurement and the input order.
+        let canonical = r#"{"id":-9,"name":"雪\n\""}
+{"id":9007199254740993,"name":"ok"}
+"#;
+        let pin = InputSha256::of(canonical.as_bytes());
+        let arg = format!("keys={}", pin.as_str().to_ascii_uppercase());
+        let src = r#"jsonl.read("quote_wide","counted")
+jsonl.require_unique(.name:text,.id:int,inventory($keys:text))
+jsonl.at_least(.ms,10)
+jsonl.sum_by(.team,.ms,all)"#;
+        let template = Template::compile(src)?;
+        assert!(template.bind(&["keys=abc"]).is_err());
+        let p = template.bind(&[&arg])?;
+        assert_eq!(p.match_conditions().unwrap().inventory_sha256, Some(&pin));
+        let literal = src
+            .replace(".name:text,.id:int", ".id:int,.name:text")
+            .replace("$keys:text", &format!("\"{pin}\""));
+        assert_eq!(p.report_spec(), Program::compile(&literal)?.report_spec());
+        let first = r#"{"ms":11,"name":"ok","id":"9007199254740993","team":"a"}
+["rows",1]"#;
+        let last = r#"{"id":-9,"ms":1,"name":"\u96ea\n\"","team":"b"}
+["rows",1]"#;
+        let empty = r#"["rows",0]"#;
+        fn parts<'a>(a: &'a str, b: &'a str) -> [InputPart<&'a [u8]>; 2] {
+            [a.as_bytes(), b.as_bytes()].map(InputPart::new)
+        }
+        let run = |a: &str, b: &str| p.run_parts(parts(a, b), JsonIntegers::Numbers);
+        assert_eq!(run(first, last)?, run(last, first)?);
+        assert_eq!(p.counts_parts(parts(last, first))?.matched, 1);
+        let select = Template::compile(&src.replace("sum_by(.team,.ms,all)", "select(.ms:int)"))?
+            .bind(&[&arg])?;
+        assert_eq!(
+            select.run_parts(parts(first, last), JsonIntegers::Numbers)?,
+            b"{\"ms\":11}\n"
+        );
+        for bad in [
+            empty,
+            first,
+            &last.replace("-9", "-8"),
+            &last.replace(r"\u96ea", "x"),
+        ] {
+            assert!(p.counts_parts(parts(first, bad)).is_err());
+            assert!(select
+                .run_parts(parts(first, bad), JsonIntegers::Numbers)
+                .is_err());
+        }
+        assert!(format!("{:#}", run(first, first).unwrap_err()).contains("duplicate identity"));
+        let text = Template::compile(&src.replace(".id:int", ".id:text"))?.bind(&[&arg])?;
+        let as_text = last.replace("-9", r#""-9""#);
+        assert!(text
+            .counts_parts(parts(first, &as_text))
+            .unwrap_err()
+            .to_string()
+            .contains("inventory"));
+        let zero = template.bind(&[&format!("keys={}", InputSha256::of(&[]))])?;
+        assert_eq!(zero.matched(empty.as_bytes())?, 0);
+        assert!(zero.run(last.as_bytes()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn check_inventory_contract() -> Result<()> {
+        let src = "jsonl.require_unique(.id:int,inventory($keys))\njsonl.count_by(.tool,1)";
+        for bad in [
+            src.replace(".id:int,", ""),
+            src.replace("$keys", "\"x\""),
+            src.replace("$keys", "$keys:int"),
+            src.replace("$keys", "$a,$b"),
+            src.replace("inventory($keys)", "inventory($keys),.tool:text"),
+            src.replace("require_unique", "require_pairs"),
+        ] {
+            assert!(Template::compile(&bad).is_err(), "{bad}");
+        }
+        let sender = "jsonl.select(.id:int,.tool:text)";
+        let early = Program::compile(&format!(
+            "jsonl.require_unique(.id:int)\njsonl.at_least(.id,1)\n{sender}"
+        ))?;
+        let numbers = JsonIntegers::Numbers;
+        Template::compile_after(src, &early, numbers)?;
+        assert!(Template::compile_preserving_matches(src, &early, numbers).is_err());
+        Template::compile_preserving_matches(src, &Program::compile(sender)?, numbers)?;
         Ok(())
     }
 

@@ -79,6 +79,7 @@ cargo build --release --locked --bin mica
 | 提交回执丢失，原文件又已更新 | [提交前记录请求编号](GUIDE.zh-CN.md#提交前记录请求编号)，用 `show --request` 核对已保存的任务 |
 | 转发后发现漏行或漏文件 | 用 [`--input-sha256`](GUIDE.zh-CN.md#核对宿主批准的输入) 核对单份输入或[整份文件清单](GUIDE.zh-CN.md#核对整份文件清单) |
 | 文件路径或扣款事件重复时停止 | 在筛选前[声明唯一标识](GUIDE.zh-CN.md#声明唯一标识) |
+| 两次构建是否都测了指定文件 | 用[独立清单](GUIDE.zh-CN.md#核对预先批准的标识清单)查出两边一起漏掉或换掉的文件 |
 | 只看指定账期或构建编号 | 用 `jsonl.equals` [精确匹配整数](GUIDE.zh-CN.md#精确匹配整数) |
 | 区分文件未超限和清单漏报文件 | 在筛选前[要求输入中有指定记录](GUIDE.zh-CN.md#要求输入中有指定记录) |
 | 宿主只能接收限定范围的整数 | 用 [`jsonl.require_range`](GUIDE.zh-CN.md#交付前检查整数范围) 检查每行的值或每组的最终合计 |

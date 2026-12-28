@@ -134,7 +134,7 @@ impl<'a> RequiredRows<'a> {
         Self {
             fields,
             selection: SelectionDigest::new(filters),
-            unique: Unique::new(filters.identity().len()),
+            unique: Unique::new(filters.identity(), filters.inventory_sha256()),
             pairs: Pairs::new(filters.pair_identity().len()),
             rows,
             ranges,
@@ -283,7 +283,9 @@ impl<'a> RequiredRows<'a> {
     }
 
     pub fn finish(&mut self, rows: u64) -> Result<()> {
-        self.unique = None;
+        if let Some(index) = self.unique.take() {
+            index.check_inventory()?;
+        }
         if let Some(check) = self.selection.take() {
             check.finish(rows)?;
         }

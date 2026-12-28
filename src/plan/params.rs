@@ -136,7 +136,7 @@ pub(super) fn parameter(raw: &str) -> Option<(&str, Option<&str>)> {
 
 pub(super) enum Slot {
     Row(Comparison, String),
-    Selection,
+    Digest(DigestTarget),
     Key,
     Total { field: GroupField, strict: bool },
     Maximum(GroupField),
@@ -166,7 +166,7 @@ enum ArgumentType {
 impl Slot {
     fn kind(&self) -> ArgumentType {
         ArgumentType::Scalar(match self {
-            Self::Key | Self::Selection => Kind::Text,
+            Self::Key | Self::Digest(_) => Kind::Text,
             Self::GroupReport(_) => return ArgumentType::Report,
             Self::Row(op, _) | Self::Required(_, op, _) => op.kind(),
             Self::GroupTest(kind) | Self::Prior(_, kind) => *kind,
@@ -622,13 +622,25 @@ impl Use {
             },
         };
         let (row, op, name) = match &self.slot {
-            Slot::Selection => {
-                let rule = filters
+            Slot::Digest(target) => {
+                let required = filters
                     .required
                     .as_mut()
-                    .and_then(|r| r.require_selection.as_mut())
-                    .context("parameter has no matching selection")?;
-                rule.sha256 = RequiredSelection::digest(value, n, pos)?;
+                    .context("parameter has no matching input requirement")?;
+                let pin = match target {
+                    DigestTarget::Selection => {
+                        &mut required
+                            .require_selection
+                            .as_mut()
+                            .context("parameter has no matching selection")?
+                            .sha256
+                    }
+                    DigestTarget::Inventory => required
+                        .inventory_sha256
+                        .as_mut()
+                        .context("parameter has no matching inventory")?,
+                };
+                *pin = target.parse(value, n, pos)?;
                 return Ok(());
             }
             Slot::RangeMin(RangeTarget::Input(i)) | Slot::RangeMax(RangeTarget::Input(i)) => {

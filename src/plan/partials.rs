@@ -296,6 +296,7 @@ fn check_rule(rule: &Map<String, Value>, receiver: &Columns, keys: &[Selected]) 
                     | "input_counted"
                     | "input_integers"
                     | "require_unique"
+                    | "inventory_sha256"
                     | "require_selection"
                     | "require_rows"
                     | "require_ranges"

@@ -130,9 +130,35 @@ jsonl.at_least(.sum, 11)
 
 * 在可选的 `jsonl.read` 后、任何行筛选前声明一次。完整写法为 `checked = jsonl.require_unique(rows, .event_id: int)`。整份输入的每一行都要检查，包括后续不会命中的行。多列合起来构成一个标识。`text` 按 JSON 解码后的 UTF-8 字节比较，不能全为空白。`int` 用有符号 64 位整数，遵守[读取大整数的约定](#读回宿主转发的大整数)。
 * `check`、`mica_check` 和汇总报告的 `require_unique` 列出按字段名排序的字段和类型。Rust 用 `MatchConditions.require_unique` 核对。只做检查的列不会自动加入 `select` 输出。重复时整次扫描失败，持久化批处理里依赖该次扫描的任务都不会创建。其他输入各自处理。
-* 索引只在一次扫描内保存标识和行号，内存随标识数量和长度增加。需要允许同一标识重复时省略这条指令，原有脚本仍保留重复行。[一次读多份文件](#多份文件合计一次)时也能发现跨文件的重复。分开运行时不共享标识。它不能发现缺行。若需要确认转发时没有改动，另行[核对批准的输入](#核对宿主批准的输入)。
+* 索引只在一次扫描内保存标识和行号，内存随标识数量和长度增加。需要允许同一标识重复时省略这条指令，原有脚本仍保留重复行。[一次读多份文件](#多份文件合计一次)时也能发现跨文件的重复。分开运行时不共享标识。只检查唯一性时无法发现缺行。若需要确认转发时没有改动，另行[核对批准的输入](#核对宿主批准的输入)。
 
 JavaScript 转发时，`2⁵³` 和 `2⁵³ + 1` 两个事件号可能变成相同的数字。此时重复报错也可能来自转发损失。若只有后一条记录，转发后它仍然唯一。发送端用 `--quote-wide-ints`，接收脚本在 `require_unique` 之前写 `jsonl.read("quote_wide")`，可以保留原来的两个编号。
+
+### 核对预先批准的标识清单
+
+两次构建都把 `app.js` 换成 `aux.js`，路径仍然唯一，前后也能逐一配对。宿主若已知道要测哪些文件，可以在文件大小还未知时批准路径清单。请从独立的构建计划取得路径，直接从待验数据生成摘要会漏掉这种替换。
+
+```sh
+expected=$(python3 - <<'PY'
+import hashlib, json
+
+paths = ["app.js", "app.css", "mark.svg", "vendor.js", "app.js.map", "theme.css"]
+lines = [(json.dumps({"path": p}, sort_keys=True, ensure_ascii=False,
+                     separators=(",", ":")) + "\n").encode("utf-8") for p in paths]
+print(hashlib.sha256(b"".join(sorted(lines))).hexdigest())
+PY
+)
+./target/release/mica run --arg "expected=$expected" -e '
+jsonl.require_unique(.path:text, inventory($expected))
+jsonl.at_least(.bytes,8192)
+jsonl.sum_by(.extension,.bytes,1)' < examples/files-grown.jsonl
+```
+
+[本次构建](examples/files-grown.jsonl)排在首位的是 `js`，共 8,192 字节。调换行序仍通过。删掉或改名 `theme.css` 会报 `inventory SHA-256 mismatch`，即使该文件小于筛选下限，也不会交付结果。
+
+* 把 `inventory($expected)` 放在 `require_unique` 最后，或传入带引号的 64 位十六进制摘要。每个标识必须恰好出现一次。多份输入合并检查，忽略计数尾行。跨期时可用 `jsonl.require_unique(.build:int,.path:text,inventory($expected))`，清单列出各期所有路径。另用 [`require_pairs`](#先配对再筛行) 检查对象是否换了组。
+* 每个标识按字段名字典序写成一行紧凑 UTF-8 JSON 对象，行末加一个 LF。文本按上例转义，整数写十进制数字，`quote_wide` 输入也一样。按整行字节升序拼接，计算 SHA-256。空清单对应空字节串。宿主处理大整数时要保留所有数位。
+* `check`、`mica_check` 和完整报告只在启用时增加 `inventory_sha256`。Rust 宿主核对 `MatchConditions.inventory_sha256`，手写结构体时为原有规则补 `inventory_sha256: None`。启用后会存储规范化的标识并排序索引。清单不约束其余列。若要核对文件大小等所有原始内容，请另行[核对输入摘要](#核对宿主批准的输入)。
 
 ### 要求输入中有指定记录
 
@@ -1584,6 +1610,7 @@ let approved = mica::MatchConditions {
     input_integers: mica::JsonIntegers::Numbers,
     input_counted: false,
     require_selection: None,
+    inventory_sha256: None,
     require_unique: BTreeMap::new(),
     require_rows: &[],
     require_ranges: &[],
@@ -1598,7 +1625,7 @@ if rule.match_conditions() != Some(approved) {
 }
 ```
 
-宿主独立给出允许的条件。逐项比较完整的条件可以发现新增或遗漏的约束。`Program::match_conditions` 查看编译后的 JSONL 汇总规则，字段名不带点号。`equals` 包括 `count_value` 和 `sum_value` 指定的键，文本已经过 JSON 解码。`equals_int` 保留精确匹配的整数，`at_least` 和 `above` 分别保留含等号和严格下界，`compare_int` 列出两列之间的行筛选条件。`require_unique` 记录[唯一标识](#声明唯一标识)各列的类型。`require_rows` 按顺序保存[必需记录](#要求输入中有指定记录)的条件。没有这些约束时，各表为空，`compare_int`、`require_rows` 和 [`require_ranges`](#交付前检查整数范围) 都为 `&[]`。`select` 和 CI 脚本返回 `None`。提交前，宿主也可核对 [`mica check` 或 `mica_check`](#在提交前检查字段) 返回的 `require_unique`、`require_rows`、`require_ranges`、`equals`、`equals_int`、`at_least`、`above`、`compare_int` 及 `only_key` 对应的分组字段。
+宿主独立给出允许的条件。逐项比较完整的条件可以发现新增或遗漏的约束。`Program::match_conditions` 查看编译后的 JSONL 汇总规则，字段名不带点号。`equals` 包括 `count_value` 和 `sum_value` 指定的键，文本已经过 JSON 解码。`equals_int` 保留精确匹配的整数，`at_least` 和 `above` 分别保留含等号和严格下界，`compare_int` 列出两列之间的行筛选条件。`require_unique` 记录[唯一标识](#声明唯一标识)各列的类型。`inventory_sha256` 是可选的[清单摘要](#核对预先批准的标识清单)。`require_rows` 按顺序保存[必需记录](#要求输入中有指定记录)的条件。没有这些约束时，各表为空，`compare_int`、`require_rows` 和 [`require_ranges`](#交付前检查整数范围) 都为 `&[]`。`select` 和 CI 脚本返回 `None`。提交前，宿主也可核对 [`mica check` 或 `mica_check`](#在提交前检查字段) 返回的 `require_unique`、`inventory_sha256`、`require_rows`、`require_ranges`、`equals`、`equals_int`、`at_least`、`above`、`compare_int` 及 `only_key` 对应的分组字段。
 
 这些条件仅说明报告成功时哪些行计入命中数。它们不保证分组、求和或排名符合任务要求。`Program::matched` 直接返回排名截断之前的命中数，仍校验和编码完整报告。即使只显示排名第一的组，也可能有多行命中。需要 `jsonl.select` 的逐行结果时用 `run`。
 
@@ -1633,6 +1660,7 @@ let approved = ReportSpec {
         input_integers: mica::JsonIntegers::Numbers,
         input_counted: false,
         require_selection: None,
+        inventory_sha256: None,
         require_unique: BTreeMap::new(),
         require_rows: &[],
         require_ranges: &[],
@@ -1944,7 +1972,7 @@ jsonl.group_by(.tool, .duration_ms, .mean, 1)' --arg ms=80
 | [单个文件](examples/files-grown.jsonl)至少 4,096 字节 | 同一扩展名合计至少 9,000 字节就送审 | `js` 的 8,192 和 2,048 必须相加，筛掉后者会漏审 |
 
 * 下游的行筛选和 `count_value`、`sum_value` 指定的键必须保证匹配行通过上游的**每个**条件。条件可以更严格，例如下游精确匹配构建号 42，上游只要求至少 40。下游按 `.used > .cap` 筛行足以保证上游的 `.used >= .cap`，反过来会漏掉相等的行。合计门槛、排名、`indicator` 和 `count_if` 都不能证明哪些行可删除。
-* 每条下游 `require_row` 单独核对。下游若有 `require_unique`，上游一旦可能删行，就要在筛选前对同一组字段检查唯一性。跨文件时把整份输入交给上游[一次检查](#多份文件合计一次)。分开检查各份文件可能漏掉跨文件的重复。
+* 每条下游 `require_row` 单独核对。下游若有 `require_unique`，上游一旦可能删行，就要在筛选前对同一组字段检查唯一性。下游如果还要求[清单摘要](#核对预先批准的标识清单)，上游必须保留所有行。跨文件时把整份输入交给上游[一次检查](#多份文件合计一次)。分开检查各份文件可能漏掉跨文件的重复。
 * 下游若对原始列使用普通的 [`require_range`](#交付前检查整数范围)，可能删行的上游必须在筛选前对同一列检查相同或更窄的范围。上游范围更窄会拒绝更多输入，宿主须批准这个差异。下游的合计范围只在计算出合计后检查。
 * `mica_check` 在 `from_select` 对象中传 `"preserve_matches":true`。Rust 用 `Program::compile_preserving_matches(source, &sender, format)` 或 `Template::compile_preserving_matches`。每次绑定都按实际值核对。与 [`--pin`](#运行宿主核准的程序) 合用时，保存两份程序摘要并核准这对计划。更换脚本、参数或对应的发送端时重新检查。
 * 检查假设原始记录符合字段约定，两端按核准计划执行，转发内容完整。它不会验证被删行中未声明的约束，也不会批准额外输出列。`rows` 和 `input_bytes` 统计接收端实际读取的内容。上游失败时停止交付，普通 JSONL 成功但输出为空时单独处理。要核对转发后的字节，用[输入摘要](#核对宿主批准的输入)。

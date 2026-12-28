@@ -105,6 +105,7 @@ case "$mode" in
             tests::rank_integer_keys_by_value_across_parts tests::preserve_mixed_keys_through_typed_selection \
             tests::check_numeric_keys_including_skipped_rows \
             tests::require_unique_before_filtering_or_forwarding tests::validate_typed_identity_fields \
+            tests::inventory_of_typed_identities tests::check_inventory_contract \
             plan::tests::ranking_lists_have_two_distinct_measures tests::rank_ties_before_truncation tests::separate_rankings_share_checked_groups \
             tests::group_upper_bounds_before_ranking tests::check_upper_bounds_when_binding \
             tests::ascending_rankings_keep_exact_scores_and_key_order \

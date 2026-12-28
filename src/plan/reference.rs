@@ -361,7 +361,7 @@ impl Report<'_> {
         for field in self.extra.keys() {
             ensure!(
                 matches!(field.as_str(), "input_counted" | "input_integers" | "require_unique"
-                    | "require_rows" | "require_ranges" | "require_selection" | "require_sum"),
+                    | "inventory_sha256" | "require_rows" | "require_ranges" | "require_selection" | "require_sum"),
                 "unsupported reference field {field}, use a single ranking without group filters, count_if or totals"
             );
         }

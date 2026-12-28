@@ -2183,6 +2183,43 @@ return report(run, g, answer)"""
         self.assertEqual(saved["summary"]["top"]["increases"][0]["presence"],"current_only")
         self.assertEqual(saved["summary"]["equals_int"],dict(field="build",value=str(base+1)))
 
+        # Both builds can silently substitute or omit the same file. Approve
+        # the names independently, before knowing either set of measurements.
+        names = ["app.js", "app.css", "mark.svg", "vendor.js", "app.js.map", "theme.css"]
+        lines = ((json.dumps(dict(build=n, path=k), separators=(",", ":"))+"\n").encode()
+                 for n in (base, base+1) for k in names)
+        inventory = sha256(b"".join(sorted(lines))).hexdigest()
+        guarded = code.replace("p = jsonl.require_pairs(r,",
+            "u = jsonl.require_unique(r,.path:text,.build:int,inventory($keys))\np = jsonl.require_pairs(u,")
+        argv = [*args, "keys="+inventory]
+        host = MCP(self.args)
+        self.addCleanup(host.close)
+        rule = host.tool("check",script=guarded,args=argv,pin=True)
+        flags = [s for arg in argv for s in ("--arg",arg)]
+        self.assertEqual(rule,self.cli("check","-e",guarded,*flags,"--pin"))
+        self.assertEqual(rule["plan"]["inventory_sha256"],inventory)
+        self.assertNotEqual(digest,rule["program_sha256"])
+        job = dict(id="approved",input=[grown,old])
+        pin = host.tool("check",script=guarded,args=argv,requests=[job],pin=True)
+        changed = []
+        for item in job["input"]:
+            data = (self.inputs/item["input"]).read_bytes().replace(b"theme.css",b"other.css")
+            path = self.inputs/("changed-"+item["input"])
+            path.write_bytes(data)
+            changed.append(dict(input=path.name,input_sha256=sha256(data).hexdigest()))
+        for bad in [changed, [missing,part("short","files.jsonl",base,True)]]:
+            with self.assertRaisesRegex(ValueError, "inventory SHA-256 mismatch"):
+                host.tool("submit",id=job["id"],input=bad,program_sha256=rule["program_sha256"])
+            self.assertIn("job not found",self.cli("show",job["id"],code=1)["error"])
+        request = pin["requests"][0]["request"]
+        done = host.tool("submit",**job,request=request,program_sha256=rule["program_sha256"])
+        self.assertEqual(done["state"],"waiting")
+        host.close()
+        summary = self.cli("show",job["id"],"--request",request)["summary"]
+        self.assertEqual(summary.pop("inventory_sha256"),inventory)
+        self.assertEqual(summary.pop("require_unique"),rule["plan"]["require_unique"])
+        self.assertEqual(summary,saved["summary"])
+
     def test_prior_count_handoff(self):
         from hashlib import sha256
 

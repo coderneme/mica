@@ -159,6 +159,10 @@ impl Local {
     }
 
     pub(super) fn check_identity(&self, upstream: &[Selected]) -> Result<()> {
+        ensure!(
+            self.consumer().0.inventory_sha256().is_none(),
+            "upstream filtering may hide rows from downstream inventory, preserve all input rows"
+        );
         // Uniqueness runs before downstream filters. Moving the same check
         // before upstream filtering protects even duplicates outside the query.
         let required = self.consumer().0.identity();
