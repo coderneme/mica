@@ -1635,7 +1635,14 @@ impl Local {
         use sha2::{Digest, Sha256};
         let output = self.output_integers(output);
         let mut hash = Sha256::new();
-        serde_json::to_writer(&mut hash, &("mica/program/v1", source, args, self, output))?;
+        {
+            use std::io::{BufWriter, Write};
+            // Combine short JSON writes without materializing the whole program.
+            let mut out = BufWriter::with_capacity(512, &mut hash);
+            JsonIntegers::Numbers
+                .write(&mut out, &("mica/program/v1", source, args, self, output))?;
+            out.flush()?;
+        }
         Ok(format!("{:x}", hash.finalize()))
     }
 
@@ -1784,7 +1791,13 @@ fn valid_name(name: &str) -> bool {
 }
 
 pub fn valid_key(name: &str) -> bool {
-    !name.trim().is_empty() && name.len() <= TEXT_LIMIT && !name.chars().any(char::is_control)
+    if name.len() > TEXT_LIMIT {
+        return false;
+    }
+    if name.is_ascii() {
+        return !name.trim_ascii().is_empty() && !name.as_bytes().iter().any(u8::is_ascii_control);
+    }
+    !name.trim().is_empty() && !name.chars().any(char::is_control)
 }
 
 fn text_literal(literal: &str, line: usize) -> Result<String> {

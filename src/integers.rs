@@ -52,12 +52,16 @@ impl JsonIntegers {
 
     #[doc(hidden)]
     pub fn encode(self, value: &impl Serialize) -> Result<String> {
-        if self == Self::Numbers {
-            return Ok(serde_json::to_string(value)?);
-        }
-        let mut bytes = Vec::new();
-        value.serialize(&mut Serializer::with_formatter(&mut bytes, self))?;
+        let mut bytes = Vec::with_capacity(128);
+        self.write(&mut bytes, value)?;
         Ok(String::from_utf8(bytes)?)
+    }
+
+    // Share one serializer for the same plan type across output modes and
+    // destinations. Only the writer needs dynamic dispatch.
+    pub(crate) fn write(self, out: &mut dyn Write, value: &impl Serialize) -> Result<()> {
+        value.serialize(&mut Serializer::with_formatter(out, self))?;
+        Ok(())
     }
 }
 

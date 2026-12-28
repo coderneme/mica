@@ -105,6 +105,60 @@ jsonl.count_by(.tool, 1)"#;
 }
 
 #[test]
+fn check_filtered_rows_and_group_names() -> Result<()> {
+    let script = "jsonl.equals(.state,\"ok\")\njsonl.at_least(.n,1)\njsonl.count_by(.k,1)";
+    let program = Program::compile(script)?;
+    // The first predicate fails. Even skipped records must have exactly
+    // one correctly typed value for each referenced field.
+    for invalid in [
+        r#"{"state":"skip","k":"a"}"#,
+        r#"{"state":"skip","n":"1","k":"a"}"#,
+        r#"{"state":"skip","n":1,"\u006e":2,"k":"a"}"#,
+        r#"{"state":"skip","state":"ok","n":1,"k":"a"}"#,
+    ] {
+        assert!(program.run(invalid.as_bytes()).is_err(), "{invalid}");
+    }
+    let row = |key: &str| serde_json::json!({"k":key, "n":1, "state":"ok"}).to_string();
+    for key in [
+        "",
+        "   ",
+        "a\t",
+        "a\u{7f}",
+        "\u{3000}",
+        "甲\u{85}",
+        &"a".repeat(129),
+    ] {
+        assert!(program.run(row(key).as_bytes()).is_err(), "{key:?}");
+    }
+    for key in [" a ", " 甲 ", &"a".repeat(128)] {
+        let bytes = program.run(row(key).as_bytes())?;
+        let report: serde_json::Value = serde_json::from_slice(&bytes)?;
+        assert_eq!(report["top"][0]["key"], key);
+    }
+    Ok(())
+}
+
+#[test]
+fn counted_rows_survive_every_read_boundary() -> Result<()> {
+    use std::io::Read;
+
+    let rule = "jsonl.read(\"counted\")\njsonl.sum_by(.k,.n,1)";
+    let program = Program::compile(rule)?;
+    let data = "{\"k\":\"甲\",\"n\":8}\r\n{\"k\":\"甲\",\"n\":-3}\n[\"rows\",2]".as_bytes();
+    let digest = InputSha256::of(data);
+    let expected = program.run(data)?;
+    let report: serde_json::Value = serde_json::from_slice(&expected)?;
+    assert_eq!(report["top"][0], serde_json::json!({"key":"甲","sum":5}));
+    assert_eq!(report["input_bytes"], data.len());
+    for split in 1..data.len() {
+        let (left, right) = data.split_at(split);
+        let reply = program.run_verified(left.chain(right), &digest, JsonIntegers::Numbers)?;
+        assert_eq!(reply, expected, "split at byte {split}");
+    }
+    Ok(())
+}
+
+#[test]
 fn counted_parts_check_each_end_before_delivery() -> Result<()> {
     let rows = Program::compile(
         r#"jsonl.read("counted")
@@ -483,6 +537,40 @@ fn bound_criteria_must_fit_the_report() -> Result<()> {
             .len(),
         11
     );
+    Ok(())
+}
+
+#[test]
+fn program_digest_keeps_exact_wide_bounds() -> Result<()> {
+    use JsonIntegers::{Numbers, QuoteWide};
+
+    // Pins from the original compact JSON writer, including a source longer
+    // than the digest writer's buffer. Quoting affects delivery, not the bounds.
+    let rule = "jsonl.require_range(.n,-9007199254740993,9007199254740993)\njsonl.sum_by(.k,.n,2)";
+    let quoted = format!("{rule}\njsonl.report(\"quote_wide\")");
+    let padded = format!("{}{quoted}", " ".repeat(640));
+    for (source, pin) in [
+        (
+            rule,
+            "674735f6fb071ffee5e479de58a0e8ca6476277ac8f58ebee45cf9ad0e6e94a2",
+        ),
+        (
+            quoted.as_str(),
+            "0b3d40fc9c498187526f735161dc1ae36acf1ecb326b370c72098077e5cfe553",
+        ),
+        (
+            padded.as_str(),
+            "10c63b1d82a2631c6853d3c6565e4fbbd9383abf4405ae898624d8259b877d6b",
+        ),
+    ] {
+        let (program, digest) = Program::compile_with_digest(source, &[], Numbers)?;
+        assert_eq!(digest, pin);
+        let plan = &program.local;
+        assert_eq!(Numbers.encode(plan)?, serde_json::to_string(plan)?);
+        let wire: serde_json::Value = serde_json::from_str(&QuoteWide.encode(plan)?)?;
+        assert_eq!(wire["require_ranges"][0]["min"], "-9007199254740993");
+        assert_eq!(wire["require_ranges"][0]["max"], "9007199254740993");
+    }
     Ok(())
 }
 

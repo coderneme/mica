@@ -85,10 +85,21 @@ impl<'a, T> Checks<'a, T> {
     }
 
     fn read<E: Error>(&mut self, name: &str) -> Result<Option<&Check<'a, T>>, E> {
-        let Ok(i) = self.slots.binary_search_by(|slot| slot.field.cmp(name)) else {
-            return Ok(None);
+        let slot = match self.slots.as_mut_slice() {
+            [] => return Ok(None),
+            [slot] => {
+                if slot.field != name {
+                    return Ok(None);
+                }
+                slot
+            }
+            slots => {
+                let Ok(i) = slots.binary_search_by(|slot| slot.field.cmp(name)) else {
+                    return Ok(None);
+                };
+                &mut slots[i]
+            }
         };
-        let slot = &mut self.slots[i];
         if slot.seen {
             return Err(E::custom(format_args!(
                 "duplicate {} field .{name}",

@@ -407,6 +407,38 @@ fn keep_best<T>(items: &mut Vec<T>, limit: usize, cmp: impl Fn(&T, &T) -> Orderi
     items.sort_unstable_by(cmp);
 }
 
+// Borrow complete lines while the reader owns them. Only a split
+// or unterminated line needs a separate, bounded buffer.
+fn read_lines(
+    input: &mut dyn Read,
+    scratch: &mut Vec<u8>,
+    line: &mut dyn FnMut(&[u8]) -> Result<()>,
+) -> Result<()> {
+    let mut reader = BufReader::with_capacity(32768, input);
+    loop {
+        let bytes = match reader.fill_buf() {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let mut rest = bytes;
+        let n = rest.skip_until(b'\n')?;
+        if bytes[n - 1] == b'\n' {
+            line(&bytes[..n])?;
+            reader.consume(n);
+        } else {
+            scratch.clear();
+            reader
+                .by_ref()
+                .take((ROW_LIMIT + 1) as u64)
+                .read_until(b'\n', scratch)?;
+            line(scratch)?;
+        }
+    }
+}
+
 // All sources share the same input accounting. Only saved jobs and callers
 // checking a particular input need to hash the original bytes.
 fn visit(
@@ -414,39 +446,28 @@ fn visit(
     counted: bool,
     mut row: impl FnMut(&[u8], u64) -> Result<()>,
 ) -> Result<Input> {
-    let start = Instant::now();
+    let deadline = Instant::now() + Duration::from_secs(30);
     let (mut rows, mut bytes) = (0u64, 0u64);
-    let mut line = Vec::new();
+    let mut scratch = Vec::new();
     source.each(&mut |input| {
         let before = rows;
         let mut ended = false;
-        let mut reader = BufReader::with_capacity(32768, input);
-        loop {
-            line.clear();
-            let n = reader
-                .by_ref()
-                .take((ROW_LIMIT + 1) as u64)
-                .read_until(b'\n', &mut line)?;
-            if n == 0 {
-                break;
-            }
+        read_lines(input, &mut scratch, &mut |line| {
+            let n = line.len();
             bytes += n as u64;
             ensure!(
                 n <= ROW_LIMIT && bytes <= MAX_INPUT,
                 "input budget exceeded on row {}",
                 rows + 1
             );
-            ensure!(
-                start.elapsed() < Duration::from_secs(30),
-                "scan deadline exceeded"
-            );
+            ensure!(Instant::now() < deadline, "scan deadline exceeded");
             if counted {
                 ensure!(!ended, "unexpected data after final row count");
                 // A data row is always an object. The final array belongs to
                 // this source alone, even when groups span several files.
                 if line.trim_ascii_start().starts_with(b"[") {
                     let (tag, expected): (String, u64) =
-                        serde_json::from_slice(&line).context("invalid final row count")?;
+                        serde_json::from_slice(line).context("invalid final row count")?;
                     ensure!(tag == COUNT_TAG, "invalid final row count tag");
                     let actual = rows - before;
                     ensure!(
@@ -454,7 +475,7 @@ fn visit(
                         "row count mismatch: final count {expected}, read {actual}"
                     );
                     ended = true;
-                    continue;
+                    return Ok(());
                 }
             }
             rows += 1;
@@ -462,8 +483,8 @@ fn visit(
                 rows <= u64::from(MAX_ROWS),
                 "input budget exceeded on row {rows}"
             );
-            row(&line, rows)?;
-        }
+            row(line, rows)
+        })?;
         if counted {
             ensure!(ended, "missing final row count");
         } else {
@@ -812,6 +833,14 @@ mod tests {
     #[test]
     fn bounds() {
         let p = plan::compile(plan::DEFAULT).unwrap();
+        let event = r#"{"signature":"x","status":"failed","duration_ms":1}"#;
+        let exact = format!("{event:width$}\n", width = ROW_LIMIT - 1);
+        assert!(fold(exact.as_bytes(), &p).is_ok());
+        let too_long = format!(" {exact}");
+        for split in [0, ROW_LIMIT - 1] {
+            let (a, b) = too_long.as_bytes().split_at(split);
+            assert!(fold(a.chain(b), &p).is_err());
+        }
         for data in [
             "".to_string(),
             "x".repeat(ROW_LIMIT + 1),

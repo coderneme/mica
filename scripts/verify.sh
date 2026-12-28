@@ -68,6 +68,8 @@ case "$mode" in
             tests::short_review_waits_for_the_checked_report tests::short_review_rejects_live_rows_and_extra_steps \
             tests::rank_once_across_parts tests::parts_keep_boundaries_and_share_identity_checks tests::approved_list_binds_names_order_and_bytes \
             tests::counted_selection_distinguishes_empty_from_missing tests::counted_parts_check_each_end_before_delivery \
+            tests::counted_rows_survive_every_read_boundary \
+            tests::check_filtered_rows_and_group_names \
             tests::bind_checked_rules_without_reparsing tests::bind_only_scalar_operands tests::bound_criteria_must_fit_the_report \
             tests::check_exact_arguments_before_binding tests::approve_a_report_before_choosing_its_consumer \
             tests::approve_inline_arguments_by_digest_before_binding \
@@ -76,6 +78,7 @@ case "$mode" in
             tests::report_spec_distinguishes_rankings tests::quote_only_wide_integer_results check_ranking_before_opening_input \
             tests::declared_integer_output_survives_handoffs \
             tests::digest_binds_report_output tests::digest_binds_selection_output \
+            tests::program_digest_keeps_exact_wide_bounds \
             tests::reject_output_changes_before_reading \
             request::tests::request_keys_match_approved_files_and_parts request::tests::review_covers_the_report_and_reply \
             request::tests::positions_are_a_checked_reply_mode request::tests::positions_bind_the_delivered_list \
