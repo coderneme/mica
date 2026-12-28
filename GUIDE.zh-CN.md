@@ -3783,7 +3783,7 @@ MICA
 sh scripts/verify.sh source
 ```
 
-日常源码检查在构建 CLI 后，同时[核对第三方许可清单](scripts/notices.py)并首次运行 `mica --version`。两项都通过后才检查第一份脚本。在 macOS 上，重复构建可能会用内容相同的新文件替换发布路径下的程序。日常检查用 `cmp` 逐字节比对最新构建的 `target/release/mica` 和 `target/release/deps` 中已有的普通可执行文件。完全一致时可以复用后者，未找到时沿用发布路径。设置 `MICA_TEST_SERIAL=1` 时始终使用发布路径，在构建前核对清单，构建后单独检查版本。
+日常源码检查同时运行 `cargo fmt --all --check` 和依赖及[第三方许可清单核对](scripts/notices.py)。两项都通过后才运行 Clippy。生成清单时，Cargo 一次解析两个受支持平台的依赖。构建 CLI 后先运行 `mica --version`，再检查第一份脚本。在 macOS 上，重复构建可能会用内容相同的新文件替换发布路径下的程序。日常检查用 `cmp` 逐字节比对最新构建的 `target/release/mica` 和 `target/release/deps` 中已有的普通可执行文件。完全一致时可以复用后者，未找到时沿用发布路径。设置 `MICA_TEST_SERIAL=1` 时始终使用发布路径，在构建前核对清单，构建后单独检查版本。
 
 日常检查只加载一次[文档回归](tests/readme.py)。每个 `--next` 开始下一组 unittest 检查，保留各组结果和计时。某组失败就停止后续分组。宿主按原题顺序核对结果。每份回答使用独立的临时目录。Mica 用 `same_plan` 比较 30 对长短脚本，Python 用已记录的摘要和名额独立核对计划。设置 `MICA_TEST_SERIAL=1` 时，Python 还会逐字节比较两份计划。Mica 复核编号、题目唯一性和每类脚本节省的字节数。另用 Python 独立答案核对 91 组输入。字节差额不能推算模型费用。
 

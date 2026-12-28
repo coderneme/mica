@@ -14,14 +14,13 @@ TERMS = {"MIT", "MIT OR Apache-2.0", "MIT/Apache-2.0", "Apache-2.0 OR MIT",
 
 
 def generate():
-    packages = {}
+    # Resolve both supported targets together and keep one notice per package ID.
+    command = ["cargo", "metadata", "--format-version", "1", "--offline", "--locked"]
     for target in TARGETS:
-        data = json.loads(sp.check_output([
-            "cargo", "metadata", "--format-version", "1", "--offline", "--locked",
-            "--filter-platform", target], cwd=ROOT))
-        for pkg in data["packages"]:
-            if pkg["id"] not in data["workspace_members"]:
-                packages[pkg["id"]] = pkg
+        command.extend(["--filter-platform", target])
+    data = json.loads(sp.check_output(command, cwd=ROOT))
+    packages = {pkg["id"]: pkg for pkg in data["packages"]
+                if pkg["id"] not in data["workspace_members"]}
     groups = defaultdict(list)
     for key in sorted(packages):
         pkg = packages[key]
@@ -39,8 +38,14 @@ def generate():
                 raise ValueError("review license file for " + pkg["name"])
             groups[text].append(pkg["name"] + " " + pkg["version"])
         if pkg["name"] == "libsqlite3-sys":
-            code = (path / "sqlite3/sqlite3.c").read_text()
-            sqlite = re.search(r'#define SQLITE_VERSION\s+"([0-9.]+)"', code)[1]
+            # The version is near the start of the SQLite amalgamation.
+            with (path / "sqlite3/sqlite3.c").open(encoding="utf-8") as source:
+                for line in source:
+                    if match := re.match(r'#define SQLITE_VERSION\s+"([0-9.]+)"', line):
+                        sqlite = match[1]
+                        break
+                else:
+                    raise ValueError("missing SQLite version")
     print("Mica • Third-party notices\n")
     print("Cargo dependency and build-tool sources resolved for " + " and ".join(TARGETS) + ".")
     print("The MIT option is used where available. Identical notices are grouped.")

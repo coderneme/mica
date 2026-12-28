@@ -51,7 +51,7 @@ check_dependencies() {
     fi
     python3 scripts/notices.py | cmp - THIRD_PARTY_NOTICES.txt
 }
-overlap_notices=false
+parallel=false
 case "$mode" in
   source)
     # Use the same SQLite choice for the Rust tests and the release binary.
@@ -60,7 +60,19 @@ case "$mode" in
         1) set -- --no-default-features --features cli-base ;;
         *) echo 'MICA_SYSTEM_SQLITE must be 0 or 1' >&2; exit 2 ;;
     esac
-    cargo fmt --all --check
+    if [ "$extended" = false ] && [ "${MICA_TEST_SERIAL:-0}" != 1 ]; then
+        # Both checks only read sources and metadata. Join before Clippy
+        # starts any build, even if formatting fails.
+        parallel=true
+        check_dependencies &
+        notices_pid=$!
+        format_status=0
+        cargo fmt --all --check || format_status=$?
+        wait "$notices_pid"
+        if [ "$format_status" -ne 0 ]; then exit "$format_status"; fi
+    else
+        cargo fmt --all --check
+    fi
     cargo clippy --locked --all-targets "$@" -- -D warnings
     if [ "$extended" = true ]; then
         cargo test --locked "$@"
@@ -198,9 +210,7 @@ case "$mode" in
             store::tests::reply_statement_reuse store::tests::confirmation_reuses_the_checked_summary \
             store::tests::replay_does_not_touch_other_jobs store::tests::submission_replay_and_expiry
     fi
-    if [ "$extended" = false ] && [ "${MICA_TEST_SERIAL:-0}" != 1 ]; then
-        overlap_notices=true
-    else
+    if [ "$parallel" = false ]; then
         check_dependencies
     fi
     # Building the example together with mica also enables development features on the CLI.
@@ -211,7 +221,7 @@ case "$mode" in
     # On macOS a fresh release path can point to a new file on every
     # build. Prefer Cargo's existing executable only on a byte-for-byte
     # match. Unknown layouts keep the regular release path.
-    if [ "$overlap_notices" = true ] && [ "$(uname -s)" = Darwin ] && [ -x "$MICA_BIN" ]; then
+    if [ "$parallel" = true ] && [ "$(uname -s)" = Darwin ] && [ -x "$MICA_BIN" ]; then
         for artifact in "$PWD"/target/release/deps/mica-*; do
             if [ -f "$artifact" ] && [ ! -L "$artifact" ] && [ -x "$artifact" ] &&
                cmp -s "$artifact" "$MICA_BIN"; then
@@ -243,18 +253,7 @@ PY
 esac
 export MICA_BIN MICA_CONTROL
 uname -sm
-if [ "$overlap_notices" = true ]; then
-    # Checking dependencies only reads metadata and license files. Join it
-    # even if the first launch of the newly built CLI fails.
-    check_dependencies &
-    notices_pid=$!
-    version_status=0
-    "$MICA_BIN" --version || version_status=$?
-    wait "$notices_pid"
-    if [ "$version_status" -ne 0 ]; then exit "$version_status"; fi
-else
-    "$MICA_BIN" --version
-fi
+"$MICA_BIN" --version
 "$MICA_BIN" check examples/triage.mica
 if [ "$extended" = false ]; then
     # Optional unittest detail for groups that otherwise print only a total.
