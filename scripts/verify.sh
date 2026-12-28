@@ -86,6 +86,7 @@ case "$mode" in
             tests::prior_count_precedes_cutoff_and_ties tests::prior_count_checks_population_and_budget tests::prior_count_uses_checked_report_counts \
             tests::prior_count_checks_the_prior_predicate \
             tests::require_pairs_compares_exact_ids_and_full_groups tests::require_pairs_checks_every_match_before_cutoff tests::check_pair_contract_before_reading \
+            tests::pair_input_before_filtering_either_period tests::preserve_unfiltered_pairs_before_binding \
             tests::prior_rows_check_every_group_before_ranking tests::prior_rows_must_survive_upstream_selection \
             tests::changes_preserve_paired_periods_and_wide_deltas tests::changes_apply_each_cutoff_to_exact_scores tests::changes_require_checked_references_and_two_lists \
             tests::overall_before_change_cutoffs tests::overall_mean_pools_the_same_keys tests::overall_contract_checked_before_reading \
@@ -242,6 +243,7 @@ if [ "$extended" = false ]; then
         Acceptance.test_group_share_handoff Acceptance.test_fixed_and_group_minima Acceptance.test_complete_reference_handoff \
         Acceptance.test_damaged_reference_handoff Acceptance.test_saved_reference_requires_complete_unanswered_report \
         Acceptance.test_prior_rows_handoff Acceptance.test_paired_identity_handoff Acceptance.test_prior_count_handoff \
+        Acceptance.test_input_pairs_before_filter_handoff \
         Acceptance.test_changes_handoff Acceptance.test_overall_change_handoff Acceptance.test_excess_rank_before_wait \
         Acceptance.test_union_change_handoff \
         Acceptance.test_growth_rate_handoff Acceptance.test_excess_cutoff_handoff Acceptance.test_integer_group_handoff \

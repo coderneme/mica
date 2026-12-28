@@ -259,8 +259,10 @@ pub struct ReportSpec<'a> {
     pub require_sum: Option<IntegerBounds>,
     /// Ranges checked on the delivered list after ties and deduplication.
     pub require_top: &'a [TopRange],
-    /// If nonempty, each matched identity must occur once per period in the same group.
+    /// If nonempty, each checked identity must occur once per period in the same group.
     pub require_pairs: BTreeMap<&'a str, FieldType>,
+    /// Pair all rows of the two periods before applying the other row filters.
+    pub pair_before_filter: bool,
     /// Columns, prior rows or complete reports supplying one reference per measure.
     pub per_group: &'a [GroupThreshold],
     /// Minimum count for the same key in the single comparison population.
@@ -530,6 +532,7 @@ impl Program {
                 .iter()
                 .map(|col| (col.field.as_ref(), col.kind))
                 .collect(),
+            pair_before_filter: columns.filters.pair_before_filter(),
             metric: match &columns.aggregate {
                 plan::Aggregate::Group {
                     measures,
@@ -3491,6 +3494,134 @@ jsonl.above(.mean,per_group(ratio(.hits,.files)))";
             "jsonl.group_by(.ext,indicator(.size >= 8192),.mean,1)\njsonl.above(.mean,1)"
         )
         .is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn pair_input_before_filtering_either_period() -> Result<()> {
+        use serde_json::{json, Value};
+        let script = r#"jsonl.require_pairs(.id:int,"before_filter")
+jsonl.at_least(.ms,.budget)
+jsonl.equals(.cycle,"now")
+jsonl.equals(.stage,"test")
+jsonl.group_by(.pool,.ms,changes(.count,same_metric(.cycle == "old"),"union"),all)"#;
+        let p = Program::compile(script)?;
+        assert!(p.report_spec().unwrap().pair_before_filter);
+        let old = r#"{"id":1,"stage":"test","ms":8,"budget":8,"cycle":"old","pool":"a"}
+{"id":2,"stage":"other","ms":9,"budget":8,"cycle":"old","pool":"b"}
+{"id":3,"stage":"test","ms":2,"budget":8,"cycle":"old","pool":"a"}"#;
+        let now = r#"{"cycle":"now","budget":8,"ms":0,"stage":"test","id":3,"pool":"a"}
+{"cycle":"now","budget":8,"ms":1,"stage":"other","id":2,"pool":"b"}
+{"cycle":"now","budget":8,"ms":7,"stage":"test","id":1,"pool":"a"}"#;
+        let other = r#"{"id":8,"cycle":"else","stage":"test","ms":9,"budget":8,"pool":"c"}"#;
+        let run = |a: &str, b: &str| -> Result<Value> {
+            let parts = [a.as_bytes(), other.as_bytes(), b.as_bytes()].map(InputPart::new);
+            Ok(serde_json::from_slice(
+                &p.run_parts(parts, JsonIntegers::Numbers)?,
+            )?)
+        };
+        let r = run(old, now)?;
+        assert_eq!(r, run(now, old)?);
+        assert_eq!(r["rows"], 7);
+        assert_eq!(r["input_pairs"], 3);
+        assert_eq!(r["matched"], 0);
+        assert_eq!(r["prior_matched"], 1);
+        assert_eq!(r["overall"]["groups"], 1);
+        assert_eq!(r["overall"]["delta"], -1);
+        assert_eq!(
+            r["top"]["decreases"],
+            json!([{"key":"a","presence":"prior_only",
+            "sum":0,"count":0,"thresholds":{"count":1},"delta":-1}])
+        );
+        let none = old.replace("\"ms\":8", "\"ms\":0");
+        let empty = run(&none, now)?;
+        assert_eq!(empty["input_pairs"], 3);
+        assert_eq!(empty["overall"]["groups"], 0);
+        assert_eq!(
+            empty["overall"]["by_presence"]["both"],
+            json!({"groups":0,"delta":0})
+        );
+        let entering = run(&none, &now.replace("\"ms\":7", "\"ms\":9"))?;
+        assert_eq!(
+            entering["overall"]["by_presence"]["current_only"]["delta"],
+            1
+        );
+        assert!(p.run(other.as_bytes()).is_err());
+        for bad in [
+            now.replace("\"id\":2", "\"id\":4"),
+            now.replace("\"pool\":\"b\"", "\"pool\":\"c\""),
+            format!("{now}\n{}", now.lines().next().unwrap()),
+            now.lines().skip(1).collect::<Vec<_>>().join("\n"),
+        ] {
+            assert!(run(old, &bad).is_err(), "{bad}");
+            assert!(p.counts(format!("{old}\n{bad}").as_bytes()).is_err());
+        }
+        let strict = script.replace("changes(.count", "changes(.sum");
+        let paired_matches = Program::compile(&strict.replace(",\"before_filter\"", ""))?;
+        assert!(!paired_matches.report_spec().unwrap().pair_before_filter);
+        assert!(paired_matches
+            .run(format!("{old}\n{now}").as_bytes())
+            .is_err());
+        let identical = Program::compile(&strict.replace("\"union\"", "\"overall\""))?;
+        assert!(identical.run(format!("{old}\n{now}").as_bytes()).is_err());
+        // Both periods still need matching group keys outside union mode.
+        // Paired inputs, however, need not yield equal filtered counts.
+        let counts = Program::compile(&script.replace("\"union\"", "\"overall\""))?;
+        let two = now
+            .replace("\"ms\":7", "\"ms\":9")
+            .replace("\"ms\":0", "\"ms\":8");
+        let report: Value =
+            serde_json::from_slice(&counts.run(format!("{two}\n{old}").as_bytes())?)?;
+        assert_eq!(report["input_pairs"], 3);
+        assert_eq!(report["overall"]["groups"], 1);
+        assert_eq!(report["overall"]["delta"], 1);
+        assert!(report["overall"].get("by_presence").is_none());
+        let new_key = two
+            .replace("\"stage\":\"other\"", "\"stage\":\"test\"")
+            .replace("\"ms\":1", "\"ms\":8");
+        assert!(counts.run(format!("{new_key}\n{old}").as_bytes()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn preserve_unfiltered_pairs_before_binding() -> Result<()> {
+        let src = r#"jsonl.require_pairs(.id:int,"before_filter")
+jsonl.at_least(.ms,100)
+jsonl.equals(.p,$now:int)
+jsonl.group_by(.k,.ms,changes(.sum,same_metric(.p == $old:int),"union"),1)"#;
+        let sender = |filter: &str| {
+            Program::compile(&format!(
+                "{filter}\njsonl.select(.p:int,.ms:int,.id:int,.k:text)"
+            ))
+        };
+        let numbers = JsonIntegers::Numbers;
+        let early = sender("jsonl.at_least(.ms,100)")?;
+        let args = ["old=2", "now=3"];
+        let checked = Template::compile_preserving_matches(src, &early, numbers)?;
+        assert!(checked.bind(&args).is_err());
+        Template::compile_preserving_matches(
+            &src.replace(",\"before_filter\"", ""),
+            &early,
+            numbers,
+        )?
+        .bind(&args)?;
+        let dated = sender("jsonl.at_least(.p,2)")?;
+        let checked = Template::compile_preserving_matches(src, &dated, numbers)?;
+        checked.bind(&args)?;
+        assert!(checked.bind(&["old=1", "now=3"]).is_err());
+        assert!(checked.bind(&["old=3", "now=1"]).is_err());
+        for bad in [
+            src.replace(".id:int,", ""),
+            src.replace("before_filter", "before"),
+            src.replace("require_pairs", "require_unique"),
+            src.replace(".id:int", ".p:int"),
+            src.replace(".sum,", ".count,")
+                .replace("jsonl.at_least(.ms,100)\n", ""),
+            src.replace(".sum,", ".count,")
+                .replace(".ms,100", ".id,100"),
+        ] {
+            assert!(Template::compile(&bad).is_err(), "{bad}");
+        }
         Ok(())
     }
 

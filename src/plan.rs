@@ -451,6 +451,8 @@ struct InputRequirements {
     require_unique: Vec<Selected>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     require_pairs: Vec<Selected>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pair_before_filter: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     require_rows: Vec<RowRequirement>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -2487,6 +2489,10 @@ impl Predicates {
         self.required.as_ref().map_or(&[], |r| &r.require_pairs)
     }
 
+    pub(crate) fn pair_before_filter(&self) -> bool {
+        self.required.as_ref().is_some_and(|r| r.pair_before_filter)
+    }
+
     pub(super) fn required_fields(&self) -> &[RequiredField] {
         self.required.as_ref().map_or(&[], |r| &r.layout.fields)
     }
@@ -2653,9 +2659,19 @@ impl Predicates {
                     self.row.is_empty(),
                     "line {n}: {op} must precede row filters"
                 );
+                let (columns, before_filter) = match args {
+                    [cols @ .., mode] if pairs && mode.text == r#""before_filter""# => {
+                        ensure!(
+                            !cols.is_empty(),
+                            "line {n}: jsonl.require_pairs needs at least one identity field"
+                        );
+                        (cols, true)
+                    }
+                    _ => (args, false),
+                };
                 // Reordering an identity does not change which rows conflict.
                 // Canonicalize it once, before binding and scanning.
-                let mut identity = fields.typed(args, first, "identity field")?;
+                let mut identity = fields.typed(columns, first, "identity field")?;
                 identity.sort_unstable_by(|a, b| a.field.cmp(&b.field));
                 let requirements = self.required.get_or_insert_default();
                 for (i, col) in identity.iter().enumerate() {
@@ -2668,6 +2684,7 @@ impl Predicates {
                 }
                 if pairs {
                     requirements.require_pairs = identity;
+                    requirements.pair_before_filter = before_filter;
                 } else {
                     requirements.require_unique = identity;
                 }

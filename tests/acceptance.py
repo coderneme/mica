@@ -2067,6 +2067,69 @@ return report(run, review, reply)"""
         self.assertNotIn(str(ids[0]), json.dumps(saved["summary"]))
         self.assertNotIn(str(ids[1]), json.dumps(saved["summary"]))
 
+    def test_input_pairs_before_filter_handoff(self):
+        from hashlib import sha256
+
+        base = 2**53
+        host = MCP(self.args)
+        self.addCleanup(host.close)
+        sender = 'jsonl.select(.build:int,.path:text,.extension:text,.bytes:int,"quote_wide","counted")'
+        code = """r = jsonl.read(run, "quote_wide", "counted")
+p = jsonl.require_pairs(r, .path:text, "before_filter")
+t = jsonl.at_least(p, .bytes, 8192)
+j = jsonl.equals(t, .extension, "js")
+c = jsonl.equals(j, .build, $now:int)
+g = jsonl.group_by(c, .extension, .bytes, changes(.sum,same_metric(.build == $old:int),"union"),1)
+answer = await llm.analyze(g)
+return report(run, g, answer)"""
+        args = [f"old={base}", f"now={base+1}"]
+        upstream = dict(script=sender, preserve_matches=True)
+        checked = host.tool("check",script=code,args=args,from_select=upstream,pin=True)
+        early = dict(script='jsonl.at_least(.bytes,8192)'+"\n"+sender, preserve_matches=True)
+        with self.assertRaisesRegex(ValueError, "may discard jsonl.require_pairs"):
+            host.tool("check",script=code,args=args,from_select=early,pin=True)
+
+        def part(name, file, period, drop_last=False):
+            lines = (ROOT/"examples"/file).read_bytes().splitlines()
+            if drop_last:
+                lines.pop()  # theme.css is outside both the size and extension filters.
+            src = b"".join((json.dumps(dict(json.loads(line),build=period))+"\n").encode() for line in lines)
+            raw = sp.check_output([*self.args,"run","-e",sender,"--program-sha256",
+                                   checked["from_select"]["program_sha256"]],input=src)
+            wire = through_binary64(raw)
+            path = self.inputs / (name+".jsonl")
+            path.write_bytes(wire)
+            return dict(input=path.name,input_sha256=sha256(wire).hexdigest())
+
+        old = part("old","files.jsonl",base)
+        small = part("small","files.jsonl",base+1)
+        grown = part("grown","files-grown.jsonl",base+1)
+        missing = part("missing","files-grown.jsonl",base+1,True)
+        jobs = [dict(id="empty",input=[old,small]),dict(id="entered",input=[grown,old])]
+        # The session retains only the last pinned report.
+        legacy = host.tool("check",script=code.replace(', "before_filter"',''),args=args,pin=True)
+        pin = host.tool("check",script=code,args=args,requests=jobs,pin=True)
+        digest = pin["program_sha256"]
+        self.assertTrue(pin["plan"]["pair_before_filter"])
+        self.assertEqual(digest,checked["consumer"]["program_sha256"])
+        self.assertNotIn("pair_before_filter",legacy["plan"])
+        self.assertNotEqual(legacy["program_sha256"],digest)
+        with self.assertRaisesRegex(ValueError, "no current match"):
+            host.tool("submit",id="missing",input=[old,missing],program_sha256=digest)
+        self.assertIn("job not found",self.cli("show","missing",code=1)["error"])
+        for job, receipt, state in zip(jobs,pin["requests"],["done","waiting"],strict=True):
+            saved = host.tool("submit",**job,request=receipt["request"],program_sha256=digest)
+            self.assertEqual(saved["state"],state)
+            self.assertEqual(saved["summary"]["input_pairs"],6)
+            self.assertEqual(saved["summary"]["prior_matched"],0)
+            self.assertEqual(saved["summary"]["overall"]["delta"],8192 if state=="waiting" else 0)
+        host.close()
+        saved = self.cli("show","entered","--request",pin["requests"][1]["request"])
+        self.assertTrue(saved["summary"]["pair_before_filter"])
+        self.assertEqual(saved["summary"]["input_pairs"],6)
+        self.assertEqual(saved["summary"]["top"]["increases"][0]["presence"],"current_only")
+        self.assertEqual(saved["summary"]["equals_int"],dict(field="build",value=str(base+1)))
+
     def test_prior_count_handoff(self):
         from hashlib import sha256
 

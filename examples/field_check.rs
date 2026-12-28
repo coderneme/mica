@@ -119,6 +119,7 @@ fn tools_for_review<'a>(source: &str, open: impl FnOnce() -> &'a [u8]) -> Result
         require_sum: None,
         require_top: &[],
         require_pairs: BTreeMap::new(),
+        pair_before_filter: false,
         per_group: &[],
         min_growth_rate: None,
         min_prior_count: None,

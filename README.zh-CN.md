@@ -47,6 +47,7 @@ cargo build --release --locked --bin mica
 | 每个工具有自己的配额 | 明细已有配额列时用 [`per_group(.budget)`](GUIDE.zh-CN.md#每组有自己的门槛)。配额单独交付时用 [`per_group($budget)`](GUIDE.zh-CN.md#按完整键对照上期报告) 按键匹配后排名 |
 | 上期报告的指标和筛选条件一致吗 | 用 [`same_metric($prior)`](GUIDE.zh-CN.md#核对两期指标和筛选条件) 在读取本期数据前检查。已保存的基准可[按回执绑定](GUIDE.zh-CN.md#按回执绑定已保存的基准) |
 | 同一日志里有两次构建 | 用 [`same_metric(.build == $old: int)`](GUIDE.zh-CN.md#一次扫描比较两期明细) 一次扫描比较两期合计 |
+| 慢用例都恢复了，还是本次漏报 | [先配对再筛行](GUIDE.zh-CN.md#先配对再筛行)，确认同一批对象后再判断零命中 |
 | 比较同一批文件的体积变化 | 用 [`jsonl.require_pairs(.path: text)`](GUIDE.zh-CN.md#核对两期是否是同一批对象) 检查路径，再按扩展名排名 |
 | 哪些工具的用量增加或减少最多 | [`changes(.sum, same_metric(.period == "old"))`](GUIDE.zh-CN.md#同时找出增加和减少最多的组) 一次扫描分别排名，返回精确的有符号差额。加上 [`"overall"`](GUIDE.zh-CN.md#对照全部合格组) 可核对截榜前的整体变化 |
 | 哪些组进入或退出了名单 | 在 `changes` 中加 [`"union"`](GUIDE.zh-CN.md#比较进入和退出名单的组)，分别看两期都有、仅本期有和仅上期有的组对总变化的贡献 |

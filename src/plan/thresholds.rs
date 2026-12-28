@@ -697,9 +697,39 @@ impl Columns {
         Ok(())
     }
 
-    // count_if can change between periods even for the same objects.
+    // Counted hits can differ for paired objects. When pairing first, the
+    // shared row filters can also exclude just one observation of a pair.
     fn paired_counts(&self) -> bool {
-        !self.filters.pair_identity().is_empty() && self.aggregate.count_if().is_none()
+        let ids = self.filters.pair_identity();
+        if ids.is_empty() || self.aggregate.count_if().is_some() {
+            return false;
+        }
+        if !self.filters.pair_before_filter() {
+            return true;
+        }
+        let Some((period, _)) = self.prior() else {
+            return false;
+        };
+        let group = self.aggregate.fields().0;
+        let fixed =
+            |name: &str| group.kind(name).is_some() || ids.iter().any(|c| c.field.as_ref() == name);
+        let row = &self.filters.row;
+        row.equals
+            .iter()
+            .all(|c| c.field == period || fixed(&c.field))
+            && row
+                .equals_int
+                .iter()
+                .all(|c| c.field == period || fixed(&c.field))
+            && row
+                .at_least
+                .iter()
+                .chain(&row.above)
+                .all(|c| fixed(&c.field))
+            && row
+                .compare_int
+                .iter()
+                .all(|c| fixed(&c.field) && fixed(&c.other))
     }
 
     // Resolve the ranked measure first. Never use stand-in numerator or

@@ -696,7 +696,7 @@ DATA
 结果为 `[{"key":"js","count":2,"sum":10240,"thresholds":{"sum":6144}}]`。完整报告的 `matched` 是本期 3 行，`prior_matched` 是对照期 3 行，`rows` 包括读到的所有明细。无需把上期整张排名表交给宿主。
 
 * **范围**　两期使用同一列、同一类型、两个不同的值。数字参数两处都写 `: int`。文本可用 `jsonl.equals(.cycle, "dec")` 配 `same_metric(.cycle == "nov")`。对照值由宿主选定，Mica 不推算时间顺序。分组键不含这列。其他行筛选条件、键、求和列和计数条件两期共用。用 [`--preserve-matches`](#防止上游筛掉下游需要的行) 联查选列脚本时会核对两期明细都能保留。
-* **判定**　两期都须有匹配行，总共最多 2,048 个不同键。默认缺组会停止交付。只有显式选择[并集](#比较进入和退出名单的组)才允许键集不同。任一期合计越界仍停止交付。合计为零仍算有记录。用 `growth_rate` 时基准必须为正。`.sum`、`.count`、`.mean` 可共享同一对照期。`.count` 只限制本期，要求两期都达到样本量时再加 [`.prior_count`](#两期都要有足够的观测)。`require_range(.sum, ...)` 检查两期。`require_unique` 在筛选前检查，若编号只在期内唯一，将期间列也列入标识。
+* **判定**　默认两期都须有匹配行，缺组会停止交付。总共最多 2,048 个不同键。只有显式选择[并集](#比较进入和退出名单的组)才允许键集不同。任一期合计越界仍停止交付。合计为零仍算有记录。用 `growth_rate` 时基准必须为正。`.sum`、`.count`、`.mean` 可共享同一对照期。`.count` 只限制本期，要求两期都达到样本量时再加 [`.prior_count`](#两期都要有足够的观测)。`require_range(.sum, ...)` 检查两期。`require_unique` 在筛选前检查，若编号只在期内唯一，将期间列也列入标识。
 * **核准**　输出自动保留 `quote_wide`。用 `check`、`mica_check` 或完整报告核对本期的 `equals_int` 或 `equals`，以及对应 `per_group` 项的 `bound` 和 `prior`。本例中 `prior` 是 `{"int":"9007199254740992"}`。Rust 用 `ReportSpec.conditions` 和 `GroupThreshold.prior` 检查 `PriorValue::Int` 或 `PriorValue::Text`。构造其他门槛时填 `prior: None`。仍须独立核对输入是否完整和两期的身份。只有上期报告时用 [`same_metric($prior)`](#核对两期指标和筛选条件)。
 
 ### 两期都要有足够的观测
@@ -749,8 +749,31 @@ DATA
 `compile` 平均增加 30 毫秒，排在增加 4 毫秒的 `verify` 前面。只交换十二月两行的编号，分组、次数和合计都不变，配对检查会在交付前报告第 2、3 行的对象换了组。JavaScript 的 `Number` 会把这两个编号合并。转发时保留原始字节，或按 [`quote_wide` 约定](#读回宿主转发的大整数)传递。若先舍入再补引号，两个不同对象可能被当成一对。需要原样转发时，在发送前记录字节摘要，接收时用 [`--input-sha256`](#核对宿主批准的输入) 核对。
 
 * **声明**　在行筛选前写一次，完整写法为 `checked = jsonl.require_pairs(rows, .suite: text, .case_id: int)`。多列共同标识一个对象。按[唯一标识](#声明唯一标识)的类型规则检查每一行。只支持同一输入中的 `same_metric(.cycle == "nov")` 比较。标识中排除期间列。
-* **范围**　只有两期通过行筛选的明细参与配对。每个标识在每期全局恰好出现一次，两次的完整分组键相同。顺序和文件可以不同。缺失、重复或换组都会停止交付，即使该组不会达标或上榜。`count_if` 只改变条件计数，未命中的观测仍参与配对。若还要检查所有输入行的期内唯一性，另写 `jsonl.require_unique(.cycle: text, .case_id: int)`。
-* **核准**　用 `check`、`mica_check` 或完整报告的 `require_pairs` 核对按名称排序的列和类型。Rust 用 `ReportSpec.require_pairs`，未启用时填 `BTreeMap::new()`。扫描时按不同标识保存索引，等待时只保留报告，检查专用列的值不进入报告。两期都漏掉的对象仍需用独立清单核对。
+* **范围**　默认只有两期通过行筛选的明细参与配对。每个标识在每期全局恰好出现一次，两次的完整分组键相同。顺序和文件可以不同。缺失、重复或换组都会停止交付，即使该组不会达标或上榜。`count_if` 只改变条件计数，未命中的观测仍参与配对。若还要检查所有输入行的期内唯一性，另写 `jsonl.require_unique(.cycle: text, .case_id: int)`。
+* **核准**　用 `check`、`mica_check` 或完整报告的 `require_pairs` 核对按名称排序的列和类型。Rust 用 `ReportSpec.require_pairs`，未启用时填 `BTreeMap::new()`。默认范围填 `pair_before_filter: false`。扫描时按不同标识保存索引，等待时只保留报告，检查专用列的值不进入报告。两期都漏掉的对象仍需用独立清单核对。
+
+### 先配对再筛行
+
+昨天耗时 120 毫秒的用例今天只要 90 毫秒，就会退出“至少 100 毫秒”的慢项名单。看到空名单时，先确认今天确实测过该用例。
+
+```sh
+./target/release/mica run -e '
+jsonl.require_pairs(.case_id:int,"before_filter")
+jsonl.at_least(.ms,100)
+jsonl.equals(.period,"new")
+jsonl.group_by(.stage,.ms,changes(.count,same_metric(.period == "old"),"union"),1)' <<'DATA'
+{"period":"old","case_id":1,"stage":"test","ms":120}
+{"period":"new","case_id":1,"stage":"test","ms":90}
+{"period":"old","case_id":2,"stage":"test","ms":30}
+{"period":"new","case_id":2,"stage":"test","ms":40}
+DATA
+```
+
+完整报告给出 `input_pairs: 2`、`prior_matched: 1` 和 `matched: 0`。有一个用例退出慢项名单，所在阶段的慢项数变化为 −1。删除今天的任一行都会停止交付，即使删掉的是一直很快的用例。两期都漏掉的对象还需要用独立清单核对。
+
+* **配对。** 最后一个参数 `"before_filter"` 要求在选定的两期中，先核对每个对象及完整的分组键。2,048 个不同分组键的上限在筛行前检查。其他期间的记录不参与配对。至少要有一对完整记录。用预期的对象数核对 `input_pairs`。
+* **计数。** 再对两边的观测分别应用其他筛选条件。选择[并集](#比较进入和退出名单的组)时，一期或两期都可以零命中。两期都没有命中的组不计入总量。其他对照方式仍按原有要求核对匹配行和键集。
+* **核准。** 同时检查 `pair_before_filter: true` 和 `require_pairs`。Rust 中直接构造 `ReportSpec` 时需补上 `pair_before_filter`，原有脚本填 `false`。用 [`--preserve-matches`](#防止上游筛掉下游需要的行) 联查时，上游选列须保留这两期应用其他筛选条件前的全部记录。不要在发送端先丢掉耗时短的用例。
 
 ### 同时找出增加和减少最多的组
 
@@ -773,7 +796,7 @@ DATA
 `increases` 中先是 `build`，`delta` 为 `"9007199254740993"`，其次是 `test`，`delta` 为 `"9007199254740992"`。`decreases` 中 `review` 的 `delta` 为 `-5`。把这个结果记为 `top`，用 `top.increases.filter(r => BigInt(r.delta) > 2n ** 53n)` 只选中 `build`。两份名单都用 `sum` 表示本期值，`thresholds.sum` 表示基准值，`delta` 始终为本期减基准。
 
 * **指标。** 在 `group_by` 的排名位置写 `changes(.count, 基准)`、`changes(.sum, 基准)` 或 `changes(.mean, 基准)`。平均值的 `delta` 保留约分前的有符号分子 `numerator` 和正分母 `denominator`。这也适用于 `indicator` 的命中占比变化。用精确整数交叉相乘比较分数。大整数[自动加引号](#跨语言交付大整数)，包括超出有符号 64 位范围的差额。宿主可用 `BigInt` 读取这些值。再次作为 Mica 的 `int` 传入时仍需在有符号 64 位范围内。
-* **基准。** 可[在同一份输入中比较两期](#一次扫描比较两期明细)，用 `same_metric($prior)` 对照[完整的上期报告](#核对两期指标和筛选条件)，或用 `per_group(.budget)` 等[各组自己的基准](#每组有自己的门槛)。两期对比时缺组会停止交付，显式选择[并集](#比较进入和退出名单的组)时除外。[`require_pairs`](#核对两期是否是同一批对象) 还会检查对象身份。逐项配对时行数相同，要比较计数，需用 `count_if` 限定命中条件。
+* **基准。** 可[在同一份输入中比较两期](#一次扫描比较两期明细)，用 `same_metric($prior)` 对照[完整的上期报告](#核对两期指标和筛选条件)，或用 `per_group(.budget)` 等[各组自己的基准](#每组有自己的门槛)。两期对比时缺组会停止交付，显式选择[并集](#比较进入和退出名单的组)时除外。[`require_pairs`](#核对两期是否是同一批对象) 还会检查对象身份。默认配对后行数相同。比较计数可用 `count_if`，观察同一批对象是否跨过门槛时也可[先配对再筛行](#先配对再筛行)。
 * **名额。** 固定的组门槛作用于本期值。跳过未变化的组，`groups` 统计截取前有变化的合格组数。要判断是否遗漏，用完整报告核对 `limit` 和各方向的总数。若 `change_counts.increases` 大于 `top.increases.length`，增加名单就有遗漏。减少名单同样核对 `decreases`。两个方向各取 K 项，按差额绝对值从大到小排列，同分时按键升序。使用 [`reject_split_ties`](#固定名额遇到并列时停止) 时，任一方向拆开并列组，或合并后的报告超过 8 KiB，两份名单都不交付。只需一个方向或要限定最小变化量时用 [`excess`](#按超出门槛的差额排名) 或 [`headroom`](#按剩余额度排名)。
 * **核准。** 上例的完整报告和检查计划包含 `rank_by: {"changes":"sum"}`，`per_group` 中有 `bound: {"different":"period"}` 与 `prior: {"text":"old"}`。Rust 核对 `GroupOrder::Changes` 和 `ReferenceBound::Different`。可以让两份名单一起等候文本答复。按位置答复和整份名单的范围检查要求单一排名。
 
@@ -823,7 +846,7 @@ DATA
 看完整报告的 `overall.by_presence`。两期都有的组贡献 `both.delta` = −20 毫秒，仅本期有的组贡献 `current_only.delta` = +160 毫秒，仅上期有的组贡献 `prior_only.delta` = −110 毫秒。慢项总用时从 230 增至 260 毫秒，`overall.delta` 为 +30 毫秒。入选的每项计入全部耗时。并发执行时可能重叠，整轮墙钟还需另测。
 
 * **先明确比较范围。** 宿主已确认两期输入完整，且需要把进入和退出名单的组一起计算时，才用 `"union"`。遗漏记录也会表现为退出名单。比较固定集合时保留默认的键集一致检查。要核对每个对象的身份，再用 [`require_pairs`](#核对两期是否是同一批对象)。即使选择并集，配对要求也不会放宽。
-* **核对计划。** `check` 和 `mica_check` 显示 `rank_by: {"changes_over_union":"sum"}`，Rust 对应 `GroupOrder::ChangesOverUnion`。用同一份输入的两期明细比较 `.sum` 或 `.count`。先筛行，再分组。两期都要至少保留一行。缺席的组没有均值。此模式不接受分组后的筛选或单独交付的基准报告。
+* **核对计划。** `check` 和 `mica_check` 显示 `rank_by: {"changes_over_union":"sum"}`，Rust 对应 `GroupOrder::ChangesOverUnion`。用同一份输入的两期明细比较 `.sum` 或 `.count`。先筛行，再分组。两期通常都要保留匹配行。[先配对再筛行](#先配对再筛行)并确认至少一对时，允许零命中。缺席的组没有均值。此模式不接受分组后的筛选或单独交付的基准报告。
 * **读取结果。** 缺席的一侧按零计算。每个上榜条目用 `presence` 标明在哪一期出现。上期的退款消失后总额可能增加，只看增减方向无法判断进出。`overall.by_presence` 中三类组数在截榜前统计，包含实际合计为零和数值不变的组。只有非零差额会上榜。成员变化时，即使两张榜都为空，带文本复核的任务也会等待。保留完整报告和原始输入以供核对。
 
 ### 按超出门槛的差额排名
@@ -911,7 +934,7 @@ DATA
 
 * `.excess` 是本期值减去基准值，单位与排名指标相同。排名用 `excess(指标)` 或 `growth_rate(指标)`，基准可来自 `per_group` 或 `same_metric`。每组先满足基准条件和所有额外下界，再判断并列、名额和是否等待。用 `.count` 或 `.sum` 时下界写非负 `i64`。用 `.mean` 时也可以写 `ratio(分子, 分母)`，分子是非负 `i64`，分母是正 `u32`。可传入参数，例见 `jsonl.above(.excess, $bytes)`。
 * 比较 `indicator` 的平均值时，`jsonl.above(.excess, ratio(5, 100))` 表示占比增加超过 **5 个百分点**。慢调用从 10/20 增至 11/20 时，恰好增加 5 个百分点，应排除。JavaScript 的 `11/20 - 10/20 > 0.05` 却是 `true`。用 `.growth_rate` 比较相对涨幅时，同一组增长了 10%。
-* 用 `check`、`mica_check` 或完整报告分别核对 `min_excess` 和 `min_growth_rate`。本例的 `min_excess` 是 `{"above":2048}`。Rust 用 `ReportSpec.min_excess`，未启用时填 `None`。使用 [`require_pairs`](#核对两期是否是同一批对象) 时，两期配对后的普通行数相等，要求行数或其增长率严格增加会在读入前报错。`count_if` 的命中次数仍可变化。
+* 用 `check`、`mica_check` 或完整报告分别核对 `min_excess` 和 `min_growth_rate`。本例的 `min_excess` 是 `{"above":2048}`。Rust 用 `ReportSpec.min_excess`，未启用时填 `None`。使用默认的 [`require_pairs`](#核对两期是否是同一批对象) 时，两期配对后的普通行数相等，要求行数或其增长率严格增加会在读入前报错。`count_if` 的命中次数仍可变化。
 
 ### 一组占总量的多少
 
@@ -1625,6 +1648,7 @@ let approved = ReportSpec {
     require_sum: None,
     require_top: &[],
     require_pairs: BTreeMap::new(),
+    pair_before_filter: false,
     per_group: &[],
     min_growth_rate: None,
     min_prior_count: None,

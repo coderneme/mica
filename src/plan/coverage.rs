@@ -186,7 +186,31 @@ impl Local {
             // An upstream selection must keep both populations, even
             // when the current key set happens to match the remaining keys.
             if let Some(rows) = cols.prior_rows()? {
-                upstream.covers(&rows, key, "same_metric comparison rows")?;
+                if filters.pair_before_filter() {
+                    // Any row in either period can be the only counterpart
+                    // of a matching row or expose a duplicate identity.
+                    let (field, _) = cols.prior().expect("prior rows have a period");
+                    for side in [&*filters.row, &rows] {
+                        let period = RowRequirement {
+                            equals: side
+                                .equals
+                                .iter()
+                                .filter(|c| c.field == field)
+                                .cloned()
+                                .collect(),
+                            equals_int: side
+                                .equals_int
+                                .iter()
+                                .filter(|c| c.field == field)
+                                .cloned()
+                                .collect(),
+                            ..Default::default()
+                        };
+                        upstream.covers(&period, None, "jsonl.require_pairs before filtering")?;
+                    }
+                } else {
+                    upstream.covers(&rows, key, "same_metric comparison rows")?;
+                }
             }
             let counts = cols.aggregate.partial_count().map(|n| ("totals count", n));
             let bases = cols

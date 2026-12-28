@@ -215,18 +215,29 @@ impl<'a> Fields<'a> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Population {
+enum Period {
     Current,
     Prior,
-    Skip,
+    Other,
+}
+
+// A row can belong to a requested period yet fail another predicate.
+// Track those decisions separately, independent of JSON member order.
+struct Population {
+    period: Period,
+    keep: bool,
 }
 
 impl Population {
-    // Only one field can mark a prior row. A mismatch on any other
-    // predicate must survive, regardless of the JSON member order.
-    fn mismatch(&mut self, prior: bool) {
-        if *self != Self::Skip {
-            *self = if prior { Self::Prior } else { Self::Skip };
+    fn mismatch(&mut self, paired: bool, is_prior: impl FnOnce() -> bool) {
+        if paired {
+            self.period = if is_prior() {
+                Period::Prior
+            } else {
+                Period::Other
+            };
+        } else {
+            self.keep = false;
         }
     }
 }
@@ -242,7 +253,10 @@ impl<'de> Visitor<'de> for &mut Fields<'_> {
         let columns = self.group.columns();
         let mut key = Parts::from_elem(Part::Missing, columns.len());
         let mut amount = None;
-        let mut population = Population::Current;
+        let mut population = Population {
+            period: Period::Current,
+            keep: true,
+        };
         // A row contributes one, a comparison supplies 0 or 1, and a
         // partial supplies the number of observations behind its sum.
         let mut contribution = 1;
@@ -283,8 +297,8 @@ impl<'de> Visitor<'de> for &mut Fields<'_> {
                     if let Some(filter) = test.row {
                         if !filter.matches(n) {
                             population.mismatch(
-                                test.paired
-                                    && matches!(self.prior, Some(PriorValue::Int(p)) if n == *p),
+                                test.paired,
+                                || matches!(self.prior, Some(PriorValue::Int(p)) if n == *p),
                             );
                         }
                     }
@@ -319,7 +333,9 @@ impl<'de> Visitor<'de> for &mut Fields<'_> {
                 }
                 if let Some(wanted) = test.row {
                     if text != wanted {
-                        population.mismatch(test.paired && matches!(self.prior, Some(PriorValue::Text(p)) if text == p.as_str()));
+                        population.mismatch(test.paired, || {
+                            matches!(self.prior, Some(PriorValue::Text(p)) if text == p.as_str())
+                        });
                     }
                 }
                 if let Some(wanted) = test.measure {
@@ -970,8 +986,8 @@ impl ChangeTotals {
         self.reference.count += i128::from(base.1);
         let delta = i128::from(actual.0) - i128::from(base.0);
         self.increases += delta.max(0);
-        if let Some(side) = presence {
-            self.by_presence.get_or_insert_default().add(side, delta);
+        if let Some(by_presence) = &mut self.by_presence {
+            by_presence.add(presence.expect("union group has a presence"), delta);
         }
     }
 
@@ -1502,6 +1518,8 @@ struct Criteria<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     prior_matched: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    input_pairs: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     change_counts: Option<ChangeCounts>,
     #[serde(skip_serializing_if = "Option::is_none")]
     overall: Option<Overall>,
@@ -1597,6 +1615,7 @@ fn reduce<T: Default + Copy>(
     let only_key = cols.named_key().map(|(_, key)| key);
     let (mut fields, order) = Fields::new(cols);
     let paired = fields.prior.is_some();
+    let pair_before_filter = cols.filters.pair_before_filter();
     let mut scratch = String::new();
     let input = visit(reader, cols.filters.input_counted, |line, n| {
         let mut de = serde_json::Deserializer::from_slice(line);
@@ -1605,10 +1624,11 @@ fn reduce<T: Default + Copy>(
             .with_context(|| format!("invalid record at row {n}"))?;
         de.end().with_context(|| format!("extra data at row {n}"))?;
         let compared = fields.required.end_row(n)?;
-        if population != Population::Skip
+        let keep = population.keep
             && compared.keep
-            && only_key.is_none_or(|wanted| matches!(&parts[0], Part::Text(text) if text == wanted))
-        {
+            && only_key
+                .is_none_or(|wanted| matches!(&parts[0], Part::Text(text) if text == wanted));
+        if population.period != Period::Other && (keep || pair_before_filter) {
             let key = keys::join(parts, &mut scratch);
             let count = if compared.hit { contribution } else { 0 };
             if cols.per_group.is_empty() {
@@ -1629,20 +1649,20 @@ fn reduce<T: Default + Copy>(
                     pairs.observe(
                         n,
                         u32::from(thresholds.prior_slot),
-                        population == Population::Prior,
+                        population.period == Period::Prior,
                     )?;
                 }
-                if population == Population::Prior {
+                if keep && population.period == Period::Prior {
                     let group = &mut comparisons[thresholds.prior_slot as usize];
                     group.seen_prior = true;
                     add(&mut group.prior, amount, count);
                     prior_matched += 1;
-                } else {
+                } else if keep {
                     if paired {
                         let group = &mut comparisons[thresholds.prior_slot as usize];
                         if !group.seen_current {
-                            // A prior row may have created the key. Only
-                            // current rows can set independent column minima.
+                            // A prior or filtered row may have created the key.
+                            // Only matching current rows can set column minima.
                             group.seen_current = true;
                             thresholds.values = fields.thresholds.values;
                             thresholds.denominator = fields.thresholds.denominator;
@@ -1662,12 +1682,38 @@ fn reduce<T: Default + Copy>(
         }
         Ok(())
     })?;
+    let input_pairs = if pair_before_filter {
+        Some(
+            fields
+                .required
+                .pairs
+                .as_ref()
+                .expect("checked pair identity")
+                .len(),
+        )
+    } else {
+        None
+    };
     fields.required.finish(input.rows)?;
     if paired {
-        ensure!(
-            matched != 0 && prior_matched != 0,
-            "same_metric needs matching rows for both current and prior values"
-        );
+        if let Some(pairs) = input_pairs {
+            ensure!(
+                pairs > 0,
+                "jsonl.require_pairs: no input pairs in the two requested periods"
+            );
+            // Reuse the checked key slots. A group with no qualifying rows
+            // on either side must never enter a ranking or a denominator.
+            variable.retain(|_, (_, t)| {
+                let group = &comparisons[t.prior_slot as usize];
+                group.seen_prior || group.seen_current
+            });
+        }
+        if !pair_before_filter || !matches!(order, GroupOrder::ChangesOverUnion(_)) {
+            ensure!(
+                matched != 0 && prior_matched != 0,
+                "same_metric needs matching rows for both current and prior values"
+            );
+        }
         for (_, thresholds) in variable.values_mut() {
             let group = &comparisons[thresholds.prior_slot as usize];
             if matches!(order, GroupOrder::ChangesOverUnion(_)) {
@@ -1735,9 +1781,14 @@ fn reduce<T: Default + Copy>(
     };
     let mut rankings = Rankings::new(order, cols.rank_source, capacity);
     let mut overall = match order {
-        GroupOrder::ChangesWithOverall(field) | GroupOrder::ChangesOverUnion(field) => {
-            Some((field, ChangeTotals::default()))
-        }
+        GroupOrder::ChangesWithOverall(field) => Some((field, ChangeTotals::default())),
+        GroupOrder::ChangesOverUnion(field) => Some((
+            field,
+            ChangeTotals {
+                by_presence: Some(ByPresence::default()),
+                ..Default::default()
+            },
+        )),
         _ => None,
     };
     let mut groups = 0;
@@ -1823,6 +1874,7 @@ fn reduce<T: Default + Copy>(
         top_totals,
         selected_limits,
         prior_matched: paired.then_some(prior_matched),
+        input_pairs,
         change_counts,
         overall,
         limit: (!matches!(limit, GroupLimit::Top(_))

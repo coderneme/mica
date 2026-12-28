@@ -102,6 +102,10 @@ pub(super) struct Pairs {
 }
 
 impl Pairs {
+    pub fn len(&self) -> usize {
+        self.slots.len()
+    }
+
     pub fn new(width: usize) -> Option<Box<Self>> {
         (width != 0).then(|| {
             Box::new(Self {
