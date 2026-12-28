@@ -34,14 +34,14 @@ def walkthrough_session(home, *, rankings=False):
 
 
 @contextmanager
-def python_checks():
-    # Run at most two fixed Python producers beside the single Mica reader.
-    # Both maps yield in fixture order. No nested pools or shared inputs on disk.
+def ordered_checks():
+    # At most three independent producers and one foreground reader.
+    # Preserve fixture order. No nested pools or shared writable files.
     if os.environ.get("MICA_TEST_SERIAL") == "1":
         yield map
     else:
         from concurrent.futures import ThreadPoolExecutor
-        with ThreadPoolExecutor(max_workers=2) as pool:
+        with ThreadPoolExecutor(max_workers=3) as pool:
             yield pool.map
 
 
@@ -464,7 +464,7 @@ class Walkthrough(unittest.TestCase):
             if options not in seen or os.environ.get("MICA_TEST_SERIAL") == "1":
                 commands.append((cmd, expected))
             seen.add(options)
-        with python_checks() as schedule:
+        with ordered_checks() as schedule:
             outputs = schedule(sp.check_output, (cmd for cmd, _ in commands))
             for (cmd, expected), actual in zip(commands, outputs, strict=True):
                 self.assertEqual(actual, expected, cmd[2:])
@@ -522,7 +522,7 @@ class Walkthrough(unittest.TestCase):
         for row in saved["tasks"]:
             row["exchanges"].pop("jq")
         with tempfile.TemporaryDirectory() as tmp, walkthrough_session(tmp, rankings=True) as rank, \
-                python_checks() as project:
+                ordered_checks() as project:
             self.assertEqual(report(Path(tmp), map_python=project, rankings=rank), saved)
 
     def test_questions(self):
@@ -846,7 +846,7 @@ jsonl.sum_by(.suite,.saved,all)"""
     def test_handoff(self):
         from handoff import receive, report
 
-        with tempfile.TemporaryDirectory() as tmp, walkthrough_session(tmp) as send, python_checks() as project:
+        with tempfile.TemporaryDirectory() as tmp, walkthrough_session(tmp) as send, ordered_checks() as project:
             actual = report(Path(tmp), session=send, map_python=project)
         saved = json.loads(read("evidence/handoff.json"))
         self.assertEqual(saved.pop("jq_version"), "jq-1.7.1")
@@ -920,7 +920,7 @@ jsonl.sum_by(.suite,.saved,all)"""
         self.assertEqual(len(data["results"]), 12)
         docs = [read(name) for name in GUIDES]
         peaks = dict.fromkeys(TOOLS, 0)
-        with tempfile.TemporaryDirectory() as tmp, python_checks() as project:
+        with tempfile.TemporaryDirectory() as tmp, ordered_checks() as project:
             def run_python(case):
                 task, _, raw = case
                 return sp.check_output(commands(Path(tmp), task)["python"], input=raw)
@@ -991,9 +991,14 @@ jsonl.sum_by(.suite,.saved,all)"""
             for doc in docs:
                 self.assertIn(f'{median(s["wall_ms"] for s in controls):.3f} ms', doc)
                 self.assertIn(f'{peak:.3f} MiB', doc)
-        with tempfile.TemporaryDirectory() as tmp:
+
+        def run_python(case):
+            _, _, raw, _, args, _ = case
+            return sp.check_output([*PYTHON, ROOT / "examples/count_filtered.py", *args], input=raw)
+
+        with tempfile.TemporaryDirectory() as tmp, ordered_checks() as project:
             path = Path(tmp) / "query.mica"
-            for case, record in zip(actual, results, strict=True):
+            for case, record, reply in zip(actual, results, project(run_python, actual), strict=True):
                 name, copies, raw, script, args, expected = case
                 path.write_text(script)
                 self.assertEqual((name, copies), (record["input"], record["copies"]))
@@ -1004,9 +1009,8 @@ jsonl.sum_by(.suite,.saved,all)"""
                 for key in ("rows", "matched", "input_bytes"):
                     self.assertEqual(summary[key], record[key])
                 self.assertEqual(summarize(BytesIO(raw), *args), expected)
-                for cmd in ([BIN, "--home", tmp, "run", path],
-                            [*PYTHON, ROOT / "examples/count_filtered.py", *args]):
-                    self.assertEqual(sp.check_output(cmd, input=raw), expected)
+                self.assertEqual(reply, expected, (name, copies))
+                self.assertEqual(sp.check_output([BIN, "--home", tmp, "run", path], input=raw), expected)
                 runs = record["runs"]
                 times = []
                 for mode in ("mica", "python"):
@@ -1060,21 +1064,36 @@ return report(run, totals)"""
         self.assertEqual(data["run_wall_median_ms"], median(r["wall_ms"] for r in results))
         self.assertEqual(len(data["version_controls"]), 8)
         self.assertEqual(data["version_wall_median_ms"], median(r["wall_ms"] for r in data["version_controls"]))
-        with tempfile.TemporaryDirectory() as tmp:
-            script = Path(tmp) / "answer.mica"
-            for (task, source, program, expected), record in zip(cases(), results, strict=True):
-                with self.subTest(task=task):
-                    self.assertEqual((task, source.name, program), (record["id"], record["input"], record["script"]))
-                    raw = source.read_bytes()
-                    self.assertEqual(sha256(raw).hexdigest(), record["input_sha256"])
-                    self.assertEqual(expected, record["expected"])
-                    script.write_text(program)
-                    out = sp.check_output([BIN, "--home", tmp, "run", script], input=raw)
-                    inline = sp.check_output([BIN, "--home", tmp, "run", "-e", program], input=raw)
-                    self.assertEqual(inline, out)
+        jobs = []
+        for (task, source, program, expected), record in zip(cases(), results, strict=True):
+            self.assertEqual((task, source.name, program), (record["id"], record["input"], record["script"]))
+            raw = source.read_bytes()
+            self.assertEqual(sha256(raw).hexdigest(), record["input_sha256"], task)
+            self.assertEqual(expected, record["expected"], task)
+            jobs.append((task, program, raw))
+
+        def run_pair(job):
+            task, program, raw = job
+            with tempfile.TemporaryDirectory() as tmp:
+                script = Path(tmp) / "answer.mica"
+                script.write_text(program)
+                cmd = [BIN, "--home", tmp, "run"]
+                by_path = sp.run([*cmd, script], input=raw, capture_output=True)
+                inline = sp.run([*cmd, "-e", program], input=raw, capture_output=True)
+                return task, by_path, inline
+
+        with ordered_checks() as schedule:
+            for record, (task, by_path, inline) in zip(results, schedule(run_pair, jobs), strict=True):
+                with self.subTest(task=record["id"]):
+                    self.assertEqual(task, record["id"])
+                    for proc in (by_path, inline):
+                        self.assertEqual((proc.returncode, proc.stderr), (0, b""))
+                    out = by_path.stdout
+                    self.assertEqual(inline.stdout, out)
                     self.assertEqual(len(out), record["stdout_bytes"])
                     summary = json.loads(out)
                     self.assertEqual(summary, record["summary"])
+                    expected = record["expected"]
                     self.assertEqual({k:summary[k] for k in expected}, expected)
         saved = [json.loads(read(f"evidence/tasks-{version}.json")) for version in ("0.17", "0.18")]
         self.assertEqual(saved[1]["invocation"], "run -e")
@@ -1295,7 +1314,7 @@ return report(run, totals)"""
             return code, out.getvalue().encode(), err.getvalue().encode()
 
         reports = []
-        with python_checks() as schedule:
+        with ordered_checks() as schedule:
             for case, (code, out, err) in zip(cases, schedule(run, range(len(cases))), strict=True):
                 args, source, status = case
                 context = (args, source, err)

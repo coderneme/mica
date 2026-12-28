@@ -3731,7 +3731,9 @@ sh scripts/verify.sh source
 
 [完整题面](examples/question.py)和[短题面](examples/brief.py)在同一解释器内走各自的命令行参数解析，逐字节检查全部 40 份输出。每种选项组合另起一次进程复核。设 `MICA_TEST_SERIAL=1` 时还会用独立命令核对全部 40 份。
 
-做[交接](examples/handoff.py)、[求和](examples/sum_cost.py)和[短题面](examples/brief_cost.py)检查时，最多两个独立的 Python 命令与一次 Mica 扫描并行。交接和[指定键求和](examples/named_sum.py)使用[报告原文](#原样转交完整报告)在会话中核对字节和摘要。交接中的错误行和每类原始输入仍逐次启动独立进程。设置 `MICA_TEST_SERIAL=1` 时，这些对照依次运行，每份报告用独立命令取得。
+对 30 道[脚本题](examples/tasks.json)，宿主先核对任务编号、源码、输入摘要和独立答案。每题使用独立目录，分别用文件和 `-e` 启动两个 `run` 进程，逐字节比较输出。最多同时核对三题，按题目顺序验收。[命令行测试](src/main.rs)还会逐字段比较简单的 `check`、`run` 调用和完整参数解析器的结果。简单调用只接收一个文件或一段内联脚本（`-e` 或 `--code`），命令名前可加 `--home DIR`。其他选项始终走完整解析器。
+
+做[交接](examples/handoff.py)、[求和](examples/sum_cost.py)、[筛选](examples/filter_cost.py)和[短题面](examples/brief_cost.py)检查时，最多三个独立的 Python 命令与一次 Mica 扫描并行。交接和[指定键求和](examples/named_sum.py)使用[报告原文](#原样转交完整报告)在会话中核对字节和摘要。交接中的错误行和每类原始输入仍逐次启动独立进程。设置 `MICA_TEST_SERIAL=1` 时，脚本题和这些对照都依次运行，每份报告用独立命令取得。
 
 另用 Python 独立答案逐字节核对 91 份输入的[排名回复](#在会话中保留排名和组数)，包括任务编号和达标组数。30 道原题都保留独立的 `--top-only` 调用。设置 `MICA_TEST_SERIAL=1` 时，91 份输入全部逐份独立调用完整报告和只取名单两条命令。
 

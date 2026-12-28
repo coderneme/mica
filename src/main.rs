@@ -10,13 +10,18 @@ use mica_runtime::{InputSha256, JsonIntegers, PartList, PartialList};
 use program::{CheckOptions, Preflight, Reference, ReportProgram};
 use serde_json::{json, Value};
 use std::{
+    ffi::{OsStr, OsString},
     fs,
     io::{self, Read, Write},
     path::{Path, PathBuf},
 };
 use store::{Job, Store, Submission};
 
+const DEFAULT_HOME: &str = ".mica";
+const DEFAULT_WAIT_MS: u64 = 5000;
+
 #[derive(Parser)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 #[command(
     name = "mica",
     version,
@@ -24,10 +29,10 @@ use store::{Job, Store, Submission};
 )]
 struct Cli {
     /// Private directory for shared scan slots and stored jobs.
-    #[arg(long, global = true, default_value = ".mica")]
+    #[arg(long, global = true, default_value = DEFAULT_HOME)]
     home: PathBuf,
     /// Maximum wait for a scan slot under this home (0..60000 ms).
-    #[arg(long, global=true, default_value_t=5000, value_parser=clap::value_parser!(u64).range(0..=60000))]
+    #[arg(long, global=true, default_value_t=DEFAULT_WAIT_MS, value_parser=clap::value_parser!(u64).range(0..=60000))]
     slot_wait_ms: u64,
     /// Emit JSON integers outside ±(2^53 - 1) as decimal strings, including MCP tool results.
     #[arg(long, global = true)]
@@ -35,7 +40,8 @@ struct Cli {
     #[command(subcommand)]
     command: Command,
 }
-#[derive(Args)]
+#[derive(Args, Default)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 #[group(required = true, multiple = false)]
 struct Script {
     /// Path to a Mica script.
@@ -48,14 +54,16 @@ struct Script {
     scripts: bool,
 }
 
-#[derive(Args)]
+#[derive(Args, Default)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 struct Values {
     /// NAME=VALUE, NAME@SHA256=VALUE or NAME@report=ID:REQUEST for a stored summary.
     #[arg(long = "arg", value_name = "NAME=VALUE")]
     pairs: Vec<String>,
 }
 
-#[derive(Args)]
+#[derive(Args, Default)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 struct PartialApproval {
     /// Check saved report rules against this producer before merging.
     #[arg(long, requires = "partials", value_name = "SCRIPT")]
@@ -324,120 +332,129 @@ impl Upstream {
     }
 }
 
+#[derive(Args, Default)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
+struct Check {
+    #[command(flatten)]
+    script: Script,
+    #[command(flatten)]
+    values: Values,
+    /// Return a program_sha256 for this source, bound arguments, plan and integer output.
+    #[arg(long)]
+    pin: bool,
+    /// Predict request IDs without reading current input files. @report loads a saved summary.
+    #[arg(
+        long,
+        conflicts_with = "scripts",
+        requires = "pin",
+        value_name = "FILE"
+    )]
+    requests: Option<PathBuf>,
+    /// Original JSONL fields, e.g. ".extension: text, .bytes: int".
+    #[arg(long, conflicts_with = "scripts")]
+    fields: Option<String>,
+    /// Match trusted source. For a pair include --from-same-plan.
+    #[arg(long, value_name = "SOURCE", conflicts_with = "scripts")]
+    same_plan: Option<String>,
+    /// Trusted value or NAME@digest=HEX for the approved SHA-256 of an inline --arg value.
+    #[arg(long = "same-arg", requires = "same_plan", value_name = "NAME=VALUE")]
+    same_args: Vec<String>,
+    /// Match trusted source for the upstream stage.
+    #[arg(long, value_name = "SOURCE", requires_all = ["producer", "same_plan"])]
+    from_same_plan: Option<String>,
+    /// Trusted upstream value or NAME@digest=HEX for the corresponding --from-arg.
+    #[arg(
+        long = "from-same-arg",
+        requires = "from_same_plan",
+        value_name = "NAME=VALUE"
+    )]
+    from_same_args: Vec<String>,
+    /// Check input against the output of this upstream jsonl.select script.
+    #[arg(
+        long,
+        conflicts_with = "scripts",
+        group = "producer",
+        value_name = "SCRIPT"
+    )]
+    from_select: Option<PathBuf>,
+    /// Check a totals consumer against complete quote_wide group reports.
+    #[arg(long, group = "producer", value_name = "SCRIPT",
+          conflicts_with_all = ["from_quote_wide_ints", "preserve_matches", "scripts"])]
+    from_partials: Option<PathBuf>,
+    /// Predict producer requests in the paired check. Omit --requests.
+    #[arg(long, requires_all = ["from_partials", "pin"], conflicts_with = "requests", value_name = "FILE")]
+    from_requests: Option<PathBuf>,
+    /// Predict one final request over all the approved producer jobs, in order.
+    #[arg(long, requires = "from_requests", value_name = "ID")]
+    merge_id: Option<String>,
+    /// Optional reply deadline for --merge-id.
+    #[arg(long, requires = "merge_id", value_name = "SECONDS")]
+    ttl_seconds: Option<u64>,
+    /// Bind an upstream value as NAME=VALUE or NAME@SHA256=VALUE.
+    #[arg(long = "from-arg", requires = "producer", value_name = "NAME=VALUE")]
+    from_args: Vec<String>,
+    /// The upstream selection will emit wide integers as decimal strings.
+    #[arg(long, requires = "from_select")]
+    from_quote_wide_ints: bool,
+    /// Require the selection to keep all possible downstream matches and required rows.
+    #[arg(long, requires = "from_select")]
+    preserve_matches: bool,
+}
+
+#[derive(Args, Default)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
+struct Run {
+    #[command(flatten)]
+    script: Script,
+    #[command(flatten)]
+    values: Values,
+    /// Require the exact program from check --pin. Use the same integer output mode.
+    #[arg(long, conflicts_with = "scripts", value_name = "HEX")]
+    program_sha256: Option<String>,
+    /// Read 1-100 {id,input} jobs under HOME/inputs instead of stdin.
+    #[arg(long, conflicts_with = "scripts")]
+    manifest: Option<PathBuf>,
+    /// Read 1-100 independent {id,jsonl,input_sha256?} inputs as a JSON array on stdin.
+    #[arg(long, conflicts_with_all = ["manifest", "parts", "partials", "top_only", "scripts"])]
+    inputs: bool,
+    /// Run 1-100 independent named inputs (or --scripts entries), one request and reply per line.
+    #[arg(long, conflicts_with_all = ["inputs", "manifest", "parts", "partials", "top_only", "input_sha256"])]
+    session: bool,
+    /// Require both digests and include the verified pair in each successful session reply.
+    #[arg(long, requires = "session")]
+    receipts: bool,
+    /// Return each full report as the exact run output in summary_text, including its final LF.
+    #[arg(long, requires = "session")]
+    summary_text: bool,
+    /// Keep groups and top with the ID and any receipts, after full report validation.
+    #[arg(long, requires = "session", conflicts_with_all = ["summary_text", "allow_select"])]
+    rankings: bool,
+    /// Also allow jsonl.select to return exact JSONL in the reply's jsonl string.
+    #[arg(long, requires = "session")]
+    allow_select: bool,
+    /// One scan over a JSON list of {input, input_sha256?} files under HOME/inputs.
+    #[arg(long, conflicts_with_all = ["manifest", "scripts"], value_name = "FILE")]
+    parts: Option<PathBuf>,
+    /// Combine saved reports by ordered producer receipts {"partials":[{"id","request"},...]}.
+    #[arg(long, conflicts_with_all = ["manifest","parts", "scripts"], value_name = "FILE")]
+    partials: Option<PathBuf>,
+    #[command(flatten)]
+    producer: PartialApproval,
+    /// Check stdin bytes (including a --scripts or --inputs array), the ordered file list or receipts.
+    #[arg(long, conflicts_with = "manifest", value_name = "HEX")]
+    input_sha256: Option<InputSha256>,
+    /// Print only top (an array, or two named arrays for separate or changes).
+    #[arg(long, conflicts_with_all = ["manifest", "scripts"])]
+    top_only: bool,
+}
+
 #[derive(Subcommand)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 enum Command {
     /// Type-check a Mica script and show its execution plan.
-    Check {
-        #[command(flatten)]
-        script: Script,
-        #[command(flatten)]
-        values: Values,
-        /// Return a program_sha256 for this source, bound arguments, plan and integer output.
-        #[arg(long)]
-        pin: bool,
-        /// Predict request IDs without reading current input files. @report loads a saved summary.
-        #[arg(
-            long,
-            conflicts_with = "scripts",
-            requires = "pin",
-            value_name = "FILE"
-        )]
-        requests: Option<PathBuf>,
-        /// Original JSONL fields, e.g. ".extension: text, .bytes: int".
-        #[arg(long, conflicts_with = "scripts")]
-        fields: Option<String>,
-        /// Match trusted source. For a pair include --from-same-plan.
-        #[arg(long, value_name = "SOURCE", conflicts_with = "scripts")]
-        same_plan: Option<String>,
-        /// Trusted value or NAME@digest=HEX for the approved SHA-256 of an inline --arg value.
-        #[arg(long = "same-arg", requires = "same_plan", value_name = "NAME=VALUE")]
-        same_args: Vec<String>,
-        /// Match trusted source for the upstream stage.
-        #[arg(long, value_name = "SOURCE", requires_all = ["producer", "same_plan"])]
-        from_same_plan: Option<String>,
-        /// Trusted upstream value or NAME@digest=HEX for the corresponding --from-arg.
-        #[arg(
-            long = "from-same-arg",
-            requires = "from_same_plan",
-            value_name = "NAME=VALUE"
-        )]
-        from_same_args: Vec<String>,
-        /// Check input against the output of this upstream jsonl.select script.
-        #[arg(
-            long,
-            conflicts_with = "scripts",
-            group = "producer",
-            value_name = "SCRIPT"
-        )]
-        from_select: Option<PathBuf>,
-        /// Check a totals consumer against complete quote_wide group reports.
-        #[arg(long, group = "producer", value_name = "SCRIPT",
-              conflicts_with_all = ["from_quote_wide_ints", "preserve_matches", "scripts"])]
-        from_partials: Option<PathBuf>,
-        /// Predict producer requests in the paired check. Omit --requests.
-        #[arg(long, requires_all = ["from_partials", "pin"], conflicts_with = "requests", value_name = "FILE")]
-        from_requests: Option<PathBuf>,
-        /// Predict one final request over all the approved producer jobs, in order.
-        #[arg(long, requires = "from_requests", value_name = "ID")]
-        merge_id: Option<String>,
-        /// Optional reply deadline for --merge-id.
-        #[arg(long, requires = "merge_id", value_name = "SECONDS")]
-        ttl_seconds: Option<u64>,
-        /// Bind an upstream value as NAME=VALUE or NAME@SHA256=VALUE.
-        #[arg(long = "from-arg", requires = "producer", value_name = "NAME=VALUE")]
-        from_args: Vec<String>,
-        /// The upstream selection will emit wide integers as decimal strings.
-        #[arg(long, requires = "from_select")]
-        from_quote_wide_ints: bool,
-        /// Require the selection to keep all possible downstream matches and required rows.
-        #[arg(long, requires = "from_select")]
-        preserve_matches: bool,
-    },
+    Check(Check),
     /// Summarize or select from stdin or --parts. Use --inputs or --manifest for separate reports.
-    Run {
-        #[command(flatten)]
-        script: Script,
-        #[command(flatten)]
-        values: Values,
-        /// Require the exact program from check --pin. Use the same integer output mode.
-        #[arg(long, conflicts_with = "scripts", value_name = "HEX")]
-        program_sha256: Option<String>,
-        /// Read 1-100 {id,input} jobs under HOME/inputs instead of stdin.
-        #[arg(long, conflicts_with = "scripts")]
-        manifest: Option<PathBuf>,
-        /// Read 1-100 independent {id,jsonl,input_sha256?} inputs as a JSON array on stdin.
-        #[arg(long, conflicts_with_all = ["manifest", "parts", "partials", "top_only", "scripts"])]
-        inputs: bool,
-        /// Run 1-100 independent named inputs (or --scripts entries), one request and reply per line.
-        #[arg(long, conflicts_with_all = ["inputs", "manifest", "parts", "partials", "top_only", "input_sha256"])]
-        session: bool,
-        /// Require both digests and include the verified pair in each successful session reply.
-        #[arg(long, requires = "session")]
-        receipts: bool,
-        /// Return each full report as the exact run output in summary_text, including its final LF.
-        #[arg(long, requires = "session")]
-        summary_text: bool,
-        /// Keep groups and top with the ID and any receipts, after full report validation.
-        #[arg(long, requires = "session", conflicts_with_all = ["summary_text", "allow_select"])]
-        rankings: bool,
-        /// Also allow jsonl.select to return exact JSONL in the reply's jsonl string.
-        #[arg(long, requires = "session")]
-        allow_select: bool,
-        /// One scan over a JSON list of {input, input_sha256?} files under HOME/inputs.
-        #[arg(long, conflicts_with_all = ["manifest", "scripts"], value_name = "FILE")]
-        parts: Option<PathBuf>,
-        /// Combine saved reports by ordered producer receipts {"partials":[{"id","request"},...]}.
-        #[arg(long, conflicts_with_all = ["manifest","parts", "scripts"], value_name = "FILE")]
-        partials: Option<PathBuf>,
-        #[command(flatten)]
-        producer: PartialApproval,
-        /// Check stdin bytes (including a --scripts or --inputs array), the ordered file list or receipts.
-        #[arg(long, conflicts_with = "manifest", value_name = "HEX")]
-        input_sha256: Option<InputSha256>,
-        /// Print only top (an array, or two named arrays for separate or changes).
-        #[arg(long, conflicts_with_all = ["manifest", "scripts"])]
-        top_only: bool,
-    },
+    Run(Run),
     /// Stream an input and create or replay a task.
     Submit {
         id: String,
@@ -494,6 +511,7 @@ enum Command {
 
 // Store operations that have no program to validate before opening the database.
 #[derive(Subcommand)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 enum Stored {
     /// Create a private store and inputs directory. Does not overwrite existing jobs.
     Init,
@@ -655,7 +673,7 @@ fn execute(cli: Cli, integers: JsonIntegers) -> Result<Option<Value>> {
             return Ok(Some(open()?.batch(jobs, &program, workers, ttl_seconds)?));
         }
 
-        Command::Check {
+        Command::Check(Check {
             script,
             fields,
             same_plan,
@@ -673,7 +691,7 @@ fn execute(cli: Cli, integers: JsonIntegers) -> Result<Option<Value>> {
             from_args,
             from_quote_wide_ints,
             preserve_matches,
-        } => {
+        }) => {
             if script.scripts {
                 let checked = mica_runtime::check_scripts(io::stdin().lock(), integers, pin)?;
                 io::stdout().lock().write_all(&checked)?;
@@ -755,7 +773,7 @@ fn execute(cli: Cli, integers: JsonIntegers) -> Result<Option<Value>> {
             println!("{checked}");
             return Ok(None);
         }
-        Command::Run {
+        Command::Run(Run {
             script,
             values,
             manifest,
@@ -771,7 +789,7 @@ fn execute(cli: Cli, integers: JsonIntegers) -> Result<Option<Value>> {
             top_only,
             input_sha256,
             program_sha256,
-        } => {
+        }) => {
             if session {
                 let fixed = if script.scripts {
                     None
@@ -933,8 +951,54 @@ fn execute(cli: Cli, integers: JsonIntegers) -> Result<Option<Value>> {
         }
     }))
 }
+
+impl Cli {
+    // Only the exact single-script forms. Delegate every extra argument,
+    // option-like value and diagnostic to clap. Both paths use execute().
+    fn plain(args: &[OsString]) -> Option<Self> {
+        fn value(s: &OsStr) -> bool {
+            !s.is_empty() && !s.as_encoded_bytes().starts_with(b"-")
+        }
+
+        let (home, tail) = match args.get(1..)? {
+            [key, path, tail @ ..] if key == "--home" && value(path) => (path.as_os_str(), tail),
+            tail => (OsStr::new(DEFAULT_HOME), tail),
+        };
+        let (name, args) = tail.split_first()?;
+        let script = match args {
+            [path] if value(path) => Script {
+                script: Some(path.into()),
+                ..Default::default()
+            },
+            [key, code] if (key == "-e" || key == "--code") && value(code) => Script {
+                code: Some(code.to_str()?.to_owned()),
+                ..Default::default()
+            },
+            _ => return None,
+        };
+        let command = match name.to_str()? {
+            "check" => Command::Check(Check {
+                script,
+                ..Default::default()
+            }),
+            "run" => Command::Run(Run {
+                script,
+                ..Default::default()
+            }),
+            _ => return None,
+        };
+        Some(Self {
+            home: home.into(),
+            slot_wait_ms: DEFAULT_WAIT_MS,
+            quote_wide_ints: false,
+            command,
+        })
+    }
+}
+
 fn run() -> Result<()> {
-    let cli = Cli::parse();
+    let args: Vec<_> = std::env::args_os().collect();
+    let cli = Cli::plain(&args).unwrap_or_else(|| Cli::parse_from(args));
     let integers = if cli.quote_wide_ints {
         JsonIntegers::QuoteWide
     } else {
@@ -953,5 +1017,54 @@ fn main() {
     if let Err(e) = run() {
         eprintln!("{}", json!({"error":format!("{e:#}")}));
         std::process::exit(1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::ffi::OsStringExt;
+
+    #[test]
+    fn plain_invocations_match_clap() {
+        let path = OsString::from_vec(vec![b'x', 0xff]);
+        for name in ["check", "run"] {
+            for prefix in [vec!["mica", name], vec!["mica", "--home", "私有", name]] {
+                let args = |tail: &[&str]| {
+                    prefix
+                        .iter()
+                        .chain(tail)
+                        .map(OsString::from)
+                        .collect::<Vec<_>>()
+                };
+                let mut non_utf8 = args(&[]);
+                non_utf8.push(path.clone());
+                for argv in [
+                    non_utf8,
+                    args(&["size.mica"]),
+                    args(&["-e", "jsonl.count_by(.k, 1)"]),
+                    args(&["--code", "按字节"]),
+                ] {
+                    let plain = Cli::plain(&argv).unwrap();
+                    assert_eq!(plain, Cli::try_parse_from(&argv).unwrap());
+                }
+
+                let mut bad_code = args(&["-e"]);
+                bad_code.push(path.clone());
+                for argv in [
+                    bad_code,
+                    args(&[]),
+                    args(&["--help"]),
+                    args(&["-e", "--scripts"]),
+                    args(&["--", "-file"]),
+                    args(&["one", "two"]),
+                    args(&["one", "--quote-wide-ints"]),
+                    args(&["one", "--program-sha256", "abc"]),
+                    args(&["-e", "one", "--arg", "x=1"]),
+                ] {
+                    assert!(Cli::plain(&argv).is_none());
+                }
+            }
+        }
     }
 }
