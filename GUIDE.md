@@ -1896,6 +1896,8 @@ The first command [checks the limits](examples/answer_limits.py) and records [ha
 
 Run `python3 tests/readme.py Walkthrough.test_graded_attempts` to follow a submission through scoring. This rehearsal uses the 30 fixed scripts and three deliberate first attempts (a missing answer, selected rows and a wrong ranking). Only `no_answer`, `invalid`, `wrong` or `pass` goes into the history. Keep the detailed diff for the evaluator. A correction preserves the first attempt. Unknown costs stay `null`. These are bookkeeping checks and provide no estimate of model accuracy.
 
+For this rehearsal only, [fixed_grades](examples/check_answer.py) checks the nonempty scripts of each round with `check --scripts --pin`. It rejects incompatible plans before scanning, then runs the remaining fixtures with `run --scripts`. Each entry carries its program and input digests. The array digest covers the exact IDs and order. A failed batch stops the rehearsal before scoring. Only the failed exercises enter the next round. Set `MICA_TEST_SERIAL=1` to use the individual checker for each attempt.
+
 **How to read a score.** Only the original input appears in the handout. The other fixtures are public checks. An independent holdout needs separately written questions excluded from development and reported separately. Practice results cannot establish performance on unseen work.
 
 - Start a fresh session per question. Fix model version, sampling, system instructions, tool access, question and original input. Record any language-specific guidance and examples as part of the input cost.
@@ -2664,7 +2666,7 @@ Two rounds can reuse the same IDs and rule. Raising the first build charge from 
 ```sh
 python3 - <<'PY'
 import hashlib, json, pathlib, subprocess, tempfile
-from examples.report_session import read_batch
+from examples.report_session import decode_reply, read_batch
 
 rule = "jsonl.sum_by(.tool,.units,1)"
 raw = pathlib.Path("examples/usage.jsonl").read_text()
@@ -2675,7 +2677,7 @@ array = hashlib.sha256(wire).hexdigest()
 
 with tempfile.TemporaryDirectory() as home:
     cmd = ["./target/release/mica", "--home", home]
-    pin = json.loads(subprocess.check_output(cmd + ["check", "--pin", "-e", rule]))
+    pin = decode_reply(subprocess.check_output(cmd + ["check", "--pin", "-e", rule]))
     if pin["plan"] != dict(sum_by="tool", value="units", limit=1, wait=False):
         raise ValueError("unexpected rule")
     program = pin["program_sha256"]
@@ -2684,7 +2686,7 @@ with tempfile.TemporaryDirectory() as home:
         "--program-sha256", program, "--input-sha256", array
     ], input=wire)
 
-items = json.loads(read_batch(reply, array, program))["items"]
+items = decode_reply(read_batch(reply, array, program))["items"]
 if [r["id"] for r in items] != ["before", "after"]:
     raise ValueError("unexpected batch order")
 for r in items:
@@ -2713,6 +2715,8 @@ python3 examples/report_session.py
 ```
 
 The first command returns `initial` with `summary.matched` equal to 0, then `grown` with 1. The [Python host](examples/report_session.py) checks two limits up front and visits the lower one only after the grown build needs review. Expect `["clear", "review", "split"]`. A host that already has a function for this decision can call it directly.
+
+The Python host rejects duplicate object fields before using a reply, including inside a ranking. A message containing both `"groups":4` and `"groups":3` cannot tell the host whether three review slots suffice. For a batch, verify the receipt with `read_batch` and decode its original bytes with `decode_reply`.
 
 * **Fixed rule.** Supply a script file or `-e`. The CLI compiles the script and binds the command-line arguments once. Use `--program-sha256` to require the [approved program](#run-the-exact-program-the-host-checked). Each request is one [inline input](#separate-reports-from-memory) with `id`, `jsonl` and optional `input_sha256`. It cannot change the rule.
 * **Changing rules.** With `run --scripts --session`, send one [script entry](#check-and-run-independent-scripts) per line, including `script`, the full set of `args` when needed and the original `jsonl`. The process retains the last compiled template for the exact source and field declaration. It checks each binding, `program_sha256` and `input_sha256` when supplied. No request inherits arguments or approval from a prior one. Keep approved digests with the host and send only reviewed rules.
@@ -3785,7 +3789,7 @@ sh scripts/verify.sh source
 
 The daily source check runs the dependency and [license notice checks](scripts/notices.py) alongside `cargo fmt --all --check`. Both must succeed before Clippy starts. Cargo resolves the two supported targets together for the notices. After building the CLI, the runner checks `mica --version` before checking the first script. On macOS a repeated build can replace the release file with identical bytes. The daily runner can reuse a regular executable in `target/release/deps` if `cmp` confirms an exact match to the freshly built `target/release/mica`. If none matches it uses the release path. `MICA_TEST_SERIAL=1` always exercises the release path, checks notices before the builds and runs the version check on its own.
 
-The daily suite loads the [walkthrough](tests/readme.py) once. Each `--next` starts a new unittest group with its own result and timing. A failure stops later groups. The host compares results in question order. Each answer check has its own temporary directory. Mica checks 30 pairs of long and short scripts with `same_plan`. Python checks the returned plans against the recorded summaries and limits. With `MICA_TEST_SERIAL=1` Python compares both plan encodings byte for byte. Mica checks numbering, unique task IDs and script bytes saved per family. Independent Python answers cover 91 inputs. Byte differences do not predict model cost.
+The daily suite loads the [walkthrough](tests/readme.py) once. Each `--next` starts a new unittest group with its own result and timing. A failure stops later groups. The host compares results in question order. Single-answer commands each have a private directory. The rehearsal checks each round separately. The 38 extra checks for boundary rows, varied inputs and ranking limits use one session per group. Each request keeps its own script, input digest and independent expected result. Set `MICA_TEST_SERIAL=1` to start a separate process for each of these 38 inputs. Mica checks 30 pairs of long and short scripts with `same_plan`. Python checks the returned plans against the recorded summaries and limits. With `MICA_TEST_SERIAL=1` Python compares both plan encodings byte for byte. Mica checks numbering, unique task IDs and script bytes saved per family. Independent Python answers cover 91 inputs. Byte differences do not predict model cost.
 
 The [plan comparisons](tests/readme.py) use `check --scripts`. The [fixed alternatives](examples/contrasts.py), short queries, paired answers and limit checks use [`run --scripts`](#check-and-run-independent-scripts). The [answer checker](examples/check_answer.py) pins each practice answer and runs its samples with `run --inputs`. The walkthrough also checks selected cases one input at a time. For the 19 command examples, each option and exit status combination in a test goes through a separate Python process once. Repeats use the same entry point with private streams. `MICA_TEST_SERIAL=1` runs all 19 as standalone commands. With Python 3.12 or later, set `MICA_TEST_DURATIONS=1` on the daily command to have `unittest` print individual times within each group.
 

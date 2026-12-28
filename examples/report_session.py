@@ -7,6 +7,18 @@ import subprocess as sp
 import tempfile
 
 
+def unique_fields(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate reply field")
+    return obj
+
+
+def decode_reply(wire):
+    """Reject ambiguous IDs and values, including in nested ranking entries."""
+    return json.loads(wire, object_pairs_hook=unique_fields)
+
+
 def read_batch(wire, array_sha256, program_sha256=None):
     """Verify before unpacking. Use the fixed program pin only for --inputs."""
     def digest(value):
@@ -14,13 +26,7 @@ def read_batch(wire, array_sha256, program_sha256=None):
             raise ValueError("expected an approved SHA-256 digest")
         return value.lower()
 
-    def unique(pairs):
-        obj = dict(pairs)
-        if len(obj) != len(pairs):
-            raise ValueError("duplicate batch receipt field")
-        return obj
-
-    reply = json.loads(wire, object_pairs_hook=unique)
+    reply = decode_reply(wire)
     if not isinstance(reply, dict) or set(reply) != {"batch_text", "batch_sha256"}:
         raise ValueError("expected a batch receipt")
     text = reply["batch_text"]
@@ -39,7 +45,7 @@ def read_report(line, request_id, expected=None, *, select=False, summary_text=F
     """Match the entire reply to the host's copy of the approved request."""
     if not line.endswith(b"\n"):
         raise ValueError("incomplete Mica reply")
-    reply = json.loads(line)
+    reply = decode_reply(line)
     if not isinstance(reply, dict) or reply.get("id") != request_id:
         raise ValueError("unexpected Mica reply ID")
     if set(reply) == {"id", "error"}:
@@ -79,7 +85,7 @@ def read_report(line, request_id, expected=None, *, select=False, summary_text=F
             raise ValueError(f"unexpected {kind} digest")
         if set(reply) != {"id"} or (raw and not raw.endswith(b"\n")):
             raise ValueError(f"expected one complete {kind}")
-        if not select and (raw.count(b"\n") != 1 or not isinstance(json.loads(raw), dict)):
+        if not select and (raw.count(b"\n") != 1 or not isinstance(decode_reply(raw), dict)):
             raise ValueError("expected one complete report")
         return raw
     if set(reply) != {"id", "summary"} or not isinstance(reply["summary"], dict):
@@ -137,7 +143,7 @@ def decisions():
         cmd = [BIN, "--home", home, "--quote-wide-ints"]
         approved = sp.check_output([*cmd, "check", "--scripts", "--pin"],
                                    input=json.dumps(checks).encode())
-        for n, rule, pin in zip(limits, rules, json.loads(approved)["items"], strict=True):
+        for n, rule, pin in zip(limits, rules, decode_reply(approved)["items"], strict=True):
             want = dict(at_least=dict(field="bytes", value=n), count_by="extension",
                         only_key="js", limit=1, wait=False)
             if pin["id"] != f"limit-{n}" or pin["plan"] != want or pin["output_integers"] != "quote_wide":

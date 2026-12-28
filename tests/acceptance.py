@@ -619,6 +619,8 @@ class Acceptance(unittest.TestCase):
         approved = (current["program_sha256"], current["input_sha256"])
         good = receipt(dict(current,program_sha256=approved[0].upper()))
         self.assertEqual(read_report(good,"today",approved),expected[0]["summary"])
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            read_report(b'{"id":"prior",' + good[1:], "today", approved)
         stale = receipt(dict(prior,id="today"))
         self.assertEqual(json.loads(stale)["summary"],expected[1]["summary"])
         for wrong in [stale, json.dumps(expected[0]).encode()+b"\n"]:
@@ -656,6 +658,10 @@ class Acceptance(unittest.TestCase):
         expected = sp.check_output([*self.args, "run", "-e", src, "--program-sha256", digest], input=raw)
         text = through_binary64(sp.check_output([*cmd, "--summary-text"], input=wire))
         delivered = read_report(text, "bill", approved, summary_text=True)
+        duplicate = '{"groups":2,"groups":1}\n'
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            read_report(json.dumps(dict(id="bill", summary_text=duplicate)).encode()+b"\n",
+                        "bill", summary_text=True)
         self.assertEqual(delivered, expected)
         self.assertEqual(json.loads(delivered)["top"][0]["sum"], limit + 1)
         self.assertEqual(json.loads(text)["output_sha256"], sha256(expected).hexdigest())
@@ -5691,6 +5697,11 @@ jsonl.require_group_keys(.decreases,$down)"""
         self.assertEqual(len(lines), 4)
         approvals = {j["id"]: (j["program_sha256"], j["input_sha256"]) for j in jobs}
         self.assertEqual(read_report(lines[0], "peak", approvals["peak"], rankings=True), result)
+        # A last-value-wins decoder could make an incomplete list look complete.
+        for ambiguous in (b'{"groups":2,"groups":1,"top":[{"key":"a","sum":2}]}',
+                          b'{"groups":1,"top":[{"key":"a","sum":92,"su\\u006d":2}]}'):
+            with self.assertRaisesRegex(ValueError, "duplicate"):
+                read_report(b'{"id":"peak",' + ambiguous[1:] + b"\n", "peak", rankings=True)
         self.assertIn("2 qualifying groups", json.loads(lines[1])["error"])
         self.assertIn("mismatch", json.loads(lines[2])["error"])
         separate = read_report(lines[3], "pair", approvals["pair"], rankings=True)

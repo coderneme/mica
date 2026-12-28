@@ -10,6 +10,7 @@ from check_answer import evaluation_samples
 from once import PYTHON
 from peak_batch import BIN
 from question import GUIDE as ORIGINAL, exercise, load_questions
+from report_session import decode_reply
 from short_queries import query
 from sum_cost import ARGS, cases, encode
 from sum_three import rank
@@ -38,7 +39,7 @@ print(json.dumps([dict(key=k, sum=s[k]) for k in sorted(s, key=lambda k: (-s[k],
 
 
 def receive(raw, expected):
-    check_rows(json.loads(raw), expected)
+    check_rows(decode_reply(raw), expected)
 
 
 def check_rows(rows, expected):

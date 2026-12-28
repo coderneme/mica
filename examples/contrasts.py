@@ -6,6 +6,7 @@ import subprocess as sp
 import tempfile
 
 from peak_batch import BIN, HERE
+from report_session import decode_reply
 from tasks import SOLUTIONS, answer, cases, program
 
 
@@ -47,16 +48,19 @@ def extend(task, data):
 def run(folder, script, data):
     path = folder / "local.mica"
     path.write_text(script)
-    return json.loads(sp.check_output([BIN, "--home", folder, "run", path], input=data))
+    return decode_reply(sp.check_output([BIN, "--home", folder, "run", path], input=data))
 
 
-def run_fixed(folder, cases):
+def run_fixed(folder, cases, *, pins=None):
     """Only independent, checked-in scripts and their public fixtures."""
     jobs = [dict(id=key, script=rule, jsonl=raw.decode("utf-8"), input_sha256=sha256(raw).hexdigest())
             for key, rule, raw in cases]
+    if pins is not None:
+        for job in jobs:
+            job["program_sha256"] = pins[job["script"]]
     wire = json.dumps(jobs, ensure_ascii=False, separators=(",", ":")).encode()
     cmd = [BIN, "--home", folder, "run", "--scripts", "--input-sha256", sha256(wire).hexdigest()]
-    result = json.loads(sp.check_output(cmd, input=wire))
+    result = decode_reply(sp.check_output(cmd, input=wire))
     if (result["scripts_compiled"] != len({j["script"] for j in jobs})
             or result["input_scans"] != len(jobs)
             or [r["id"] for r in result["items"]] != [j["id"] for j in jobs]):

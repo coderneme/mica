@@ -1896,6 +1896,8 @@ python3 examples/attempts.py
 
 运行 `python3 tests/readme.py Walkthrough.test_graded_attempts` 可从实际判题走到记账。演练使用 30 份固定脚本，并在其中三题先交空回答、逐行输出或错误排名。记账只接收 `no_answer`、`invalid`、`wrong` 或 `pass`，详细差异仅供评审查看。修正后保留首次结果，未知费用仍为 `null`。这次演练只核对记账流程，不能估计模型正确率。
 
+仅在这次固定演练中，[fixed_grades](examples/check_answer.py) 每轮用 `check --scripts --pin` 核对非空答案，扫描前剔除结果形式不符的计划，再用 `run --scripts` 执行其余样例。每项携带程序和输入摘要，整份数组的摘要覆盖实际编号与顺序。批量命令失败时停止演练，不记部分成绩。下一轮只核对失败题的修正。设置 `MICA_TEST_SERIAL=1` 可逐份调用原检查器。
+
 **怎样读成绩。** 题面只展示原始输入。其他输入也已公开，只用于核对。真正的留出评测需要独立编写、未参与设计的新题，另行报告。公开练习无法证明模型在新任务上的表现。
 
 - 每题从空白会话开始。固定模型版本、采样设置、系统指令、工具权限、题目和原始输入。逐语言记录必要的说明和示例，计入输入消耗。
@@ -2664,7 +2666,7 @@ PY
 ```sh
 python3 - <<'PY'
 import hashlib, json, pathlib, subprocess, tempfile
-from examples.report_session import read_batch
+from examples.report_session import decode_reply, read_batch
 
 rule = "jsonl.sum_by(.tool,.units,1)"
 raw = pathlib.Path("examples/usage.jsonl").read_text()
@@ -2675,7 +2677,7 @@ array = hashlib.sha256(wire).hexdigest()
 
 with tempfile.TemporaryDirectory() as home:
     cmd = ["./target/release/mica", "--home", home]
-    pin = json.loads(subprocess.check_output(cmd + ["check", "--pin", "-e", rule]))
+    pin = decode_reply(subprocess.check_output(cmd + ["check", "--pin", "-e", rule]))
     if pin["plan"] != dict(sum_by="tool", value="units", limit=1, wait=False):
         raise ValueError("unexpected rule")
     program = pin["program_sha256"]
@@ -2684,7 +2686,7 @@ with tempfile.TemporaryDirectory() as home:
         "--program-sha256", program, "--input-sha256", array
     ], input=wire)
 
-items = json.loads(read_batch(reply, array, program))["items"]
+items = decode_reply(read_batch(reply, array, program))["items"]
 if [r["id"] for r in items] != ["before", "after"]:
     raise ValueError("unexpected batch order")
 for r in items:
@@ -2713,6 +2715,8 @@ python3 examples/report_session.py
 ```
 
 第一条命令先返回 `initial`，其中 `summary.matched` 为 0，再返回 `grown`，命中 1 项。[Python 宿主](examples/report_session.py)预先核对两个门槛，只在第二份清单需要复核时才试较低的门槛。预期得到 `["clear", "review", "split"]`。已有合适的函数时直接调用即可。
+
+Python 宿主使用回复前会检查对象内是否有重名字段，包括排名中的每项。同时出现 `"groups":4` 和 `"groups":3` 时，宿主无法判断三个复核名额是否够用，应停止交付。接收整批结果时，先用 `read_batch` 核对回执，再用 `decode_reply` 解析原始字节。
 
 * **固定规则。** 用脚本文件或 `-e`，启动时编译一次并绑定命令行上的参数。可用 `--program-sha256` 核对[批准过的程序](#运行宿主核准的程序)。每条消息只含一个[内存输入](#从内存交付多份独立报告)，传入 `id`、`jsonl` 和可选的 `input_sha256`，无法在消息中更换规则。
 * **变更规则。** 用 `run --scripts --session`，每行发送一个[脚本条目](#一次核对和运行多份脚本)，包括 `script`、所需的完整 `args` 和 `jsonl` 原文。进程只保留最近一次编译的模板，源码和字段声明均相同时复用。每条均重新绑定并核对随附的 `program_sha256` 和 `input_sha256`，不继承上一条的参数或批准。宿主保留批准过的摘要，只发送已审阅的规则。
@@ -3785,7 +3789,7 @@ sh scripts/verify.sh source
 
 日常源码检查同时运行 `cargo fmt --all --check` 和依赖及[第三方许可清单核对](scripts/notices.py)。两项都通过后才运行 Clippy。生成清单时，Cargo 一次解析两个受支持平台的依赖。构建 CLI 后先运行 `mica --version`，再检查第一份脚本。在 macOS 上，重复构建可能会用内容相同的新文件替换发布路径下的程序。日常检查用 `cmp` 逐字节比对最新构建的 `target/release/mica` 和 `target/release/deps` 中已有的普通可执行文件。完全一致时可以复用后者，未找到时沿用发布路径。设置 `MICA_TEST_SERIAL=1` 时始终使用发布路径，在构建前核对清单，构建后单独检查版本。
 
-日常检查只加载一次[文档回归](tests/readme.py)。每个 `--next` 开始下一组 unittest 检查，保留各组结果和计时。某组失败就停止后续分组。宿主按原题顺序核对结果。每份回答使用独立的临时目录。Mica 用 `same_plan` 比较 30 对长短脚本，Python 用已记录的摘要和名额独立核对计划。设置 `MICA_TEST_SERIAL=1` 时，Python 还会逐字节比较两份计划。Mica 复核编号、题目唯一性和每类脚本节省的字节数。另用 Python 独立答案核对 91 组输入。字节差额不能推算模型费用。
+日常检查只加载一次[文档回归](tests/readme.py)。每个 `--next` 开始下一组 unittest 检查，保留各组结果和计时。某组失败就停止后续分组。宿主按原题顺序核对结果。单份答题命令各用独立的临时目录。演练按轮核对，修正另起一批。边界、补充行和名额这三组的 38 份额外对照每组各用一个会话，保留每份脚本、输入摘要与独立答案。设置 `MICA_TEST_SERIAL=1` 可对这 38 份输入逐份启动程序。Mica 用 `same_plan` 比较 30 对长短脚本，Python 用已记录的摘要和名额独立核对计划。设置 `MICA_TEST_SERIAL=1` 时，Python 还会逐字节比较两份计划。Mica 复核编号、题目唯一性和每类脚本节省的字节数。另用 Python 独立答案核对 91 组输入。字节差额不能推算模型费用。
 
 [计划对照](tests/readme.py)用 `check --scripts`。[固定对照](examples/contrasts.py)、短写、成对答案和排名上限用 [`run --scripts`](#一次核对和运行多份脚本) 分别取结果。[答题检查器](examples/check_answer.py)核准每份练习答案后，用 `run --inputs` 一次处理它的多份样例，文档回归另选样例逐份运行对照。19 个命令示例中，每个测试内相同的选项和退出码组合首次通过独立进程，重复时复用同一个 Python 入口，输入和输出各自独立。设置 `MICA_TEST_SERIAL=1` 时，19 个示例全部使用独立命令。使用 Python 3.12 或更高版本时，可在日常命令前设置 `MICA_TEST_DURATIONS=1`，让 `unittest` 逐项列出每组用时。
 

@@ -8,6 +8,7 @@ import tempfile
 
 from peak_batch import BIN, HERE
 from project_rows import FIELDS
+from report_session import decode_reply
 
 # Expected rows are specified independently, in input order.
 EXPECTED = {
@@ -48,7 +49,7 @@ def receive(result, expected, *, diagnostic=None):
         if expected is not None or not diagnostic or diagnostic not in result.stderr:
             raise ValueError("unexpected producer error")
         return dict(rejected=True, delivered=0, discarded_lines=len(result.stdout.splitlines()))
-    actual = [json.loads(row) for row in result.stdout.splitlines()]
+    actual = [decode_reply(row) for row in result.stdout.splitlines()]
     # Row order matters. Object field order and whitespace do not.
     if expected is None or actual != expected or any(
             type(row[key]) is not type(value)
@@ -101,7 +102,7 @@ def report(home, with_jq=False, *, session=None, map_python=map):
                 else:
                     raw = session(f"{kind}-{label}", data, script=script)
                 summaries[label] = raw
-                report_row = json.loads(raw)
+                report_row = decode_reply(raw)
                 record["mica"] = dict(rejected=False, matched=report_row["matched"],
                                       groups=report_row["groups"], top=report_row["top"])
                 if report_row["matched"] != len(expected):

@@ -25,12 +25,12 @@ def read(name):
     return (ROOT / name).read_text(encoding="utf-8")
 
 
-def walkthrough_session(home, *, rankings=False):
+def walkthrough_session(home, *, rankings=False, summary_text=True):
     from report_session import report_session
     if os.environ.get("MICA_TEST_SERIAL") == "1":
         return nullcontext()
     return report_session([BIN, "--home", home, "run", "--scripts"],
-                          rankings=rankings, summary_text=not rankings)
+                          rankings=rankings, summary_text=summary_text and not rankings)
 
 
 @contextmanager
@@ -524,6 +524,8 @@ class Walkthrough(unittest.TestCase):
             self.assertIn(f'{first["exchanges"]["mica"]["fresh"] + extra:,}', doc)
         with self.assertRaises(ValueError):
             receive(b'[{"key":"a","sum":true}]', [dict(key="a", sum=1)])
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            receive(b'[{"key":"a","sum":2,"sum":1}]', [dict(key="a", sum=1)])
         # Daily checks have no jq dependency. The optional replay also checks jq.
         for row in saved["tasks"]:
             row["exchanges"].pop("jq")
@@ -885,6 +887,7 @@ jsonl.sum_by(.suite,.saved,all)"""
         ok = sp.CompletedProcess([], 0, b'{"bytes": 1024, "path":"a"}\n')
         self.assertEqual(receive(ok, want)["delivered"], 1)
         for raw in (b'', ok.stdout * 2, b'{"bytes":1024.0,"path":"a"}\n',
+                    b'{"bytes":0,"bytes":1024,"path":"a"}\n',
                     b'{"path":"a","bytes":1024,"extra":"x"}\n'):
             with self.assertRaises(ValueError):
                 receive(sp.CompletedProcess([], 0, raw), want)
@@ -1182,7 +1185,7 @@ return report(run, totals)"""
         self.assertEqual(list(QUERIES), [r["id"] for r in data["results"]])
         self.assertEqual(sum("sort_by(" in q for q in QUERIES.values()), 22)
         totals = Counter()
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, walkthrough_session(tmp, summary_text=False) as send:
             for (task, source, code, _), record in zip(cases(), data["results"], strict=True):
                 self.assertEqual((task, source.name, QUERIES[task]), (record["id"], record["input"], record["query"]))
                 original = source.read_bytes()
@@ -1202,8 +1205,12 @@ return report(run, totals)"""
                 raw = inputs[-1][1]
                 self.assertEqual(raw.splitlines()[:-1], original.splitlines())
                 self.assertEqual(json.loads(raw.splitlines()[-1]), record["added_row"])
-                out = sp.check_output([BIN, "--home", tmp, "run", "-e", code], input=raw)
-                self.assertEqual(json.loads(out)["top"], expected["varied"])
+                if send is None:
+                    out = sp.check_output([BIN, "--home", tmp, "run", "-e", code], input=raw)
+                    result = json.loads(out)
+                else:
+                    result = send(task, raw, script=code)
+                self.assertEqual(result["top"], expected["varied"])
         self.assertEqual(totals, dict(original=30, extended=30, boundary=20, varied=11))
         self.assertEqual((data["runs"], data["model_calls"]), (sum(totals.values()), 0))
         for name in GUIDES:
@@ -1254,7 +1261,7 @@ return report(run, totals)"""
 
         # The two earlier input sets already run in test_script_tasks and test_script_contrasts.
         added = 0
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, walkthrough_session(tmp, summary_text=False) as send:
             for task, source, code, _ in cases():
                 inputs = dict(samples(task, source.read_bytes()))
                 if "boundary" not in inputs:
@@ -1263,7 +1270,7 @@ return report(run, totals)"""
                 raw = inputs["boundary"]
                 self.assertEqual(raw.splitlines()[:-1], inputs["extended"].splitlines())
                 expected = answer(task, raw)
-                result = run(Path(tmp), code, raw)
+                result = run(Path(tmp), code, raw) if send is None else send(task, raw, script=code)
                 self.assertEqual({k: result[k] for k in expected}, expected, task)
                 added += 1
         self.assertEqual(added, 20)
@@ -1273,8 +1280,8 @@ return report(run, totals)"""
         from answer_limits import report
         from check_answer import LIMIT_ROWS
 
-        with tempfile.TemporaryDirectory() as tmp:
-            data = report(Path(tmp))
+        with tempfile.TemporaryDirectory() as tmp, walkthrough_session(tmp, summary_text=False) as send:
+            data = report(Path(tmp), session=send)
         self.assertEqual(data, json.loads(read("evidence/answer-limits.json")))
         self.assertEqual((data["model_calls"], data["tasks"], data["inputs"]), (0, 30, 98))
         for name in GUIDES:
@@ -1386,7 +1393,7 @@ return report(run, totals)"""
 
     def test_graded_attempts(self):
         from attempts import MEASURES, score
-        from check_answer import fixed_cases, grade
+        from check_answer import fixed_cases, fixed_grades, grade
         from contrasts import one_more
         from short_queries import query
         from tasks import task_inputs
@@ -1395,14 +1402,23 @@ return report(run, totals)"""
         first = {"file-size": read("examples/paths.mica"),
                  "tool-net": one_more(query("tool-net").rstrip()),
                  "test-tie": None}
-        def attempts(private, case):
-            task, source = case
-            reference = query(task)
-            scripts = [first[task], reference] if task in first else [reference]
-            return task, [{"outcome": grade(private, task, source, script)} for script in scripts]
+        inputs = dict(task_inputs())
+
+        def run_round(folder, scripts):
+            if os.environ.get("MICA_TEST_SERIAL") == "1":
+                def single(private, task):
+                    return task, grade(private, task, inputs[task], scripts[task])
+                return dict(fixed_cases(folder, scripts, single))
+            return fixed_grades(folder, scripts)
 
         with tempfile.TemporaryDirectory() as tmp:
-            records = dict(fixed_cases(Path(tmp), task_inputs(), attempts))
+            folder = Path(tmp)
+            initial = run_round(folder, {task: first[task] if task in first else query(task) for task in inputs})
+            self.assertEqual({task for task, result in initial.items() if result != "pass"}, set(first))
+            repairs = run_round(folder, {task: query(task) for task in initial if initial[task] != "pass"})
+        records = {task: [{"outcome": result}] for task, result in initial.items()}
+        for task, result in repairs.items():
+            records[task].append({"outcome": result})
         self.assertEqual([records[t][0]["outcome"] for t in first], ["invalid", "wrong", "no_answer"])
         self.assertTrue(all(rows[-1] == {"outcome": "pass"} for rows in records.values()))
         before = score({task: rows[:1] for task, rows in records.items()})

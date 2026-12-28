@@ -9,6 +9,7 @@ import tempfile
 
 from contrasts import alternative, extend, run_fixed
 from peak_batch import BIN
+from report_session import decode_reply
 from tasks import answer, task_inputs
 
 
@@ -76,7 +77,7 @@ def invoke(path, action, data=b"", *, options=(), input_ids=()):
     result = subprocess.run([BIN, "--home", path.parent, action, path, *options],
                             input=data, capture_output=True)
     if result.returncode == 1:
-        message = json.loads(result.stderr)["error"]
+        message = decode_reply(result.stderr)["error"]
         if result.stdout or not isinstance(message, str):
             raise RuntimeError("expected a diagnostic from Mica")
         # --inputs adds the failing fixture's ID. Strip only a known ID
@@ -93,7 +94,7 @@ def invoke(path, action, data=b"", *, options=(), input_ids=()):
             raise InvalidAnswer(diagnostic)
         raise RuntimeError(message)
     result.check_returncode()
-    payload = json.loads(result.stdout)
+    payload = decode_reply(result.stdout)
     if not isinstance(payload, dict):
         raise RuntimeError(f"expected an object from mica {action}")
     return payload
@@ -101,7 +102,10 @@ def invoke(path, action, data=b"", *, options=(), input_ids=()):
 
 def checked_ranking(path):
     """Reject known incompatible outputs before reading any samples."""
-    checked = invoke(path, "check", options=("--pin",))
+    return ranking_pin(invoke(path, "check", options=("--pin",)))
+
+
+def ranking_pin(checked):
     plan = checked["plan"]
     # Even a single selected row can look like a report after JSON decoding.
     if "select" in plan:
@@ -150,14 +154,14 @@ def check(folder, task, source, script, *, vary=False, verify=False, fixed=True)
     return differences(task, source, original, rows)
 
 
-def fixed_answers(folder, cases):
+def fixed_answers(folder, cases, *, pins=None):
     """Compare complete sets of local examples. Any checker error stops the whole set."""
     work, jobs = [], []
     for task, source, code, variants in cases:
         variants = list(variants)
         work.append((task, source, variants))
         jobs.extend((f"{task}.{name}", code, data) for name, data in variants)
-    results = run_fixed(folder, jobs)
+    results = run_fixed(folder, jobs, pins=pins)
     reports = {}
     for task, source, variants in work:
         rows = ((name, data, results[f"{task}.{name}"]) for name, data in variants)
@@ -193,6 +197,40 @@ def grade(folder, task, source, script):
     except InvalidAnswer:
         return "invalid"
     return "wrong" if report["first_top_difference"] else "pass"
+
+
+def fixed_grades(folder, scripts):
+    """Grade one round of checked-in exercises. A failed batch stops the rehearsal."""
+    sources = dict(task_inputs())
+    if not scripts.keys() <= sources.keys():
+        raise ValueError("unknown exercise")
+    outcomes = {task: "no_answer" for task, code in scripts.items() if code is None or not code.strip()}
+    checks = [dict(id=task, script=code) for task, code in scripts.items() if task not in outcomes]
+    if not checks:
+        return outcomes
+    cmd = [BIN, "--home", folder, "check", "--scripts", "--pin"]
+    result = decode_reply(subprocess.check_output(cmd, input=json.dumps(checks).encode()))
+    if (result["scripts_compiled"] != len({job["script"] for job in checks})
+            or [r["id"] for r in result["items"]] != [job["id"] for job in checks]):
+        raise RuntimeError("unexpected checked exercise coverage or order")
+
+    work, pins = [], {}
+    for job, checked in zip(checks, result["items"], strict=True):
+        task, code = job["id"], job["script"]
+        try:
+            pin = ranking_pin(checked)
+        except InvalidAnswer:
+            outcomes[task] = "invalid"
+            continue
+        # No arguments or field declarations vary across these fixtures.
+        if pins.setdefault(code, pin) != pin:
+            raise RuntimeError("inconsistent pins for the same exercise script")
+        source = sources[task]
+        work.append((task, source, code, evaluation_samples(task, source.read_bytes())))
+    if work:
+        for task, report in fixed_answers(folder, work, pins=pins).items():
+            outcomes[task] = "wrong" if report["first_top_difference"] else "pass"
+    return {task: outcomes[task] for task in scripts}
 
 
 def fixed_cases(folder, cases, verify):

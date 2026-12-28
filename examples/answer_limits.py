@@ -11,7 +11,7 @@ from short_queries import query
 from tasks import answer
 
 
-def report(folder):
+def report(folder, *, session=None):
     instructions, tasks = load_questions()
     rows, work = [], []
     for task, (question, path) in tasks.items():
@@ -47,7 +47,8 @@ def report(folder):
             record["equivalent"] = "At most three test statuses"
         if task in LIMIT_ROWS:
             data = dict(variants)["limit"]
-            actual = run(folder, query(task).rstrip(), data)
+            rule = query(task).rstrip()
+            actual = run(folder, rule, data) if session is None else session(task, data, script=rule)
             expected = answer(task, data)
             if first != "limit" or any(actual[k] != v for k, v in expected.items()):
                 raise ValueError(task)
