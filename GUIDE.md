@@ -57,7 +57,7 @@ Across [91 comparisons](tests/readme.py), output fell from **16,311** to **4,677
 
 Use this option with `run` reading from stdin or [several files](#one-report-across-files), with a script file or `-e`. A single empty list is `[]`. [Separate rankings](#rank-count-and-sum-separately) and [changes](#rank-increases-and-decreases-together) return an object with two arrays. Mica validates the full summary and checks its size before printing `top`. `--manifest`, `--inputs`, `--session` and `--scripts` keep job IDs and cannot be combined with `--top-only`.
 
-The caller supplies a finite stream. Input limits match a stored scan. Reports also share its group and summary limits. The home (default `.mica`) coordinates four scan slots. A new home gets four empty lock files. When reading stdin, `run` leaves no input copy, job or database and never opens a pre-existing job store. A producer that stalls can hold a slot because the deadline is checked between reads. Finish the input before calling when the producer might wait.
+The caller supplies a finite stream. Input limits match a stored scan. Reports also share its group and summary limits. The home (default `.mica`) coordinates four scan slots. Mica opens and checks each lock file as it tries that slot. A single `run` on stdin in a fresh home leaves one empty file, `.scan-0.lock`. Existing locks for other slots stay in place. When reading stdin, `run` saves no input or job and creates no database. It opens an existing job store read-only if you [bind a saved reference with `@report`](#bind-a-saved-reference-by-receipt). A producer that stalls can hold a slot because the deadline is checked between reads. Finish the input before calling when the producer might wait.
 
 **One stream, one final answer.** Start each `jsonl.` call on a new line. You can [wrap long calls](#wrap-long-calls). Before grouping, apply `at_least`, `above` and `equals` in any order. Each input field can appear on the left of at most one row filter. Use `count_by`, `sum_by` or [`max_by`](#rank-by-the-largest-observation) to rank groups on one measure. Use [`group_by`](#count-and-sum-for-the-same-group) for count and sum together, and `count_value` or `sum_value` for one known key. Each accepts a subsequent [filter on group totals](#which-groups-qualify-for-review). A single call counts the tool whose name includes a comma.
 
@@ -3512,7 +3512,7 @@ The same [four lines](examples/files.mica) process 1, 10 or 100 different build 
 
 ### One script, one answer
 
-For a single build inventory, [Mica](examples/files.mica) and [Python](examples/count_files.py) read the same data on stdin and write the same 196 bytes to stdout. Both start a fresh process. The two `submit` cases read a prepared copy under `inputs/` and return the same summary inside a job record. Their main database occupies 28,672 bytes after exit. `run` leaves four zero-byte scan locks. File sizes exclude filesystem metadata.
+For a single build inventory, [Mica](examples/files.mica) and [Python](examples/count_files.py) read the same data on stdin and write the same 196 bytes to stdout. Both start a fresh process. The two `submit` cases read a prepared copy under `inputs/` and return the same summary inside a job record. Their main database occupies 28,672 bytes after exit. The measured version left four zero-byte scan locks after `run`. The current version leaves one in this example. File sizes exclude filesystem metadata.
 
 | v0.12.0 · macOS arm64 | 6 rows | Peak RSS | 1,536 rows | Peak RSS |
 | --- | ---: | ---: | ---: | ---: |

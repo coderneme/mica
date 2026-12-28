@@ -60,7 +60,7 @@ def measure(home, mode, data, expected):
     if row != expected:
         raise RuntimeError(f"{mode} returned a different summary")
     retained = {p.name: p.stat().st_size for p in home.glob("*") if p.is_file()}
-    if mode == "run" and (retained != {f".scan-{i}.lock": 0 for i in range(4)}
+    if mode == "run" and (retained != {".scan-0.lock": 0}
                           or (home / "inputs").exists()):
         raise RuntimeError("unexpected state after run")
     if setup is not None:

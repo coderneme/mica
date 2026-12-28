@@ -30,22 +30,32 @@ fn handle(home: &Path, idx: usize) -> Result<File> {
 pub fn acquire(home: &Path, wanted: usize, wait: Duration) -> Result<Vec<File>> {
     ensure!((1..=CAPACITY).contains(&wanted), "invalid slot count");
     let start = Instant::now();
-    let mut files: Vec<_> = (0..CAPACITY)
-        .map(|idx| handle(home, idx))
-        .collect::<Result<_>>()?;
+    // Open and validate a lane only when probing it. Keep the locked
+    // handles at the front so a partial grant needs no second allocation.
+    let mut files = Vec::with_capacity(wanted);
     loop {
-        let mut granted = Vec::with_capacity(wanted);
-        let mut i = 0;
-        while i < files.len() && granted.len() < wanted {
-            match files[i].try_lock() {
-                Ok(()) => granted.push(files.remove(i)),
-                Err(TryLockError::WouldBlock) => i += 1,
+        let mut granted = 0;
+        for idx in 0..CAPACITY {
+            if idx == files.len() {
+                files.push(handle(home, idx)?);
+            }
+            match files[idx].try_lock() {
+                Ok(()) => {
+                    files.swap(granted, idx);
+                    granted += 1;
+                    if granted == wanted {
+                        break;
+                    }
+                }
+                Err(TryLockError::WouldBlock) => {}
                 Err(TryLockError::Error(e)) => return Err(e).context("cannot lock scan slot"),
             }
         }
-        if !granted.is_empty() {
-            return Ok(granted);
+        if granted != 0 {
+            files.truncate(granted);
+            return Ok(files);
         }
+        // Nothing was locked or moved. Retry with the same open handles.
         let remaining = wait.saturating_sub(start.elapsed());
         if remaining.is_zero() {
             bail!(

@@ -730,7 +730,7 @@ jsonl.sum_by(.suite,.saved,all)"""
         data = json.loads(read("evidence/filters.json"))
         with tempfile.TemporaryDirectory() as tmp:
             self.assertEqual(report(Path(tmp)), data)
-            self.assertEqual({p.name for p in Path(tmp).iterdir()}, {f".scan-{i}.lock" for i in range(4)})
+            self.assertEqual({p.name for p in Path(tmp).iterdir()}, {".scan-0.lock"})
             script = Path(tmp) / "filter.mica"
             for case in data["cases"]:
                 script.write_text(case["script"])

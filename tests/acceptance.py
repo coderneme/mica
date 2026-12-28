@@ -222,7 +222,7 @@ class Acceptance(unittest.TestCase):
             self.assertEqual(len(result.stdout.splitlines()), 1)
             self.assertEqual(json.loads(result.stdout), dict(expected, input_bytes=len(payload)))
             self.assertEqual({p.name: p.stat().st_size for p in home.iterdir()},
-                             {f".scan-{i}.lock": 0 for i in range(4)})
+                             {".scan-0.lock": 0})
 
         # Reuse an active home without changing a pending job or adding an input.
         waiting = self.cli("submit", "review", self.fixture.name)
@@ -7544,6 +7544,8 @@ return report(run, totals, reply)"""
         batch = submit(names)
         self.assertEqual((batch["input_scans"], batch["scan_workers"]), (2, 2))
         self.assertEqual((batch["created"], batch["worker_limit"]), (4, 4))
+        self.assertEqual({p.name for p in self.home.glob(".scan-*.lock")},
+                         {f".scan-{i}.lock" for i in range(4)})
         keys = [r["request"] for r in batch["items"]]
         self.assertEqual(len(set(keys)), 4)
         single = self.cli("submit", "t0", other.name, "--ttl-seconds", "600")
@@ -8431,6 +8433,12 @@ await llm.analyze()"""
         first = client.tool("batch", jobs=jobs, ttl_seconds=600, script=source)
         self.assertEqual((first["created"], first["errors"], first["input_scans"]), (3, 0, 1))
         self.assertEqual((first["worker_limit"], first["scan_workers"]), (3, 1))
+        # The initial grant covers three lanes even though one scan is shared.
+        def scan_files():
+            return {p.name: p.stat().st_ino for p in self.home.glob(".scan-*.lock")}
+
+        locks = scan_files()
+        self.assertEqual(set(locks), {f".scan-{i}.lock" for i in range(3)})
         self.assertEqual([t["id"] for t in first["items"]], ["c", "a", "b"])
         self.assertTrue(all("summary" not in t for t in first["items"]))
         saved = client.tool("show", id="c")
@@ -8450,6 +8458,7 @@ await llm.analyze()"""
         cli = self.cli("batch", path, "--workers", "1", "--ttl-seconds", "600")
         retry = client.tool("batch", jobs=jobs, workers=1, ttl_seconds=600)
         self.assertEqual(retry, cli)
+        self.assertEqual(scan_files(), locks)
         self.assertEqual(retry["created"], 0)
         self.assertEqual([item["state"] for item in retry["items"]], ["done", "waiting", "waiting"])
         self.assertEqual([item["request"] for item in retry["items"]],
