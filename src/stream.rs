@@ -424,11 +424,20 @@ fn read_lines(
             return Ok(());
         }
         let mut rest = bytes;
-        let n = rest.skip_until(b'\n')?;
-        if bytes[n - 1] == b'\n' {
-            line(&bytes[..n])?;
-            reader.consume(n);
-        } else {
+        let mut start = 0;
+        while !rest.is_empty() {
+            let end = start + rest.skip_until(b'\n')?;
+            if bytes[end - 1] != b'\n' {
+                break;
+            }
+            line(&bytes[start..end])?;
+            start = end;
+        }
+        // Consume only the complete lines. The bounded read below must
+        // still see the entire prefix of a split or unterminated line.
+        let split = start != bytes.len();
+        reader.consume(start);
+        if split {
             scratch.clear();
             reader
                 .by_ref()
@@ -837,6 +846,16 @@ mod tests {
         let exact = format!("{event:width$}\n", width = ROW_LIMIT - 1);
         assert!(fold(exact.as_bytes(), &p).is_ok());
         let too_long = format!(" {exact}");
+        // Two complete rows, a third across the 32 KiB buffer boundary
+        // and an unterminated final row. Count every byte exactly once.
+        let prefix = format!("{exact}{event}\r\n");
+        let data = format!("{prefix}{exact}{event}");
+        let scan = fold(data.as_bytes(), &p).unwrap();
+        assert_eq!(scan.summary.rows, 4);
+        assert_eq!(scan.digest, InputSha256::of(data.as_bytes()));
+        let over = format!("{prefix}{too_long}{event}");
+        let err = fold(over.as_bytes(), &p).err().unwrap();
+        assert_eq!(err.to_string(), "input budget exceeded on row 3");
         for split in [0, ROW_LIMIT - 1] {
             let (a, b) = too_long.as_bytes().split_at(split);
             assert!(fold(a.chain(b), &p).is_err());
