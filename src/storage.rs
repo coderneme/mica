@@ -72,6 +72,10 @@ fn sqlite_job_features() -> Result<()> {
 // A plain stdin scan only needs a home for shared scan slots.
 pub fn prepare_dir(path: &Path, name: &str) -> Result<()> {
     ensure!(!path.as_os_str().is_empty(), "empty {name}");
+    // Existing homes and input directories only need the no-follow check.
+    if path.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        return Ok(());
+    }
     fs::DirBuilder::new()
         .mode(0o700)
         .recursive(true)

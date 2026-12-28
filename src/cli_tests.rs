@@ -1,0 +1,248 @@
+use super::*;
+use std::os::unix::ffi::OsStringExt;
+
+#[test]
+fn script_session_switches_match_clap() {
+    let flags = [
+        "--allow-select",
+        "--summary-text",
+        "--rankings",
+        "--receipts",
+    ];
+    let argv = |options: &[&str]| {
+        ["mica", "run", "--scripts", "--session"]
+            .iter()
+            .chain(options)
+            .map(OsString::from)
+            .collect::<Vec<_>>()
+    };
+    for mask in 0..1 << flags.len() {
+        let mut options = Vec::new();
+        for (i, flag) in flags.iter().enumerate() {
+            if mask & (1 << i) != 0 {
+                options.push(*flag);
+            }
+        }
+        for wide in [false, true] {
+            let mut args = argv(&options);
+            if wide {
+                args.insert(1, "--quote-wide-ints".into());
+            }
+            let expected = Cli::try_parse_from(&args).ok();
+            assert_eq!(Cli::plain(&args), expected, "{args:?}");
+            options.reverse();
+        }
+    }
+    for flag in flags {
+        let args = argv(&[flag, flag]);
+        assert!(Cli::plain(&args).is_none());
+        assert!(Cli::try_parse_from(&args).is_err());
+    }
+    for flag in ["--top-only", "--inputs", "--session", "--help", "--extra"] {
+        assert!(Cli::plain(&argv(&[flag])).is_none());
+    }
+    for format in ["--allow-select", "--summary-text", "--rankings"] {
+        for mode in ["--inputs", "--top-only"] {
+            assert!(Cli::try_parse_from(["mica", "run", "file", mode, format]).is_err());
+        }
+    }
+}
+
+#[test]
+fn plain_invocations_match_clap() {
+    let path = OsString::from_vec(vec![b'x', 0xff]);
+    let digest = "AB".repeat(32);
+    let batch = |tail: &[&str]| {
+        ["mica", "run", "--scripts", "--input-sha256"]
+            .iter()
+            .chain(tail)
+            .map(OsString::from)
+            .collect::<Vec<_>>()
+    };
+    for mut argv in [batch(&[&digest]), batch(&[&digest, "--receipts"])] {
+        assert_eq!(
+            Cli::plain(&argv).unwrap(),
+            Cli::try_parse_from(&argv).unwrap()
+        );
+        argv.push("--quote-wide-ints".into());
+        assert_eq!(
+            Cli::plain(&argv).unwrap(),
+            Cli::try_parse_from(&argv).unwrap()
+        );
+    }
+    for argv in [
+        batch(&[]),
+        batch(&["abc"]),
+        batch(&[&digest, "--session"]),
+        batch(&[&digest, "--summary-text"]),
+        batch(&[&digest, "--allow-select"]),
+        batch(&[&digest, "--rankings"]),
+        batch(&[&digest, "--receipts", "--receipts"]),
+        batch(&[&digest, "--input-sha256", &digest]),
+    ] {
+        assert!(Cli::plain(&argv).is_none());
+        assert!(Cli::try_parse_from(&argv).is_err());
+    }
+    // The exercise checker pins both the fixed rule and its input
+    // array. Sessions approve each frame separately, never the stream.
+    let run = |tail: &[&str]| {
+        ["mica", "--home", "work", "--quote-wide-ints", "run"]
+            .iter()
+            .chain(tail)
+            .map(OsString::from)
+            .collect::<Vec<_>>()
+    };
+    for args in [
+        run(&["file", "--program-sha256", &digest]),
+        run(&["file", "--input-sha256", &digest]),
+        run(&[
+            "file",
+            "--inputs",
+            "--program-sha256",
+            &digest,
+            "--input-sha256",
+            &digest,
+            "--receipts",
+        ]),
+        run(&["--inputs", "-e", "code", "--input-sha256", &digest]),
+        run(&[
+            "--session",
+            "--code",
+            "code",
+            "--program-sha256",
+            &digest,
+            "--receipts",
+        ]),
+        run(&[
+            "file",
+            "--program-sha256",
+            &digest,
+            "--session",
+            "--rankings",
+        ]),
+        run(&["--session", "--scripts", "--allow-select", "--summary-text"]),
+    ] {
+        assert_eq!(
+            Cli::plain(&args).unwrap(),
+            Cli::try_parse_from(&args).unwrap()
+        );
+    }
+    for args in [
+        run(&[
+            "file",
+            "--program-sha256",
+            &digest,
+            "--program-sha256",
+            &digest,
+        ]),
+        run(&["file", "--input-sha256", &digest, "--input-sha256", &digest]),
+        run(&["--scripts", "--program-sha256", &digest]),
+        run(&["--session", "file", "--input-sha256", &digest]),
+        run(&["--session", "file", "--session"]),
+        run(&["file", "--inputs", "--session"]),
+        run(&["--inputs", "file", "--top-only"]),
+        run(&["--inputs", "file", "--receipts"]),
+        run(&["--inputs", "--scripts"]),
+        run(&["--top-only", "--session", "file"]),
+        run(&["file", "--program-sha256"]),
+        run(&["file", "--input-sha256", "xyz"]),
+    ] {
+        assert!(Cli::plain(&args).is_none(), "{args:?}");
+        assert!(Cli::try_parse_from(&args).is_err(), "{args:?}");
+    }
+    // A mutually exclusive input must not cancel an explicit requirement.
+    for tail in [
+        "check --scripts --same-arg n=1",
+        "check --scripts --preserve-matches",
+        "check --scripts --from-quote-wide-ints",
+        "check --scripts --pin --from-requests jobs",
+        "check file --pin --from-select first --from-requests jobs",
+        "check file --pin --requests jobs --merge-id merged",
+        "run --scripts --from-partials producer",
+        "run file --inputs --from-partials producer",
+        "submit job events.jsonl --from-partials producer",
+    ] {
+        let args = std::iter::once("mica")
+            .chain(tail.split_ascii_whitespace())
+            .map(OsString::from)
+            .collect::<Vec<_>>();
+        assert!(Cli::plain(&args).is_none(), "{tail}");
+        assert!(Cli::try_parse_from(&args).is_err(), "{tail}");
+    }
+    for name in ["check", "run"] {
+        for prefix in [vec!["mica", name], vec!["mica", "--home", "私有", name]] {
+            let args = |tail: &[&str]| {
+                prefix
+                    .iter()
+                    .chain(tail)
+                    .map(OsString::from)
+                    .collect::<Vec<_>>()
+            };
+            let mut non_utf8 = args(&[]);
+            non_utf8.push(path.clone());
+            let (flag, wrong) = if name == "check" {
+                ("--pin", "--top-only")
+            } else {
+                ("--top-only", "--pin")
+            };
+            for argv in [
+                non_utf8,
+                args(&["size.mica"]),
+                args(&["--scripts"]),
+                args(&[flag, "size.mica"]),
+                args(&["size.mica", flag]),
+                args(&[flag, "-e", "jsonl.count_by(.k, 1)"]),
+                args(&["--code", "按字节", flag]),
+                args(&["-e", "jsonl.count_by(.k, 1)"]),
+                args(&["--code", "按字节"]),
+            ] {
+                let plain = Cli::plain(&argv).unwrap();
+                assert_eq!(plain, Cli::try_parse_from(&argv).unwrap());
+                // Global flags before and after the command must agree,
+                // including when a projection or a pin is requested.
+                for at in [prefix.len() - 1, prefix.len(), argv.len()] {
+                    let mut wide = argv.clone();
+                    wide.insert(at, "--quote-wide-ints".into());
+                    let parsed = Cli::plain(&wide).unwrap();
+                    assert!(parsed.quote_wide_ints);
+                    assert_eq!(parsed, Cli::try_parse_from(&wide).unwrap());
+                }
+            }
+
+            for argv in [args(&[flag, "--scripts"]), args(&["--scripts", flag])] {
+                if name == "check" {
+                    assert_eq!(
+                        Cli::plain(&argv).unwrap(),
+                        Cli::try_parse_from(&argv).unwrap()
+                    );
+                } else {
+                    assert!(Cli::plain(&argv).is_none());
+                    assert!(Cli::try_parse_from(&argv).is_err());
+                }
+            }
+            let mut bad_code = args(&["-e"]);
+            bad_code.push(path.clone());
+            for argv in [
+                bad_code,
+                args(&[]),
+                args(&["--help"]),
+                args(&[flag]),
+                args(&[flag, "one", flag]),
+                args(&["-e", flag]),
+                args(&[wrong, "one"]),
+                args(&["--scripts", "one"]),
+                args(&["-e", "--scripts"]),
+                args(&["--", "-file"]),
+                args(&["one", "two"]),
+                args(&["-e", "--quote-wide-ints"]),
+                args(&["--quote-wide-ints", "one", "--quote-wide-ints"]),
+                args(&["--quote-wide-ints", "--scripts", "one"]),
+                args(&["--quote-wide-ints", wrong, "one"]),
+                args(&["one", "--program-sha256", "abc"]),
+                args(&["-e", "one", "--arg", "x=1"]),
+            ] {
+                assert!(Cli::plain(&argv).is_none());
+            }
+        }
+    }
+}

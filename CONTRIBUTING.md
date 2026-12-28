@@ -66,6 +66,8 @@ The [engine package](engine/Cargo.toml) builds [the compiler and scanner](src/li
 
 Put library regression cases in [src/tests.rs](src/tests.rs). They compile against the same library interface that hosts use. Editing an assertion can reuse both the engine and release CLI. Keep checks that need private state [inside the engine](src/engine_tests.rs).
 
+Put CLI argument tests in [src/cli_tests.rs](src/cli_tests.rs) so editing them alone leaves the release program up to date. For a new shortcut, compare every parsed field with clap and check that ambiguous or conflicting arguments still reach clap for diagnostics.
+
 Run `cargo test --offline --locked --lib -- --exact tests::saved_conditional_counts_keep_zero_and_net_totals` from the workspace root to check one case. The default workspace includes both libraries. Selecting only `-p mica-runtime` skips internal engine tests, and selecting only `-p mica-engine` skips host API tests. Run the full daily checks before submitting.
 
 To check the build after editing the language, run `cargo build --offline --locked --release --example control` from the repository root. The [control package](examples/control/Cargo.toml) shares the lockfile and output directory. It should reuse the existing control after a runtime-only edit. Keep the CLI build separate.
