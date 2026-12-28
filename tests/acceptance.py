@@ -1,14 +1,16 @@
 """Offline end-to-end checks against the real CLI, socket and stdio MCP transport."""
 import concurrent.futures
 from contextlib import ExitStack, contextmanager
+from functools import partial
 import json
 import os
 from pathlib import Path
 import shutil
 import socket
-import subprocess as sp
+import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 
@@ -19,7 +21,57 @@ EXAMPLE = ROOT / "examples/ci.jsonl"
 
 sys.path.insert(0, str(ROOT / "examples"))
 sys.path.insert(0, str(ROOT / "scripts"))
-from replay import MCP, frame
+from replay import MCP as ReplayMCP, frame
+
+
+def direct_spawn(command, options):
+    # macOS can use posix_spawn when there are no extra descriptors to
+    # close. Check this worker immediately before each local CLI launch.
+    # Never cache the answer or use it while other threads can open files.
+    if (sys.platform != "darwin" or not Acceptance.daily_reuse
+            or not command or command[0] != EXE
+            or options.keys() - {"input", "capture_output", "check", "timeout", "stdin", "stdout"}
+            or any(options[k] != subprocess.PIPE for k in ("stdin", "stdout") if k in options)
+            or threading.current_thread() is not threading.main_thread()
+            or threading.active_count() != 1):
+        return False
+    try:
+        stdio = set()
+        with os.scandir("/dev/fd") as entries:
+            # Exhausting the iterator closes its own descriptor. Check
+            # each entry while the directory is still open.
+            for entry in entries:
+                fd = int(entry.name)
+                if fd <= 2:
+                    stdio.add(fd)
+                elif os.get_inheritable(fd):
+                    return False
+        return stdio == {0, 1, 2}
+    except (OSError, ValueError):
+        return False
+
+
+class CaseCommands:
+    """Keep the launch policy local to the explicit acceptance lists."""
+
+    @staticmethod
+    def launch(start, command, options):
+        if direct_spawn(command, options):
+            options["close_fds"] = False
+        return start(command, **options)
+
+    def run(self, command, **options):
+        return self.launch(subprocess.run, command, options)
+
+    def check_output(self, command, **options):
+        return self.launch(subprocess.check_output, command, options)
+
+    def popen(self, command, **options):
+        return self.launch(subprocess.Popen, command, options)
+
+
+sp = CaseCommands()
+MCP = partial(ReplayMCP, popen=sp.popen)
 
 
 def group_keys_sha256(*keys):
@@ -40,7 +92,7 @@ def through_binary64(data):
 def node_checks():
     """Call only the fixed checks in handoff.mjs, one fresh payload at a time."""
     cmd = ["node", ROOT / "tests/handoff.mjs"]
-    with sp.Popen(cmd, stdin=sp.PIPE, stdout=sp.PIPE) as proc:
+    with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
         seq = 0
 
         def check(name, data):
@@ -751,7 +803,7 @@ class Acceptance(unittest.TestCase):
         # The host needs the first decision before choosing the next input.
         # No EOF or pooled result can stand in for one complete response.
         cmd = [EXE,"--home",root,"run","--session","-e",source,*flags[:2]]
-        with sp.Popen(cmd,stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.PIPE) as child:
+        with subprocess.Popen(cmd,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE) as child:
             def call(item):
                 child.stdin.write(json.dumps(item).encode()+b"\n")
                 child.stdin.flush()
@@ -8786,7 +8838,7 @@ await llm.analyze()"""
             self.skipTest(f"host disallows Unix socket bind: {exc}")
         sock = self.home / "mica.sock"
         for _ in range(2):
-            p=sp.Popen([*self.args, "daemon"], stderr=sp.PIPE)
+            p=subprocess.Popen([*self.args, "daemon"], stderr=subprocess.PIPE)
             try:
                 with socket.socket(socket.AF_UNIX) as c:
                     c.settimeout(3)
@@ -8864,7 +8916,7 @@ def run_daily(argv, *, child=False):
     schedule = [sys.executable, ROOT / "tests/scheduling.py", *deadlines, *options]
     if not Acceptance.daily_reuse:
         results = [run(names) for names in groups[:parallel]]
-        results.append(sp.run(schedule).returncode == 0)
+        results.append(subprocess.run(schedule).returncode == 0)
     else:
         # Keep the real expiry wait. Drain in list order without interleaving
         # tracebacks. Reap all children before any test with its own workers.
@@ -8873,7 +8925,7 @@ def run_daily(argv, *, child=False):
             children = []
             for command in [*peers, schedule]:
                 out = stack.enter_context(tempfile.TemporaryFile())
-                proc = stack.enter_context(sp.Popen(command, stdout=out, stderr=sp.STDOUT))
+                proc = stack.enter_context(subprocess.Popen(command, stdout=out, stderr=subprocess.STDOUT))
                 children.append((proc, out))
             results = [run(first)]
             for proc, out in children:

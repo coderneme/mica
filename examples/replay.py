@@ -26,8 +26,8 @@ def frame(method, params, request_id=None):
 class MCP:
     """Minimal synchronous stdio client for the local example and tests."""
 
-    def __init__(self, args):
-        self.p = sp.Popen([*args, "serve"], stdin=sp.PIPE, stdout=sp.PIPE)
+    def __init__(self, args, *, popen=sp.Popen):
+        self.p = popen([*args, "serve"], stdin=sp.PIPE, stdout=sp.PIPE)
         self.ident = 0
         self.request_bytes = self.response_bytes = self.largest_response = 0
         try:
