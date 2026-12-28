@@ -3648,6 +3648,8 @@ To reproduce, use this version of the driver and point `MICA_BIN` at the release
 sh scripts/verify.sh source
 ```
 
+The daily source check runs the [license notice comparison](scripts/notices.py) alongside the first `mica --version` after building the CLI. Both must succeed before the first script check. Set `MICA_TEST_SERIAL=1` to check the notices before the release builds and run the version check on its own.
+
 The daily suite loads the [walkthrough](tests/readme.py) once. Each `--next` starts a new unittest group with its own result and timing. A failure stops later groups. The host compares results in question order. Each answer check has its own temporary directory. Python compares 30 pairs of plans byte for byte. Mica checks numbering, unique task IDs and script bytes saved per family. Independent Python answers cover 91 inputs. Byte differences do not predict model cost.
 
 The [plan comparisons](tests/readme.py) use `check --scripts`. The [fixed alternatives](examples/contrasts.py), short queries, paired answers and limit checks use [`run --scripts`](#check-and-run-independent-scripts). The [answer checker](examples/check_answer.py) pins each practice answer and runs its samples with `run --inputs`. The walkthrough also checks selected cases one input at a time. For the 19 command examples, each option and exit status combination in a test goes through a separate Python process once. Repeats use the same entry point with private streams. `MICA_TEST_SERIAL=1` runs all 19 as standalone commands. With Python 3.12 or later, set `MICA_TEST_DURATIONS=1` on the daily command to have `unittest` print individual times within each group.

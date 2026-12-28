@@ -3648,6 +3648,8 @@ MICA
 sh scripts/verify.sh source
 ```
 
+日常源码检查在构建 CLI 后，同时[核对第三方许可清单](scripts/notices.py)并首次运行 `mica --version`。两项都通过后才检查第一份脚本。设置 `MICA_TEST_SERIAL=1` 时，仍在 release 构建前核对清单，构建后单独检查版本。
+
 日常检查只加载一次[文档回归](tests/readme.py)。每个 `--next` 开始下一组 unittest 检查，保留各组结果和计时。某组失败就停止后续分组。宿主按原题顺序核对结果。每份回答使用独立的临时目录。Python 逐字节核对 30 对长短计划，Mica 复核编号、题目唯一性和每类脚本节省的字节数。另用 Python 独立答案核对 91 组输入。字节差额不能推算模型费用。
 
 [计划对照](tests/readme.py)用 `check --scripts`。[固定对照](examples/contrasts.py)、短写、成对答案和排名上限用 [`run --scripts`](#一次核对和运行多份脚本) 分别取结果。[答题检查器](examples/check_answer.py)核准每份练习答案后，用 `run --inputs` 一次处理它的多份样例，文档回归另选样例逐份运行对照。19 个命令示例中，每个测试内相同的选项和退出码组合首次通过独立进程，重复时复用同一个 Python 入口，输入和输出各自独立。设置 `MICA_TEST_SERIAL=1` 时，19 个示例全部使用独立命令。使用 Python 3.12 或更高版本时，可在日常命令前设置 `MICA_TEST_DURATIONS=1`，让 `unittest` 逐项列出每组用时。

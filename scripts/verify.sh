@@ -29,6 +29,10 @@ measure() {
         python3 "scripts/$1.py"
     fi
 }
+check_notices() {
+    python3 scripts/notices.py | cmp - THIRD_PARTY_NOTICES.txt
+}
+overlap_notices=false
 case "$mode" in
   source)
     cargo fmt --all --check
@@ -158,7 +162,11 @@ case "$mode" in
             store::tests::reply_statement_reuse store::tests::confirmation_reuses_the_checked_summary \
             store::tests::replay_does_not_touch_other_jobs store::tests::submission_replay_and_expiry
     fi
-    python3 scripts/notices.py | cmp - THIRD_PARTY_NOTICES.txt
+    if [ "$extended" = false ] && [ "${MICA_TEST_SERIAL:-0}" != 1 ]; then
+        overlap_notices=true
+    else
+        check_notices
+    fi
     # Building the example together with mica also enables development features on the CLI.
     cargo build --locked --release --example control
     cargo build --locked --release --bin mica
@@ -187,7 +195,18 @@ PY
 esac
 export MICA_BIN MICA_CONTROL
 uname -sm
-"$MICA_BIN" --version
+if [ "$overlap_notices" = true ]; then
+    # Checking the notices only reads metadata and license files. Join it
+    # even if the first launch of the newly built CLI fails.
+    check_notices &
+    notices_pid=$!
+    version_status=0
+    "$MICA_BIN" --version || version_status=$?
+    wait "$notices_pid"
+    if [ "$version_status" -ne 0 ]; then exit "$version_status"; fi
+else
+    "$MICA_BIN" --version
+fi
 "$MICA_BIN" check examples/triage.mica
 if [ "$extended" = false ]; then
     # Optional unittest detail for groups that otherwise print only a total.
