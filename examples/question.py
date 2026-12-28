@@ -38,9 +38,13 @@ def exercise(instructions, question, source):
     return heading.encode("utf-8") + source.read_bytes()
 
 
-if __name__ == "__main__":
+def handout(argv=None):
     instructions, questions = load_questions()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("task", choices=questions)
-    args = parser.parse_args()
-    sys.stdout.buffer.write(exercise(instructions, *questions[args.task]))
+    args = parser.parse_args(argv)
+    return exercise(instructions, *questions[args.task])
+
+
+if __name__ == "__main__":
+    sys.stdout.buffer.write(handout())

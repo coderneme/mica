@@ -1,14 +1,19 @@
 //! The row is also the outbox. Only a validated summary survives the scan.
 //! No execution lock, input file, or model connection is held during a wait.
 use crate::{
-    plan, slots, storage,
+    plan,
+    program::ReportProgram,
+    slots, storage,
     stream::{self, scan, Evidence},
 };
 use anyhow::{bail, ensure, Context, Result};
+use mica_runtime::{
+    cli::{parts, validate_ttl},
+    ExpectedRequest, InputSha256, JsonIntegers, PartList, PartialList, ReplyMode,
+};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, value::RawValue, Value};
-use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashSet},
     path::{Path, PathBuf},
@@ -20,6 +25,44 @@ use std::{
 pub struct Job {
     pub id: String,
     pub input: String,
+    #[serde(default, deserialize_with = "parts::expected_digest")]
+    pub input_sha256: Option<InputSha256>,
+    #[serde(default, deserialize_with = "expected_request")]
+    pub request: Option<String>,
+}
+
+fn expected_request<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(de).map(Some)
+}
+
+fn check_request(expected: Option<&str>, actual: &str) -> Result<()> {
+    ensure!(
+        expected.is_none_or(|value| value == actual),
+        "request does not match this job"
+    );
+    Ok(())
+}
+
+impl Job {
+    fn verify(&self, data: &Evidence) -> Result<()> {
+        if let Some(expected) = &self.input_sha256 {
+            expected.check(&data.input_digest)?;
+        }
+        Ok(())
+    }
+}
+
+pub enum Submission {
+    Single(Job),
+    Parts(String, PartList, Option<String>),
+    Partials(String, std::sync::Arc<PartialList>, Option<String>),
+}
+
+// The digest is the one computed from the saved row. Reuse it for a
+// requested confirmation after the commit, without another database read.
+struct CheckedReply {
+    replay: bool,
+    review_sha256: Option<String>,
 }
 
 // Multiple requests can refer to a single scan. Positions refer to the
@@ -62,20 +105,39 @@ pub fn run_manifest(
     wait: Duration,
     plan: &plan::Plan,
     jobs: &[Job],
+    integers: JsonIntegers,
 ) -> Result<String> {
     let groups = group_inputs(jobs, 100)?;
+    ensure!(
+        jobs.iter().all(|job| job.request.is_none()),
+        "run --manifest does not create requests"
+    );
     let mut summaries = Vec::with_capacity(groups.len());
     let mut positions = vec![0; jobs.len()];
     {
         let _inputs = storage::admit(home, None)?;
         let _grant = slots::acquire(home, 1, wait)?;
         for (name, indices) in groups {
-            let data =
-                scan(home, name, plan).with_context(|| format!("job {}", jobs[indices[0]].id))?;
+            let needs_digest = indices.iter().any(|&i| jobs[i].input_sha256.is_some());
+            let first = || format!("job {}", jobs[indices[0]].id);
+            let summary = if needs_digest {
+                let data = scan(home, name, plan, integers).with_context(first)?;
+                for &i in &indices {
+                    jobs[i]
+                        .verify(&data)
+                        .with_context(|| format!("job {}", jobs[i].id))?;
+                }
+                data.summary
+            } else {
+                let mut file = stream::open_input(home, name).with_context(first)?;
+                stream::read_counted(&mut file, plan, integers)
+                    .with_context(first)?
+                    .0
+            };
             for i in indices {
                 positions[i] = summaries.len();
             }
-            summaries.push(RawValue::from_string(data.summary)?);
+            summaries.push(RawValue::from_string(summary)?);
         }
     }
     let items = jobs
@@ -95,27 +157,9 @@ pub fn run_manifest(
 
 pub struct Store {
     pub home: PathBuf,
+    pub integers: JsonIntegers,
     db: Connection,
     wait: Duration,
-}
-fn validate_ttl(ttl: Option<u64>) -> Result<()> {
-    if let Some(t) = ttl {
-        ensure!((1..=604800).contains(&t), "ttl_seconds must be 1..604800");
-    }
-    Ok(())
-}
-fn request_key(job: &Job, digest: &str, source: &str, ttl: Option<u64>) -> String {
-    let mut h = Sha256::new();
-    for s in ["mica/v1", &job.id, &job.input, digest, source] {
-        h.update((s.len() as u64).to_be_bytes());
-        h.update(s.as_bytes());
-    }
-    // Preserve v1 keys for all submissions without a deadline.
-    if let Some(t) = ttl {
-        h.update(b"ttl-v1");
-        h.update(t.to_be_bytes());
-    }
-    format!("{:x}", h.finalize())
 }
 
 // Many jobs may be waiting, while few have a deadline due. In all three
@@ -126,9 +170,35 @@ const ANY_DUE: &str = "SELECT EXISTS(
     CAST(unixepoch('subsec') * 1000 AS INTEGER)
 )";
 
-const CHECK_REPLY: &str = "SELECT request,phase,answer FROM visible_jobs WHERE id=?1";
+const CHECK_REPLY: &str =
+    "SELECT request,phase,answer,json_type(summary,'$.reply') FROM visible_jobs WHERE id=?1";
+const CHECK_REVIEW: &str = "SELECT request,phase,answer,summary FROM visible_jobs WHERE id=?1";
+const CHECK_JOB_REVIEW: &str =
+    "SELECT request,phase,answer,summary,input,expires_ms FROM visible_jobs WHERE id=?1";
 
 impl Store {
+    // Check and run must not initialize a home, migrate, sweep deadlines
+    // or re-encode a report just to bind a saved reference.
+    pub fn read_reference(home: &Path, receipt: &ExpectedRequest) -> Result<String> {
+        let db = storage::read_only(home)?.context("missing report database")?;
+        Self::reference_from(&db, receipt)
+    }
+
+    pub fn reference(&self, receipt: &ExpectedRequest) -> Result<String> {
+        Self::reference_from(&self.db, receipt)
+    }
+
+    fn reference_from(db: &Connection, receipt: &ExpectedRequest) -> Result<String> {
+        let mut statement = db.prepare_cached(
+            "SELECT summary FROM jobs
+             WHERE id=?1 AND request=?2 AND state='done' AND answer IS NULL",
+        )?;
+        statement
+            .query_row(params![receipt.id, receipt.request], |row| row.get(0))
+            .optional()?
+            .context("expected a completed reference job with the approved request and no reply")
+    }
+
     pub fn init(home: &Path, wait: Duration) -> Result<Self> {
         storage::prepare_dir(home, "home")?;
         storage::prepare_dir(&home.join("inputs"), "inputs")?;
@@ -144,12 +214,18 @@ impl Store {
              PRAGMA temp_store=MEMORY; PRAGMA max_page_count=8192;",
         )?;
         let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        ensure!((0..=3).contains(&version), "incompatible database version");
+        ensure!(
+            (0..=storage::STORE_VERSION).contains(&version),
+            "incompatible database version"
+        );
         if version < 3 {
             // Serialize migration and re-read inside the lock in case a peer won.
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let locked: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-            ensure!((0..=3).contains(&locked), "incompatible database version");
+            ensure!(
+                (0..=storage::STORE_VERSION).contains(&locked),
+                "incompatible database version"
+            );
             if locked == 0 {
                 tx.execute_batch(
                     "CREATE TABLE jobs(
@@ -176,13 +252,16 @@ impl Store {
         }
         Ok(Self {
             home: home.to_owned(),
+            integers: JsonIntegers::Numbers,
             db,
             wait,
         })
     }
 
     pub fn peer(&self) -> Result<Self> {
-        Self::init(&self.home, self.wait)
+        let mut peer = Self::init(&self.home, self.wait)?;
+        peer.integers = self.integers;
+        Ok(peer)
     }
 
     // No timer or process is required during a wait. Persist terminal expiry
@@ -210,10 +289,16 @@ impl Store {
         &mut self,
         job: &Job,
         data: &Evidence,
-        source: &str,
+        program: &ReportProgram,
         ttl: Option<u64>,
     ) -> Result<Value> {
-        let key = request_key(job, &data.input_digest, source, ttl);
+        // Check each approval even on a shared scan or replay. The actual
+        // input digest is already part of the request key.
+        job.verify(data)?;
+        let key = program
+            .requests
+            .observed(&job.id, &job.input, &data.input_digest, ttl);
+        check_request(job.request.as_deref(), &key)?;
         // Read the receipt and pending expirations in the same snapshot.
         // A matching request never changes, but a waiting job can expire.
         let replay = |db: &Connection| -> Result<Option<(Value, bool)>> {
@@ -255,6 +340,14 @@ impl Store {
             "job limit reached; archive this home before creating a new one"
         );
         let state = if data.waiting { "waiting" } else { "done" };
+        let positions = data.waiting
+            && matches!(
+                program.requests.reply_mode(),
+                Some(ReplyMode::Positions | ReplyMode::BoundedPositions)
+            );
+        if positions || job.input.starts_with('[') {
+            storage::enable_job_format(&tx, positions)?;
+        }
         tx.execute(
             "INSERT INTO jobs(id,input,request,state,summary,expires_ms,input_digest)
              VALUES(?1,?2,?3,?4,?5,CAST(unixepoch('subsec') * 1000 AS INTEGER)+?6,?7)",
@@ -265,22 +358,111 @@ impl Store {
                 state,
                 data.summary,
                 ttl.filter(|_| data.waiting).map(|t| t as i64 * 1000),
-                data.input_digest
+                data.input_digest.as_str()
             ],
         )?;
         tx.commit()?;
         Ok(json!({"id":job.id,"created":true,"state":state,"request":key}))
     }
-    pub fn submit(&mut self, job: Job, source: &str, ttl: Option<u64>) -> Result<Value> {
+    // Terminal jobs never change. Release each SQLite row before the
+    // scanner processes its groups. No original JSONL file is opened.
+    fn scan_partials(
+        &self,
+        list: &PartialList,
+        plan: &plan::Plan,
+        integers: JsonIntegers,
+    ) -> Result<(String, bool)> {
+        let mut read = self.db.prepare_cached(
+            "SELECT input,input_digest,summary FROM jobs
+            WHERE id=?1 AND request=?2 AND state='done' AND answer IS NULL",
+        )?;
+        let mut seen = HashSet::new();
+        plan::scan_partials(list, plan, integers, &mut |receipt| {
+            let mut rows = read.query(params![receipt.id, receipt.request])?;
+            let row = rows.next()?.context(
+                "expected a completed partial job with the approved request and no reply",
+            )?;
+            parts::note_sources(
+                row.get_ref(0)?.as_str()?,
+                row.get_ref(1)?.as_str()?,
+                &mut seen,
+            )?;
+            Ok(row.get(2)?)
+        })
+    }
+
+    pub fn run_partials(&self, list: &PartialList, plan: &plan::Plan) -> Result<Vec<u8>> {
+        let _grant = slots::acquire(&self.home, 1, self.wait)?;
+        let (summary, _) = self.scan_partials(list, plan, self.integers)?;
+        let mut bytes = summary.into_bytes();
+        bytes.push(b'\n');
+        Ok(bytes)
+    }
+
+    pub fn submit(
+        &mut self,
+        submission: Submission,
+        program: &ReportProgram,
+        ttl: Option<u64>,
+        receipt_only: bool,
+    ) -> Result<Value> {
         validate_ttl(ttl)?;
-        let p = plan::compile(source)?;
+        let p = &program.plan;
         let _inputs = storage::admit(&self.home, Some(&self.db))?;
-        ensure!(stream::valid_id(&job.id), "invalid job id");
-        let evidence = {
-            let _grant = slots::acquire(&self.home, 1, self.wait)?;
-            scan(&self.home, &job.input, &p)?
+        let id = match &submission {
+            Submission::Single(job) => &job.id,
+            Submission::Parts(id, ..) | Submission::Partials(id, ..) => id,
         };
-        let receipt = self.persist(&job, &evidence, source, ttl)?;
+        ensure!(stream::valid_id(id), "invalid job id");
+        let (job, evidence) = {
+            let _grant = slots::acquire(&self.home, 1, self.wait)?;
+            let combined = |id, request, (input, data)| {
+                (
+                    Job {
+                        id,
+                        input,
+                        input_sha256: None,
+                        request,
+                    },
+                    data,
+                )
+            };
+            match submission {
+                Submission::Single(job) => {
+                    let evidence = scan(&self.home, &job.input, p, JsonIntegers::Numbers)?;
+                    (job, evidence)
+                }
+                Submission::Parts(id, list, request) => {
+                    combined(id, request, parts::scan(list, &self.home, p)?)
+                }
+                Submission::Partials(id, list, request) => {
+                    let (input, input_digest) = list.identity()?;
+                    if request.is_some() {
+                        let actual = program.requests.observed(&id, &input, &input_digest, ttl);
+                        check_request(request.as_deref(), &actual)?;
+                    }
+                    let (summary, waiting) = self.scan_partials(&list, p, JsonIntegers::Numbers)?;
+                    combined(
+                        id,
+                        request,
+                        (
+                            input,
+                            Evidence {
+                                summary,
+                                waiting,
+                                input_digest,
+                            },
+                        ),
+                    )
+                }
+            }
+        };
+        let receipt = self.persist(&job, &evidence, program, ttl)?;
+        // The submitting host may only need the same receipt as batch.
+        // A later reader can check the request and fetch the saved report.
+        if receipt_only {
+            return Ok(receipt);
+        }
         let mut item = self.show(&job.id)?;
         item["created"] = receipt["created"].clone();
         Ok(item)
@@ -288,14 +470,14 @@ impl Store {
     pub fn batch(
         &mut self,
         jobs: Vec<Job>,
-        source: &str,
+        program: &ReportProgram,
         workers: usize,
         ttl: Option<u64>,
     ) -> Result<Value> {
         validate_ttl(ttl)?;
         ensure!((1..=4).contains(&workers), "workers must be 1..4");
         let groups = group_inputs(&jobs, 1000)?;
-        let p = plan::compile(source)?;
+        let p = &program.plan;
         let _inputs = storage::admit(&self.home, Some(&self.db))?;
         let mut items = vec![Value::Null; jobs.len()];
         let (mut created, mut errors, mut scans) = (0, 0, 0);
@@ -309,11 +491,12 @@ impl Store {
         let (send, recv) = std::sync::mpsc::sync_channel(workers);
         std::thread::scope(|scope| {
             for (lane, grant) in grants.into_iter().enumerate() {
-                let (tx, plan, path, groups) = (send.clone(), &p, home.as_path(), &groups);
+                let (tx, plan, path, groups) = (send.clone(), p, home.as_path(), &groups);
                 scope.spawn(move || {
                     let _grant = grant;
                     for (name, indices) in groups.iter().skip(lane).step_by(workers) {
-                        if tx.send((indices, scan(path, name, plan))).is_err() {
+                        let result = scan(path, name, plan, JsonIntegers::Numbers);
+                        if tx.send((indices, result)).is_err() {
                             break;
                         }
                     }
@@ -328,7 +511,7 @@ impl Store {
                     let job = &jobs[i];
                     let receipt = match &result {
                         Ok(data) => self
-                            .persist(job, data, source, ttl)
+                            .persist(job, data, program, ttl)
                             .map_err(|e| format!("{e:#}")),
                         Err(e) => Err(format!("{e:#}")),
                     };
@@ -351,7 +534,6 @@ impl Store {
     fn saved_job(row: &rusqlite::Row<'_>) -> Result<Value> {
         let mut job = json!({
             "id": row.get_ref("id")?.as_str()?,
-            "input": row.get_ref("input")?.as_str()?,
             "request": row.get_ref("request")?.as_str()?,
             "state": row.get_ref("phase")?.as_str()?,
             "answer": row.get_ref("answer")?.as_str_or_null()?,
@@ -359,17 +541,26 @@ impl Store {
         });
         // Move the parsed tree into the result. Passing it through json! would
         // visit every field again to turn a Value back into a Value.
+        job["input"] = parts::saved_input(row.get_ref("input")?.as_str()?)?;
         job["summary"] = serde_json::from_str(row.get_ref("summary")?.as_str()?)?;
         Ok(job)
     }
 
     pub fn show(&self, id: &str) -> Result<Value> {
+        self.show_checked(id, None)
+    }
+
+    pub fn show_checked(&self, id: &str, expected: Option<&str>) -> Result<Value> {
         self.observe_expiry()?;
         let mut st = self
             .db
             .prepare_cached("SELECT * FROM visible_jobs WHERE id=?1")?;
         let mut rows = st.query([id])?;
-        Self::saved_job(rows.next()?.context("job not found")?)
+        let row = rows.next()?.context("job not found")?;
+        if expected.is_some() {
+            check_request(expected, row.get_ref("request")?.as_str()?)?;
+        }
+        Self::saved_job(row)
     }
 
     // Both consumers need compact JSON. The encoded page is also the byte
@@ -405,7 +596,10 @@ impl Store {
             if i > 0 {
                 page.push(b',');
             }
-            serde_json::to_writer(&mut page, &item)?;
+            item.serialize(&mut serde_json::Serializer::with_formatter(
+                &mut page,
+                self.integers,
+            ))?;
             if details && page.len() > end {
                 ensure!(i > 0, "job exceeds pending page budget");
                 page.truncate(start); // Remove this item and its comma together.
@@ -424,29 +618,87 @@ impl Store {
 
     // Only waiting rows can change. A terminal reply can be checked with one
     // read, including the distinction between cancellation and an expired job.
-    fn is_replay(
+    fn check_reply(
         &self,
         id: &str,
         request: &str,
         target: &str,
         answer: Option<&str>,
-    ) -> Result<bool> {
-        let (key, state, previous): (String, String, Option<String>) = self
-            .db
-            .prepare_cached(CHECK_REPLY)?
-            .query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-            .optional()?
-            .context("job not found")?;
+        review_sha256: Option<&str>,
+    ) -> Result<CheckedReply> {
+        // Read the immutable reply contract and the state in one snapshot.
+        // A plain reply needs only the presence of a declared reply mode.
+        let review_job = review_sha256.is_some_and(|s| s.starts_with("job:"));
+        let sql = if review_job {
+            CHECK_JOB_REVIEW
+        } else if review_sha256.is_some() {
+            CHECK_REVIEW
+        } else {
+            CHECK_REPLY
+        };
+        let mut statement = self.db.prepare_cached(sql)?;
+        let mut rows = statement.query([id])?;
+        let row = rows.next()?.context("job not found")?;
+        let key = row.get_ref(0)?.as_str()?;
         ensure!(key == request, "request does not match this job");
-        match state.as_str() {
-            "waiting" => Ok(false),
+        let previous = row.get_ref(2)?.as_str_or_null()?;
+        let replay = match row.get_ref(1)?.as_str()? {
+            "waiting" => false,
             "expired" => bail!("reply deadline expired"),
-            s if s == target && previous.as_deref() == answer => Ok(true),
+            s if s == target && previous == answer => true,
             _ => bail!("conflicting reply or terminal state"),
-        }
+        };
+        let review_sha256 = if let Some(expected) = review_sha256 {
+            let ticket = ExpectedRequest {
+                id: id.into(),
+                request: key.into(),
+            };
+            let summary = serde_json::from_str(row.get_ref(3)?.as_str()?)?;
+            let answer = answer.context("review needs an answer")?;
+            let digest = if review_job {
+                // Match the public input seen in show and pending. Stored
+                // part lists may also contain private file digests.
+                let input = parts::saved_input(row.get_ref("input")?.as_str()?)?;
+                ticket.review_job_sha256(input, row.get("expires_ms")?, summary, answer)?
+            } else {
+                ticket.review_sha256(summary, answer)?
+            };
+            ensure!(
+                expected.eq_ignore_ascii_case(&digest),
+                "review SHA-256 mismatch"
+            );
+            Some(digest)
+        } else {
+            if answer.is_some() {
+                ensure!(
+                    row.get_ref(3)?.as_str_or_null()?.is_none(),
+                    "positions require a job: review with the original input and deadline"
+                );
+            }
+            None
+        };
+        Ok(CheckedReply {
+            replay,
+            review_sha256,
+        })
     }
 
     pub fn settle(&mut self, id: &str, request: &str, answer: Option<&str>) -> Result<Value> {
+        self.settle_checked(id, request, answer, None, false)
+    }
+
+    pub fn settle_checked(
+        &mut self,
+        id: &str,
+        request: &str,
+        answer: Option<&str>,
+        review_sha256: Option<&str>,
+        confirm_review: bool,
+    ) -> Result<Value> {
+        ensure!(
+            !confirm_review || review_sha256.is_some(),
+            "confirm_review requires review_sha256"
+        );
         if let Some(a) = answer {
             ensure!(
                 !a.trim().is_empty() && a.len() <= 4096,
@@ -459,7 +711,8 @@ impl Store {
             "cancelled"
         };
         let mut changed = false;
-        if !self.is_replay(id, request, target, answer)? {
+        let mut checked = self.check_reply(id, request, target, answer, review_sha256)?;
+        if !checked.replay {
             let tx = self
                 .db
                 .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -474,13 +727,15 @@ impl Store {
             // Expiry or another reply may have won since the read. Persist any
             // expiry first, then classify the immutable result by the same rule.
             if !changed {
-                ensure!(
-                    self.is_replay(id, request, target, answer)?,
-                    "job changed before commit"
-                );
+                checked = self.check_reply(id, request, target, answer, review_sha256)?;
+                ensure!(checked.replay, "job changed before commit");
             }
         }
-        Ok(json!({"id":id,"state":target,"committed":changed}))
+        let mut receipt = json!({"id":id,"state":target,"committed":changed});
+        if let Some(digest) = checked.review_sha256.filter(|_| confirm_review) {
+            receipt["review_sha256"] = Value::String(digest);
+        }
+        Ok(receipt)
     }
     pub fn quota(&mut self, inputs: Option<u64>, pages: Option<u64>) -> Result<Value> {
         storage::configure(&self.home, &mut self.db, inputs, pages)
@@ -619,15 +874,23 @@ mod tests {
         }));
         let data = Evidence {
             summary: "{}".into(),
-            input_digest: "same".into(),
+            input_digest: InputSha256::of(b"same"),
             waiting: true,
         };
+        let program = ReportProgram::compile(
+            plan::DEFAULT,
+            &plan::Arguments::new(),
+            JsonIntegers::Numbers,
+            None,
+        )?;
         let submit = |store: &mut Store, id: &str| {
             let job = Job {
                 id: id.into(),
                 input: "ci.jsonl".into(),
+                input_sha256: None,
+                request: None,
             };
-            store.persist(&job, &data, plan::DEFAULT, Some(600))
+            store.persist(&job, &data, &program, Some(600))
         };
         let mut first = submit(&mut store, "a")?;
         assert_eq!(first["created"], true);
@@ -688,6 +951,67 @@ mod tests {
                 "reprepares":stmt.get_status(RePrepare), "bytes":stmt.get_status(MemUsed),
                 "sqlite":rusqlite::version()});
             println!("lookup {report}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn confirmation_reuses_the_checked_summary() -> Result<()> {
+        use std::cell::Cell;
+        thread_local! { static READS: Cell<usize> = const { Cell::new(0) }; }
+
+        let mut store =
+            Store::from_connection(Path::new(""), Connection::open_in_memory()?, Duration::ZERO)?;
+        let program = ReportProgram::compile(
+            "jsonl.sum_by(.account:int,.units,2)\nawait llm.analyze(\"positions\")",
+            &plan::Arguments::new(),
+            JsonIntegers::Numbers,
+            None,
+        )?;
+        let original = br#"{"account":9007199254740993,"units":30}
+{"account":9007199254740992,"units":20}"#;
+        let job = Job {
+            id: "confirm".into(),
+            input: "use.jsonl".into(),
+            input_sha256: None,
+            request: None,
+        };
+        let mut rows = original.as_slice();
+        let (summary, _) = stream::read_counted(&mut rows, &program.plan, JsonIntegers::Numbers)?;
+        let evidence = Evidence {
+            summary,
+            input_digest: InputSha256::of(original),
+            waiting: true,
+        };
+        store.persist(&job, &evidence, &program, Some(600))?;
+        let waiting = store.show(&job.id)?;
+        let expected = ExpectedRequest {
+            id: job.id.clone(),
+            request: waiting["request"].as_str().unwrap().into(),
+        };
+        let (answer, digest) =
+            expected.review_by_keys(&waiting, &[json!({"account":9007199254740992_i64})])?;
+        assert_eq!(answer, "[2]");
+
+        store.db.trace(Some(|sql| {
+            if sql.contains("FROM visible_jobs") {
+                READS.set(READS.get() + 1);
+            }
+        }));
+        for (reads, commits) in [(1, true), (2, false)] {
+            let before = store.db.total_changes();
+            let receipt = store.settle_checked(
+                &job.id,
+                &expected.request,
+                Some(&answer),
+                Some(&digest),
+                true,
+            )?;
+            assert_eq!(receipt["committed"], commits);
+            assert_eq!(store.db.total_changes() - before, u64::from(commits));
+            let selected = expected.confirmed_items(&waiting, &answer, &digest, &receipt)?;
+            assert_eq!(selected[0]["key"], "9007199254740992");
+            assert_eq!(READS.get(), reads);
         }
         Ok(())
     }

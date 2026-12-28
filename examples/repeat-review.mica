@@ -1,0 +1,6 @@
+rows = jsonl.read(run)
+totals = jsonl.group_by(rows, .tool, .units, .sum, 1)
+repeated = jsonl.at_least(totals, .count, $records)
+review = jsonl.at_least(repeated, .sum, $floor)
+reply = await llm.analyze(review)
+return report(run, review, reply)

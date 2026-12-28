@@ -43,7 +43,7 @@ return report(run, counts)
 
 四个文件符合条件，分别是 **js 两个、css 一个、map 一个**。三次运行各输出一个 JSON 对象，`rows` 为 6，`matched` 为 4，`top` 有三组。只需要本地结果时，运行 **`mica run SCRIPT < input.jsonl`** 即可。错误写到标准错误流，遇到无效行时不会输出部分结果。
 
-**只想把排名传给下一步？** 加上 `--top-only`，就能直接得到 `top` 数组。上面的求和题从 213 字节缩到 76 字节，含末尾换行。
+**只想把排名传给下一步？** 加上 `--top-only`，就能直接得到 `top` 的内容。上面的求和题从 213 字节缩到 76 字节，含末尾换行。
 
 ```sh
 ./target/release/mica --home "$FILES_HOME" run --top-only examples/size-short.mica < examples/files.jsonl
@@ -55,17 +55,17 @@ return report(run, counts)
 
 [91 组对照](tests/readme.py)的总输出从 **16,311** 减至 **4,677** 字节，数组逐项相同。其中 **30 组**还有未上榜的键。比如[工具日志](examples/usage.jsonl)里有四个工具的用量为正，按用量取前三名会漏掉 `format, lint`。要确认是否列全，请保留默认摘要，比较 `groups` 和 `top` 的长度。
 
-这个选项仅用于 `run` 从标准输入读取数据，脚本可来自文件或 `-e`。空结果是 `[]`。完整摘要通过校验和大小检查后才会输出数组。`--manifest` 需要保留每项的任务号，不能与此选项合用。
+这个选项可用于 `run` 从标准输入或[多份文件](#多份文件合计一次)读取数据，脚本可来自文件或 `-e`。单份名单没有达标组时得到 `[]`。[分别排名](#分别按次数和合计排名)或[查看增减](#同时找出增加和减少最多的组)时得到含两个数组的对象。完整摘要通过校验和大小检查后才会输出 `top`。`--manifest`、`--inputs`、`--session` 和 `--scripts` 需要保留每项的任务号，不能与此选项合用。
 
 调用方提供有结束点的数据流。每行大小、总输入字节、时间和行数上限与持久化任务一致。生成摘要时还沿用分组和摘要大小限制。工作目录默认为 `.mica`，用于协调四个扫描槽。新目录会留下四个空锁文件。从标准输入读取时，`run` 不复制输入、不保存任务，也不会创建或打开数据库。扫描器在两次读取之间检查时限，输入端停顿时仍可能占用一个槽。上游可能长时间等待时，建议先准备好输入。
 
-**一条数据流，最后一行给出答案。** 每行写一个 `jsonl.` 调用。可以省略筛选，也可以按任意顺序使用 `at_least` 和 `equals`，每个字段限一个筛选条件。要排名，最后用 `count_by` 或 `sum_by`。要查指定键，用 `count_value` 或 `sum_value`。比如要数出工具名恰好是 `format, lint` 的记录，一行就够了。
+**一条数据流，最后一条语句给出答案。** 每个 `jsonl.` 调用另起一行，[长调用可以换行](#长调用换行)。分组前可按任意顺序使用 `at_least`、`above` 和 `equals`，每个输入字段最多作一次筛选条件的左侧。排名用 `count_by` 或 `sum_by`，同时需要次数与合计时用 [`group_by`](#同一组的次数和合计)，查指定键用 `count_value` 或 `sum_value`。这些操作之后都可以再[筛选分组结果](#哪些组达到复核门槛)。例如要数出工具名恰好是 `format, lint` 的记录，一行就够了。
 
 ```sh
 ./target/release/mica --home "$FILES_HOME" run -e 'jsonl.count_value(.tool, "format, lint")' < examples/usage.jsonl
 ```
 
-这份[日志](examples/usage.jsonl)里有一条匹配记录。引号中的逗号属于工具名。简写自动读取输入。需要逐行结果时，用 [`select`](#下游需要逐行清单时) 收尾。需要 `await` 或 `ci.*` 时，用完整写法。一个脚本只能选一种写法。上面两行求和与下面的[完整脚本](examples/size.mica)生成相同的执行计划，可用 `mica check` 核对。
+这份[日志](examples/usage.jsonl)里有一条匹配记录。引号中的逗号属于工具名。简写自动读取输入。需要逐行结果时，用 [`select`](#下游需要逐行清单时) 收尾。分组后可[用短写查询提交复核](#用短写查询提交复核)。`ci.*` 沿用完整写法。一个脚本只能选一种写法。上面两行求和与下面的[完整脚本](examples/size.mica)生成相同的执行计划，可用 `mica check` 核对。
 
 ```text
 rows = jsonl.read(run)
@@ -87,12 +87,1099 @@ mica_files submit sizes files.jsonl --script examples/files.mica
 提交后查看 `"state":"done"` 和 `summary.top`。[读取器](src/stream/records.rs)会跳过未选择的值。每个分组保留一个字符串和一个 32 位计数或 128 位求和累加器。摘要记录选择的字段、筛选条件，以及**截取前 K 项之前**的匹配行数和组数。
 
 * `jsonl.read(run)` 每行读取一个对象。宿主提供输入文件。字段写成一个点加上最多 40 个 ASCII 字母、数字或下划线，首字符不能是数字。
-* 可以省略筛选，也可以用任一种或同时用两种。`jsonl.at_least` 比较有符号 64 位整数，包含下界。`jsonl.equals` 比较文本。两种筛选都可以在不同字段上重复使用，记录必须满足所有条件。执行计划和报告按操作分别记录条件。未使用时省略，单个条件保留对象格式，多个条件按字段名排序后组成数组。原有 30 道练习仍沿用之前的语法范围。
-* `jsonl.count_by` 按文本字段分组，值不能全为空白，最多 128 个 UTF-8 字节，不含控制字符。取前 1–20 组，次数相同时按键名字典序升序排列。
-* `jsonl.sum_by(stream, .key, .value, k)` 按文本键分组，累加每条匹配记录的有符号 64 位整数。按总和降序排列，同分时按键名升序。分组名和 K 的限制与 `count_by` 相同。摘要中的 `sum_by` 和 `value` 标明字段，`top` 中每项包含键名和总和。每组最终总和都必须在有符号 64 位范围内，未上榜的组也一样。中间结果可以先超出这个范围再相消。
-* 同一整数可以同时用于筛选和求和。即使加数为零，这一行也计入 `matched`。有 `await` 时，匹配记录相消到零仍要等待。没有匹配记录才直接完成。
+* 行筛选可省略。`jsonl.at_least` 检查有符号 64 位整数下界，包含等号。`jsonl.above` 要求严格大于。`jsonl.equals` 比较文本或[精确匹配整数](#精确匹配整数)。三者都可[比较同一行的两个整数列](#每次调用都有自己的时限)。记录必须满足所有筛选条件。执行计划和报告按操作分别记录条件。未使用时省略，单个条件保留对象格式，多个条件按字段名排序后组成数组。原有 30 道练习仍沿用之前的语法范围。
+* `jsonl.count_by` 可按文本字段或[整数键](#按整数键分组)分组。文本值不能全为空白，最多 128 个 UTF-8 字节，不含控制字符。取前 1–20 组、[保留末位并列组](#保留末位并列组)、[遇到跨名额并列时停止](#固定名额遇到并列时停止)或[用 `all` 列全](#交付所有达标组)，次数相同时按键升序排列。
+* `jsonl.sum_by(stream, .key, .value, k)` 按键分组，累加每条匹配记录的有符号 64 位整数。按总和降序排列，同分时按键名升序。分组名和 K 的限制与 `count_by` 相同。摘要中的 `sum_by` 和 `value` 标明字段，`top` 中每项包含键名和总和。每组最终总和都必须在有符号 64 位范围内，未上榜的组也一样。中间结果可以先超出这个范围再相消。
+* 同一整数可以同时用于筛选和求和。即使加数为零，这一行也计入 `matched`。默认保留相消到零的组。带 `await` 的任务在有组留下时等待。
 * [检查器](src/plan.rs)在扫描前拒绝同一字段同时用作整数和文本。每个选中的字段在**每一行**都必须出现一次且类型正确，包括会被过滤的行。扫描器会指出第一处错误所在的行号。
 * 把字段和门槛换成 `.duration_ms`、`7` 和 `.status`，就能用[同样三步](tests/acceptance.py)统计 [ci.jsonl](examples/ci.jsonl) 中耗时至少 7 ms 的记录，得到失败四次、通过一次。
+
+### 长调用换行
+
+在[用量记录](examples/usage.jsonl)中，先按净额排名，同额时优先复核扣款笔数更多的工具。把计数条件单独写在第二行，方便核对退款仍参与求和。
+
+```sh
+./target/release/mica --home "$FILES_HOME" run --top-only -e 'jsonl.group_by(.tool, .units, [.sum, .count], 1,
+    count_if(.units >= 1))' < examples/usage.jsonl
+```
+
+结果是 `[{"key":"lint","count":1,"sum":9}]`。选择 `build` 会漏掉净额更高的 `lint`，因为 `build` 的两笔扣款合计 10，退款 2 后净额只有 8。
+
+* 调用名和左括号写在同一行。括号内的参数、字段列表、`count_if` 和 `indicator` 条件可以分行。最后一个参数后不要加逗号。下一条语句另起一行。
+* `#` 注释独占一行。JSON 字符串里的 `#`、逗号和括号都是内容。字符串内的换行写成 `\n`。
+* `mica check` 按源码行号定位字段和参数，包括空行和注释。完整写法的第一个参数是输入流。脚本上限 4,096 个 UTF-8 字节，空白和注释也计入。重试同一任务需沿用提交时的原文和参数值，换行也要一致。
+
+### 声明唯一标识
+
+[清单](examples/files.jsonl)里 `map` 占 8,192 字节，排第一。如果重复导入 `app.js`，`js` 会从 6,144 增至 10,240 字节，和新添一个同样大的 `dev.js` 得到相同的排名。若每个路径只能有一条记录，在求和前检查路径。
+
+```sh
+./target/release/mica run -e 'jsonl.require_unique(.path: text)
+jsonl.sum_by(.extension, .bytes, 1)' < examples/files.jsonl
+```
+
+原清单仍以 `map` 为首。把第一行追加到末尾，命令报错 `duplicate identity at rows 1 and 7`，没有标准输出。即使两行的大小不同也会停下。宿主查明原因后才能决定保留哪一行。
+
+如果事件号只在项目内唯一，可用下面的规则。不同项目的同号事件都计入用量。
+
+```text
+jsonl.require_unique(.project: text, .event_id: int)
+jsonl.sum_by([.project, .tool], .units, all)
+jsonl.at_least(.sum, 11)
+```
+
+* 在可选的 `jsonl.read` 后、任何行筛选前声明一次。完整写法为 `checked = jsonl.require_unique(rows, .event_id: int)`。整份输入的每一行都要检查，包括后续不会命中的行。多列合起来构成一个标识。`text` 按 JSON 解码后的 UTF-8 字节比较，不能全为空白。`int` 用有符号 64 位整数，遵守[读取大整数的约定](#读回宿主转发的大整数)。
+* `check`、`mica_check` 和汇总报告的 `require_unique` 列出按字段名排序的字段和类型。Rust 用 `MatchConditions.require_unique` 核对。只做检查的列不会自动加入 `select` 输出。重复时整次扫描失败，持久化批处理里依赖该次扫描的任务都不会创建。其他输入各自处理。
+* 索引只在一次扫描内保存标识和行号，内存随标识数量和长度增加。需要允许同一标识重复时省略这条指令，原有脚本仍保留重复行。[一次读多份文件](#多份文件合计一次)时也能发现跨文件的重复。分开运行时不共享标识。它不能发现缺行。若需要确认转发时没有改动，另行[核对批准的输入](#核对宿主批准的输入)。
+
+JavaScript 转发时，`2⁵³` 和 `2⁵³ + 1` 两个事件号可能变成相同的数字。此时重复报错也可能来自转发损失。若只有后一条记录，转发后它仍然唯一。发送端用 `--quote-wide-ints`，接收脚本在 `require_unique` 之前写 `jsonl.read("quote_wide")`，可以保留原来的两个编号。
+
+### 要求输入中有指定记录
+
+[文件清单](examples/files.jsonl)里的 `mark.svg` 只有 380 字节。如果只汇总至少 1,024 字节的文件，宿主看到空名单时还需要知道清单里有没有这个文件。
+
+```sh
+./target/release/mica run --top-only -e 'jsonl.require_row(.path == "mark.svg")
+jsonl.at_least(.bytes, 1024)
+jsonl.sum_value(.path, .bytes, "mark.svg")' < examples/files.jsonl
+```
+
+原清单返回 `[]`，表示找到了文件，大小未到门槛。只把输入里的文件名改为 `mask.svg` 再运行，命令会失败，标准输出为空，错误为 `require_row 1: no input row matched all conditions`。省略第一行时，两份输入连完整报告都一样。
+
+* 在可选的 `jsonl.read` 后、行筛选前声明。`jsonl.require_row(.stage == "check", .tool == $tool)` 要求**同一行**满足全部条件。完整写法为 `seen = jsonl.require_row(rows, .stage == "check", .tool == $tool)`。检查本身保留所有行。若写多条，每条都要满足，可以分别由[不同文件](#多份文件合计一次)里的行满足，也可以共用同一行。
+* 每条声明内，同一字段只能在左侧出现一次。`==` 比较解码后的文本或精确整数。整数还可用 `>` 和 `>=`。例如 `jsonl.require_row(.id == .expected, .units > 1)` 要求某一行的两个整数编号相等且用量大于 1。所有行都须提供这些字段各一次，类型正确，找到匹配后也一样。转发大整数时遵守[两端的读写约定](#读回宿主转发的大整数)。需要[精确匹配编号](#精确匹配整数)时用 `==`。
+* `check`、`mica_check` 和汇总报告的 `require_rows` 按声明顺序列出条件，第一条编号为 1。各条内的 `equals`、`equals_int`、`at_least`、`above` 和 `compare_int` 分别按字段名排序。Rust 宿主核对 `MatchConditions.require_rows`。缺少匹配时不会交付汇总、计数或选列结果，也不会创建依赖该次扫描的等待任务。只用于检查的字段不会自动出现在 `select` 输出中。
+
+只查某个键的未筛选合计时，已有的 `sum_value` 就能区分合计为零和没有这个键。要求一条记录存在，仍可能漏掉其他记录。若还要限制每个路径只出现一次，配合[唯一标识](#声明唯一标识)。需要逐字节确认整份输入时，[核对宿主批准的输入](#核对宿主批准的输入)。
+
+### 交付前检查整数范围
+
+宿主用无符号 32 位整数保存毫秒数。两条各耗时 2,147,483,648 毫秒的记录都能存下，合计却会在 JavaScript 的 `Uint32Array` 中变成 0。宿主若只能接收这种整数，可以要求 Mica 在发现越界时停止交付。
+
+```sh
+./target/release/mica run --top-only -e 'jsonl.require_range(.duration_ms, 0, 4294967295)
+jsonl.equals(.status, "failed")
+jsonl.sum_by(.signature, .duration_ms, 1)
+jsonl.require_range(.sum, 0, 4294967295)' < examples/ci.jsonl
+```
+
+[样例](examples/ci.jsonl)返回 `[{"key":"db-unavailable","sum":2100}]`。两处约束分别保护原始数据和交给宿主的合计。
+
+* **分组前**，在行筛选前对整份输入逐行检查。即使是成功的测试，也必须有且仅有一个合法的 `duration_ms`。只用于检查的字段不会自动加入 `select`。先写 `jsonl.at_least` 会筛掉较小的值，不能代替检查。
+* **逐组检查**时，用 `sum_by`、`sum_value` 或 `group_by` 产生的 `.sum`。在组门槛前声明。读完所有文件、算完冲销后，逐组检查最终合计，包括会被门槛和名额排除的组。指定键时只计算该键。没有组时不会凭空检查一个零值。要确认某行确实存在，可用 [`require_row`](#要求输入中有指定记录)。
+* **两端都包含**。行值和分组合计的上下界是有符号 64 位整数，可传参。分组前还可[引用同一行的整数列](#用同一行的列限定范围)。下界不能大于上界，同一阶段每个字段只能声明一次。完整写法如 `valid = jsonl.require_range(rows, .duration_ms, 0, $max)` 和 `checked = jsonl.require_range(totals, .sum, 0, $max)`。越界时不输出部分结果，也不创建依赖该次扫描的等待任务。
+* **宿主核准**。计划和报告按声明顺序列出 `require_ranges` 中的 `field`、`min`、`max`，分组合计的上下界单列为 `require_sum`。Rust 分别核对 `MatchConditions.require_ranges` 和 `ReportSpec.require_sum`。要限制[整份名单](#检查整份名单的总量)，在组筛选后使用 `top`，核对 `require_top`。没有声明时 JSON 省略相应字段。
+
+只接收 JavaScript 安全整数时，范围为 `-9007199254740991` 到 `9007199254740991`。能接收更大的值时，可用 [`--quote-wide-ints` 和 `BigInt`](#跨语言交付大整数) 保留精确结果。范围检查无法恢复之前已舍入的数据。
+
+### 核对连续编号
+
+账本规定一个区间内每个编号对应一条记录。[工具日志](examples/usage.jsonl)中 `build` 的净用量是 `6 + 4 - 2 = 8`。重复交付 `+4` 又漏掉 `-2`，行数仍然是 8，合计却变成 14，足以触发门槛为 9 的复核。若来源另有连续编号和独立核准的起止值，可要求每个编号恰好出现一次。
+
+```sh
+./target/release/mica run --top-only --arg lo=9007199254740992 --arg hi=9007199254740994 \
+  -e 'jsonl.read("quote_wide")
+jsonl.require_range(.offset, $lo, $hi, "complete")
+jsonl.sum_by(.tool, .units, all)
+jsonl.at_least(.sum, 9)' <<'DATA'
+{"offset":"9007199254740994","tool":"build","units":-2}
+{"offset":"9007199254740992","tool":"build","units":6}
+{"offset":"9007199254740993","tool":"build","units":4}
+DATA
+```
+
+输出 `[]`。删掉第一行数据或把它替换为最后一行，检查报错并停止交付。
+
+* 在筛行前声明。上下界只能是整数或整数参数，两端都包含，最多 500,000 个值。可以乱序。[`--parts`](#多份文件合计一次) 覆盖整个清单，各文件不必分别齐全。完整写法为 `checked = jsonl.require_range(rows, .offset, $lo, $hi, "complete")`。
+* 计划和报告的 `require_ranges` 对应项增加 `"complete":true`。Rust 核对 `InputRange.complete`。普通范围为 `false`，JSON 省略这个标记。若上游会筛行，[`--preserve-matches`](#防止上游筛掉下游需要的行) 要求把完整性检查放到上游筛选前。
+* 从原始来源取得编号和预期区间。对收到的数据重新编号，或用已收到的首末值推断边界，无法发现已经漏掉的记录。允许跳号时用 [`require_unique`](#声明唯一标识) 检查重复。只能拿到各段报告时，另行[核对各段的编号范围](#核对分段编号)。
+
+### 用同一行的列限定范围
+
+每次构建的发布窗口不同。假设宿主只接受窗口内的发布记录，起止时刻都包含在内。JavaScript 用 `Number` 比较下例的起点与早 1 纳秒的时刻，会得到相等。用 [`"quote_wide"`](#读回宿主转发的大整数) 保留整数，先核对每条记录，再只交出需要的列。
+
+```sh
+printf '%s\n' '{"build":42,"at":"1700000000000000001","start":"1700000000000000001","end":"1700000000000000010"}' |
+  ./target/release/mica run -e 'jsonl.read("quote_wide")
+jsonl.require_range(.at, .start, .end)
+jsonl.select(.build:int, .at:int, "quote_wide")'
+```
+
+结果为 `{"build":42,"at":"1700000000000000001"}`。只把 `at` 减 1，命令失败，错误指向第 1 行的 `.start exceeds .at`，不会交付任何行。需要只跳过窗口外的记录时，不能用这个检查。
+
+* 同一行满足 `start ≤ at ≤ end` 才能交付。上下界可各自使用常量、整数参数或另一列。列名在编译时固定，不能引用被检查列本身。上下界引用同一列时要求两列相等。即便行会被筛掉，相关字段也要各有一个合法整数。分组后的 `.sum` 仍只接受常量或参数。
+* `check`、`mica_check` 和完整报告在 `require_ranges` 中列出 `{"field":"at","min":{"field":"start"},"max":{"field":"end"}}`。整数界限的 JSON 格式不变。Rust 宿主升级时，`InputRange.bounds.min` 和 `max` 要分别匹配 `InputBound::Integer` 或 `InputBound::Field`。核准上下界各自的列名和方向。
+* 如果上游会删行，使用 [`--preserve-matches`](#防止上游筛掉下游需要的行) 时，上游须在筛选前核对下游用作界限的同一列。另一个整数列即使在样例中取值相同，也不能代替它。
+
+### 精确匹配整数
+
+11 月哪个工具用量最多？按 `202611` 设置账期下界，12 月的退款也会算进来。这样 `build` 只剩 4，`lint` 以 9 排第一。按账期精确匹配，`build` 在 11 月的 12 个单位就能完整保留。
+
+```sh
+printf '%s\n' '{"cycle":202611,"tool":"build","units":12}' \
+  '{"cycle":202612,"tool":"build","units":-8}' \
+  '{"cycle":202611,"tool":"lint","units":9}' |
+  ./target/release/mica run --top-only --arg period=202611 \
+  -e 'jsonl.equals(.cycle, $period: int)
+jsonl.sum_by(.tool, .units, 1)'
+```
+
+结果为 `[{"key":"build","sum":12}]`。账期固定时直接写 `jsonl.equals(.cycle, 202611)`。像 `"007"` 这样的文本编码要保留引号。整数 7 和文本 `"7"` 要求不同的列类型，Mica 逐行检查。
+
+* 在 `jsonl.equals` 和 `==` 中，单写 `$name` 仍表示文本。每处整数相等比较都写 `$name: int`，宿主只需用十进制文本传一次值。编译时确定类型，改动 `--fields` 或传入全是数字的文本都不会切换比较方式。其他标量位置保留原有类型要求，显式写出的 `: int` 或 `: text` 必须与之一致。
+* 统计某次构建的失败次数前，先[确认这次构建有指定记录](#要求输入中有指定记录)，再用同一个编号筛行。下方接收脚本要求发送端使用 [`--quote-wide-ints`](#读回宿主转发的大整数)。传 `--arg id=9007199254740992` 时，如果只有下一次构建 `9007199254740993` 的记录，扫描会报错。若中途先转成 JavaScript `Number`，两个编号就可能无法区分。记录存在只说明收到了数据，允许发布的状态仍由宿主核准。
+
+```text
+jsonl.read("quote_wide")
+jsonl.require_row(.signature == "publish", .build_id == $id: int)
+jsonl.equals(.build_id, $id: int)
+jsonl.equals(.status, "failed")
+jsonl.count_value(.signature, "publish")
+```
+
+* `count_if(.attempt == 1)` 只数首次尝试，合计仍包括所有命中的尝试。若两项都只看首次尝试，在分组前写 `jsonl.equals(.attempt, 1)`。
+* 即使大整数以字符串传输，计划和完整报告也将 `equals_int` 与 `equals` 分开。Rust 宿主按使用位置检查 `MatchConditions.equals_int`、`RowRequirement.equals_int` 和 `CountIf::EqualsInt`。
+
+### 哪些组达到复核门槛？
+
+需要复核合计至少 5 KiB 的每种文件，但第一轮只有一个名额。先按扩展名求和，再对合计设置下界。
+
+```text
+jsonl.sum_by(.extension, .bytes, 1)
+jsonl.at_least(.sum, 5120)
+```
+
+在[构建清单](examples/files.jsonl)上，`map` 占 8,192 字节，两个 `js` 文件共 6,144 字节。若先按单个文件的大小筛选，就会漏掉 `js`。保留完整报告，宿主便能看出还差一个名额。
+
+```json
+{"rows":6,"matched":6,"groups":2,"top":[{"key":"map","sum":8192}],"sum_by":"extension","value":"bytes","min_total":5120,"input_bytes":303}
+```
+
+把 `app.js` 从 4,096 改成 2,048 字节，第一名不变，`groups` 变成 1。这时一个名额就够了。
+
+* 分组后，同一指标可以[同时检查统一门槛和各组基准](#同一指标同时检查统一门槛和各组基准)。`at_least` 包含等号，[`above` 要求严格超过](#只复核严格超过基准的组)。单独求和后能比较 `.sum`，单独计数后能比较 `.count`，还可以[限定该组占总量的份额](#一组占总量的多少)。这两列来自上一步，无需在 `--fields` 中声明。次数和合计的下界是有符号 64 位整数。平均值也可用[分数门槛](#用上次的平均值作门槛)。按明细计数时，条件必须允许在 500,000 行以内达标。[合并分段汇总](#合并分段汇总)时，次数来自每行携带的观测数。
+* `matched` 统计通过行筛选和指定键条件的记录，`groups` 统计最终达标的所有组，再按名额截取 `top`。Rust 的 `Program::counts` 一次扫描就能取得这两个计数。它和 `matched` 都按完整报告核对 8 KiB 上限，计入转义和大整数引号，无需保留输出缓冲区。只取 `--top-only` 无法判断还剩多少组。
+* 所有分组都要先通过数量和最终总和检查。单独计数或求和时，计划与报告用 `min_total` 保留组下界，行门槛仍记在 `at_least`。未设置组下界时省略 `min_total`。
+
+在[工具日志](examples/usage.jsonl)里，`test` 有三笔用量 0、5、−5。[净用量复核](examples/net-review.mica)在求和之后执行 `paid = jsonl.at_least(totals, .sum, 1)`，再等待回复。净额为零时 `matched` 是 3，`groups` 是 0，任务直接完成。把 −5 改成 −4 后，净额达到 1，任务才会等待。
+
+### 按组筛选上限
+
+缓存还能放 8 KiB。要选总字节数最大、又能完整装下的一类文件，先算各类总量，排除超限组，再取第一名。
+
+```sh
+./target/release/mica run --top-only -e '
+jsonl.sum_by(.extension, .bytes, 1)
+jsonl.at_most(.sum, 8192)' < examples/files-grown.jsonl
+```
+
+结果是 `[{"key":"map","sum":8192}]`。把 `map` 增大 1 字节，或将 `at_most`（≤）改成 `below`（<），结果就变成 `css` 的 1,984 字节。只取总量第一名，两次都会拿到装不下的 `js`。若要求任意一组超限都停止交付，用 `jsonl.require_range(.sum, 0, 8192)`，放在所有组筛选之前。
+
+也可以在失败率达标的线路里选调用最多的一条。即使分子和分母都能精确传输，宿主先用双精度除法求商仍会把这两条线路判成相等。
+
+```sh
+./target/release/mica run --top-only -e '
+jsonl.require_range(.failed, 0, .calls)
+jsonl.group_by(.route, totals(.failed, .calls), .count, 1)
+jsonl.at_most(.mean, ratio($loss, $calls))' --arg loss=20000000 --arg calls=2000000001 <<'DATA'
+{"route":"a","failed":20000001,"calls":2000000101}
+{"route":"z","failed":20000000,"calls":2000000001}
+DATA
+```
+
+`z` 正好达标。`a` 的调用更多，交叉相乘却比上限多 1。用 `below` 时，两条都不合格，`groups` 为 0，`top` 为空，带等待的任务直接完成。若目标是[失败率最低](#按最低值排名)，用 `asc(.mean)` 排名。
+
+* 每个已计算的 `.count`、`.sum`、`.mean` 可设一个统一上限，可与下界并用。接受有符号 64 位整数或参数，平均值也接受 `ratio`。`count_if` 不能作均值分母。[组占总体的份额也可设上限](#按份额上限选择灰度组)。原始指标还可以[为每组单独设定上限](#每组有自己的上限)。[分段汇总](#合并分段汇总)时只在合并后设上限，以免提前漏掉有退款的组。
+* 用 `check`、`mica_check` 或完整报告核对 `max_count`、`max_sum`、`max_mean`。例如 `"max_sum":8192` 包含等号，`"max_sum":{"below":8192}` 不含等号。脚本自动使用 [`quote_wide`](#跨语言交付大整数)。Rust 用 `ReportSpec` 的三个同名字段读取 `GroupUpperBound::AtMost` 或 `Below`。以前用结构体字面量构造它的调用方需补上三个 `None`。
+
+### 按多个字段分组
+
+同一阶段内，哪些工具至少出现了两次？在[工具日志](examples/usage.jsonl)里，`build` 和 `test` 各有一条调整记录。按阶段和工具一起分组，调整记录就会单列。
+
+```sh
+./target/release/mica run --top-only -e 'jsonl.count_by([.stage, .tool], all)
+jsonl.at_least(.count, 2)' < examples/usage.jsonl
+```
+
+```json
+[{"key":["check","test"],"count":2},{"key":["compile","build"],"count":2}]
+```
+
+如果要按工具核算跨阶段的净额，就只按 `.tool` 分组，否则调整无法抵扣原来的用量。如果配额按项目和工具共同分配，可用 `jsonl.sum_by([.project, .tool], .units, all)`。两本账的各项目总额和各工具总额可能完全相同，超额的组合却不同。
+
+* `count_by`、`sum_by` 和 `group_by` 都接受至少两个互不重复的字段组成的列表。各项可分别声明为文本或[整数](#按整数键分组)。同分时依次按各项升序排列，文本按 UTF-8 字节，整数按数值。
+* 计划和报告中的分组字段名，以及每项的 `key`，都按脚本顺序给出 JSON 数组。宿主应逐项核对。用逗号拼接会混淆 `["a,b","c"]` 和 `["a","b,c"]`。见 [JavaScript 查表](#在-javascript-中查找组合键)。单个文本字段仍写 `.tool`，在 JSON 中仍是字符串。
+* 只查一个已知组合时，先对每个字段用 `jsonl.equals` 筛选，再分组。`count_value` 和 `sum_value` 仍只接收单个文本键。
+
+### 按整数键分组
+
+两个账户分别用了 6 和 4 个单位，按账户和工具核算，谁达到 9 个单位的复核门槛？如果先把原始 JSON 交给 JavaScript 的 `JSON.parse`，再把账户号转成字符串，两个相邻的大整数会变成同一个账户，合计 10，触发一次错误复核。
+
+```sh
+printf '%s\n' '{"account":9007199254740992,"tool":"build","units":6}' \
+  '{"account":9007199254740993,"tool":"build","units":4}' |
+  ./target/release/mica --quote-wide-ints run -e 'jsonl.sum_by([.account: int, .tool], .units, all)
+jsonl.at_least(.sum, 9)'
+```
+
+结果中 `matched` 为 2，`groups` 为 0，`top` 为空。去掉最后一行门槛，就能看到两个不同的账户。Mica 从原始输入逐个读取有符号 64 位整数。宿主若要先解析再转发，双方须约好[大整数的读写方式](#读回宿主转发的大整数)。已经舍入的编号无法恢复。
+
+* **核对类型。** `.build: int` 按整数分组。`jsonl.count_by(.build: int, 1)` 遇到次数相同的构建号 2 和 10，会选 2。文本标签用 `.build` 或 `.build: text`，此时 `"10"` 排在 `"2"` 前，`"02"` 和 `"2"` 分属两组。字段声明只用于检查，不会改变脚本中的类型。
+* **核对交付。** 键中只要有整数，计划和报告就按顺序给出每一项的字段和类型。上例的 `sum_by` 为 `[{"field":"account","kind":"int"},{"field":"tool","kind":"text"}]`。单个整数键用一个对象。Rust 宿主同时核对 `ReportSpec.group_by` 和 `group_types`，选列交接时用 [`check --from-select`](#检查两段脚本之间的交接)。
+* **按位置读取。** `--quote-wide-ints` 也保护键中的大整数。上例去掉门槛后，JavaScript 用 [`micaInt(key[0])`](#跨语言交付大整数) 读取账户号，保留 `key[1]` 的文本。`--top-only` 省略字段类型，仅在已经知道键的结构时使用。用 `jsonl.equals(.build, 2)` 可以只查指定整数，再用 `jsonl.count_by(.build: int, 1)` 统计。
+
+### 保留末位并列组
+
+复核文件数最多的扩展名时，[构建清单](examples/files.jsonl)中的 `css` 和 `js` 各有两个文件。只有一个名额时写 `1`，按键名选出 `css`。需要复核所有并列第一的扩展名时写 `with_ties(1)`。
+
+```sh
+./target/release/mica run --top-only -e 'jsonl.count_by(.extension, with_ties(1))' < examples/files.jsonl
+```
+
+```json
+[{"key":"css","count":2},{"key":"js","count":2}]
+```
+
+`count_by`、`sum_by` 和 `group_by` 都可用 `with_ties(k)`。先筛选达标组，再取前 K 个位置，保留与第 K 组排名指标相同的所有组。若前两组并列第一，`with_ties(2)` 只返回这两组。达标组不足 K 时全部返回。
+
+* 只按合计排名时，同额就并列。用 [`[.sum, .count]`](#按两项排序) 时，合计和次数都相同才并列。用 [`separate`](#分别按次数和合计排名) 或 [`changes`](#同时找出增加和减少最多的组) 时，每份名单分别确定末位。并列组按键升序交付。
+* K 是 1–20 的整数，也可写 `with_ties($k)`。宿主需要允许结果超过 K 组，提交前核对 `check` 或 `mica_check` 的 `"limit":{"with_ties":1}`，完整报告也会保留该项。绑定 `$k` 只能改数字。名额固定时，用普通数字让键名决定同分组的去留，或[遇到跨名额并列时停止](#固定名额遇到并列时停止)。
+* `groups` 仍是截取前的达标组数。整个摘要超过 8 KiB 时停止交付，即使用了 `--top-only` 也不会只交一部分。需要所有达标组时用 `all`。
+
+### 固定名额遇到并列时停止
+
+宿主只有一个复核名额，要求净用量最高的工具单独领先。用 `reject_split_ties(1)` 让 Mica 在交付或等待前确认第一名和第二名的分数不同。
+
+```sh
+./target/release/mica run --top-only -e 'jsonl.sum_by(.tool, .units, reject_split_ties(1))' < examples/usage.jsonl
+```
+
+[日志](examples/usage.jsonl)中 `lint` 以 9 比 8 领先，返回 `[{"key":"lint","sum":9}]`。把 `test` 的 0 改为 9 后，它与 `lint` 同为 9。这时普通数字名额 `1` 的完整报告与原来逐字节相同。新规则报错 `reject_split_ties(1): limit splits a tie on .sum`，不交付名单。
+
+| 宿主允许的处理 | 名额写法 | 上例同分时的结果 |
+| --- | --- | --- |
+| 同分按键名选 | `1` | `lint` |
+| 并列者都复核 | `with_ties(1)` | `lint` 和 `test` |
+| 名额固定，禁止拆开并列组 | `reject_split_ties(1)` | 停下，等宿主决定 |
+
+* `count_by`、`sum_by` 和 `group_by` 都接受 `reject_split_ties($k)`，K 是 1–20 的整数。合并所有输入、应用组门槛后，只有第 K 和第 K+1 名分数相等才报错。名额内的并列照常交付，达标组不足 K 个时全部交付。零组达标仍然正常完成。
+* 按两项排名时两项都相等才算并列。[平均值](#按平均值排名)和[占比](#按命中占比排名)按精确分数比较。用 `separate` 或 `changes` 时两份名单各有 K 个名额，任一份拆开并列组就停止整份报告。两份名单合起来可能超过 K 个对象。
+* 用 `check` 或 `mica_check` 核对 `"limit":{"reject_split_ties":1}`。Rust 对照 `GroupLimit::RejectSplitTies(1)`。`run`、`counts` 和 `matched` 遇到跨名额并列都会失败。用 `err.downcast_ref::<mica::SplitTie>()` 读取名额和排序字段。
+* 报错时，未用 `--session` 的单次 `run` 的标准输出为空，`submit` 不创建新任务，`batch` 逐项返回错误。宿主应保留待决状态，不能把错误当作无人达标。调整名额或新增排序条件前要重新核准规则。
+
+### 交付所有达标组
+
+如果宿主要逐一复核净用量为正的工具，用 `all` 替代数字名额。先把退款算入净额，再筛选达标组。
+
+```sh
+./target/release/mica run --top-only -e 'jsonl.sum_by(.tool, .units, all)
+jsonl.at_least(.sum, 1)' < examples/usage.jsonl
+```
+
+```json
+[{"key":"lint","sum":9},{"key":"build","sum":8},{"key":"format, lint","sum":2}]
+```
+
+只取前两名会遗漏最后一个工具 `format, lint`。只取前 20 名也可能遇到第 21 组。`count_by`、`sum_by` 和 `group_by` 的名额位置都接受不带引号的 `all`。排序和同分规则不变。名额参数 `$k` 仍只接受 1–20 的整数，宿主需单独核准交付完整名单。
+
+* 用 `check` 或 `mica_check` 查看 `"limit":"all"`。完整摘要也带有这一项。单份名单的长度等于 `groups`。[增减排名](#同时找出增加和减少最多的组)的两份名单长度之和等于 `groups`。空榜时任务跳过等待，除非[总体均值有变化](#对照全部合格组)。空输入仍然报错。
+* 仍然最多统计 2,048 个不同的键。摘要超过 8 KiB 时，`run` 不输出任何名单，即使用了 `--top-only`。持久化按[脚本声明的输出格式](#重启后保留大整数)计算摘要大小，默认使用普通 JSON 数字。超限的任务不会保存或进入等待。只在读取时给大整数加引号会增加传输字节。批量提交逐项检查回执。
+* 列全只覆盖收到的输入中通过行条件和组门槛的组。上游少发了记录仍需另行核对。只查一个已知键时，直接用 `count_value` 或 `sum_value`。只需达标组数时，取第一名并读 `groups` 即可。
+
+### 同一组的次数和合计
+
+复核至少有两笔记录且净用量至少为 8 的工具，先交净用量最高的一组。[工具日志](examples/usage.jsonl)中 `lint` 有一笔 9，`build` 有三笔 6、4、−2。分别取次数和净额的第一名再求交集，会漏掉 `build`。
+
+```text
+jsonl.group_by(.tool, .units, .sum, 1)
+jsonl.at_least(.count, 2)
+jsonl.at_least(.sum, 8)
+```
+
+```json
+{"rows":8,"matched":8,"groups":1,"top":[{"key":"build","count":3,"sum":8}],"group_by":"tool","value":"units","rank_by":"sum","min_count":2,"min_sum":8,"input_bytes":490}
+```
+
+* `jsonl.group_by(stream, .key, .value, .sum, k)` 一次读取，为每个键记录匹配行数和整数合计。零和负数也各算一行。若只统计正用量，在分组前加 `jsonl.at_least(.units, 1)`，这样合计也会排除冲销。
+* 下界和[上限](#按组筛选上限)都可省略，顺序任意。先核对每组最终合计的范围，再保留满足全部条件的组。单项排名可用 `.sum`、`.count` 或 [`.mean`](#按平均值排名)，默认降序，可[按最低值排名](#按最低值排名)，同分按键名升序。也可以[按超出门槛的差额排名](#按超出门槛的差额排名)或[按增长率排名](#按增长率排名)。取前 1–20 组、用 `with_ties(k)` 保留并列组、用 `reject_split_ties(k)` 在并列跨过名额时停止或用 `all` 列全。`groups` 包含达标但没有上榜的组。
+* 用 `--arg records=2 --arg floor=8` 检查[等待复核的脚本](examples/repeat-review.mica)。把 `build` 的 −2 改为 −3，`groups` 降至 0，任务直接完成。需要把大整数交给 JavaScript 时，`--quote-wide-ints` 也保护 `min_sum` 和 `top` 中的合计。
+
+### 按平均值排名
+
+在[工具日志](examples/usage.jsonl)中，`check` 的总耗时最长，4 次合计 282 毫秒。要排查单次耗时，找至少执行两次、平均耗时达到 80 毫秒的阶段，先看平均值最高的那一个。
+
+```sh
+./target/release/mica run --top-only -e 'jsonl.group_by(.stage, .duration_ms, .mean, 1)
+jsonl.at_least(.count, 2)
+jsonl.at_least(.mean, 80)' < examples/usage.jsonl
+```
+
+```json
+[{"key":"compile","count":2,"sum":200}]
+```
+
+`compile` 平均 100 毫秒，`check` 只有 70.5 毫秒。在[更新后的构建清单](examples/files-grown.jsonl)中，用 `jsonl.group_by(.extension, .bytes, .mean, 1)` 找到平均文件最大的 `map`。总字节数最高的是 `js`。
+
+* 读取明细时，`.mean` 使用组内所有匹配行的合计和行数。跨文件时先合并这两项。要限制参与平均的行，在分组前筛选。`count_if` 只改变分母，还可能使分母为零，因此编译时禁止与平均值排名或门槛合用。已有分段结果时可[合并合计和次数](#合并分段汇总)。
+* Mica 用整数交叉相乘比较分数，不做除法。`with_ties(1)` 会保留平均值相同的所有第一名。要在平均值相同时优先看次数多的组，用 `[.mean, .count]`。两项排名可以任选两个不同的指标。`separate` 仍分别按次数和合计排名。
+* `jsonl.at_least(.mean, 80)` 要求 `sum >= 80 × count`，下界可以是有符号 64 位整数参数。用 `check`、`mica_check` 或完整报告核对 `"rank_by":"mean"` 和 `"min_mean":80`。Rust 的 `Metric::CountAndSum` 提供 `rank_by` 和 `min_mean`，单项平均值排名为 `GroupOrder::One(GroupField::Mean)`。
+* 每项保留 `sum` 和 `count`。即使这两个整数都能精确传给 JavaScript，除法仍可能把不同的均值算成并列。直接采用核准的排名。另需复核时，用 `--quote-wide-ints` 保留大整数，用 `BigInt` 做交叉乘法，只在显示时舍入。
+
+### 用上次的平均值作门槛
+
+上次复核采用的基准是 4 次共 282 毫秒。本次希望找出平均耗时至少达到这个基准的阶段，再从中挑出调用最多的一个。直接传入合计和次数。
+
+```sh
+./target/release/mica run --top-only -e 'jsonl.group_by(.stage, .duration_ms, .count, 1)
+jsonl.at_least(.mean, ratio($old_sum, $old_count))' \
+  --arg old_sum=282 --arg old_count=4 < examples/usage.jsonl
+```
+
+[日志](examples/usage.jsonl)中的 `check` 刚好达到基准，以 4 次入选。把参数改为 `old_sum=283`，`check` 不再达标，返回 2 次共 200 毫秒的 `compile`。先按次数选出第一名再交给宿主过滤，就会漏掉它。
+
+* `ratio(282, 4)` 表示精确的 282/4。Mica 比较 `sum × 4 >= 282 × count`，读完所有文件后再筛组。分子是有符号 64 位整数，分母是 1 至 4,294,967,295 的整数。两项可以分别绑定。这里所有组共用一个门槛。小数 1.5 可写成 `ratio(3, 2)`。
+* 从旧结果取基准时，核对单位、筛选条件和分组键，取**同一组**的 `sum` 与 `count`。需要整组均值时，带 `count_if` 的次数不能用作分母。名单中找不到所需组时先查清原因。用 [`--quote-wide-ints`](#跨语言交付大整数) 保留大整数，按原始十进制文本传参，避免先用浮点数相除或相乘。
+* `check`、`mica_check` 和完整报告原样保留 `"min_mean":{"numerator":282,"denominator":4}`，宿主可逐项核准。`at_least` 的整数下界仍为 `"min_mean":80` 这样的单个数字。
+
+### 只复核严格超过基准的组
+
+平均耗时刚好等于上次的 282/4 毫秒时不用复核。一个名额应留给超过基准且调用次数最多的阶段。
+
+```sh
+./target/release/mica run --top-only -e 'jsonl.group_by(.stage, .duration_ms, .count, 1)
+jsonl.above(.mean, ratio($sum, $count))' \
+  --arg sum=282 --arg count=4 < examples/usage.jsonl
+```
+
+结果为 `[{"key":"compile","count":2,"sum":200}]`。`check` 的 4 次调用刚好合计 282。用 `at_least` 先取一名再在宿主排除等值项，就看不到 `compile` 了。`above` 在读完所有文件后比较 `sum × 4 > 282 × count`，然后排名。没有达标组时，带等待的报告直接完成。
+
+* 分组前，`jsonl.above` 可[逐行比较整数](#每次调用都有自己的时限)。分组后，它比较 `.count`、`.sum` 或 `.mean`。完整写法如 `over = jsonl.above(totals, .sum, $quota)`。可对不同指标分别用 `at_least` 和 `above`。使用 `count_if` 时仍不能比较均值。
+* [构建清单](examples/files.jsonl)中，`jsonl.group_by(.extension, indicator(.bytes >= 4096), .count, 1)` 后接 `jsonl.above(.mean, ratio(1, 2))`，只留下大文件占比超过一半的 `map`。`js` 刚好一半。占比不能超过 1，要求严格超过 1 会在读取前报错。
+* 核准计划和报告时同时检查比较方式与原值。上例的耗时门槛为 `"min_mean":{"above":{"numerator":282,"denominator":4}}`。次数或合计要求严格超过 8 时，在 `min_count`、`min_sum` 或 `min_total` 下显示 `{"above":8}`。跨语言时[保留大整数](#跨语言交付大整数)，传原门槛，避免先用浮点数相除或加一。
+* Rust 的 `ReportSpec.min_total`、`Metric` 中的 `min_count` 和 `min_sum` 现在是 `Option<GroupBound<i64>>`，`min_mean` 是 `Option<GroupBound<MeanBound>>`。核对 `GroupBound::AtLeast` 或 `GroupBound::Above` 后，用 `MeanBound::parts()` 取得分子和分母。
+
+### 每组有自己的门槛
+
+只有一个名额，要在超出各自配额的工具中复核净用量最高的那个。`lint` 用了 9，刚好用完。`build` 两笔扣款和一笔退款合计 8，超过配额 7。先选用量第一名再查配额会漏掉 `build`。逐行比较也发现不了它，每笔扣款都小于 7。
+
+```sh
+./target/release/mica run --top-only -e 'jsonl.sum_by(.tool, .units, 1)
+jsonl.above(.sum, per_group(.budget))' <<'DATA'
+{"tool":"build","units":6,"budget":7}
+{"tool":"lint","units":9,"budget":9}
+{"tool":"build","units":4,"budget":7}
+{"tool":"build","units":-2,"budget":7}
+DATA
+```
+
+输出 `[{"key":"build","sum":8,"thresholds":{"sum":7}}]`。Mica 先读完明细并算入退款，再逐组比较，最后按净用量排名。完整报告的 `matched` 为 4，`groups` 为 1。将 `above` 改成 `at_least` 就会选出 `lint`。
+
+* **输入约定**　宿主按完整分组键和账期附上独立核准的门槛。每行都须提供一次整数列，包括未命中的行。同一组的所有匹配行必须使用同一个门槛，即使来自不同文件、没有通过另一项组筛选或排在名单之外。把最后一行的预算改为 8 会报错，整份报告停止交付。不要把预算列加进分组键，否则同一工具会拆成两个组。
+* **均值和占比**　上次的合计和次数因组而异时，用 `jsonl.above(.mean, per_group(ratio(.old_sum, .old_count)))`。保留两列原值，按精确分数比较。分母可以是另一列、整数或参数，范围为 1 到 4,294,967,295。每组的分子、分母都必须分别一致。`indicator` 的占比以 0 到 1 表示。每组的百分数放在 `.target` 列时，用 `per_group(ratio(.target, 100))`。
+* **核准与交付**　`.count`、`.sum`、`.mean` 各可设一个统一下界、一个统一上限和一个分组基准。`check`、`mica_check` 和完整报告在 `per_group` 里列出指标、比较方式、列名和可选分母。Rust 核对 `ReportSpec.per_group`，无此条件时用 `&[]`。上榜项的 `thresholds` 保留实际门槛，计入 8 KiB 上限。带 `await` 的脚本只在有达标组时等待。
+* **转发**　[保留大整数](#重启后保留大整数)，包括输入中的门槛和基准合计。列值一致无法证明配额来源正确，也无法恢复已被舍入的输入。可合读明细时用 `--parts`。若已保存完整分段报告，可在[合并时按原始键对照基准](#合并后按原始键对照基准)。若宿主转发的是 JSONL，可自行核准并逐行补列，再用 `totals` 合并。宿主已有函数能在全部候选中精确比较时，直接调用即可。
+
+### 每组有自己的上限
+
+要从预算内的工具中选择净用量最大的一个，把[上一例](#每组有自己的门槛)最后一行换成 `jsonl.at_most(.sum, per_group(.budget))`。把 `build` 的三笔预算都改成 8，`lint` 的预算改成 7，`lint` 的 9 超限，`build` 在退款后刚好合格。用 `below` 要求还有余额，此时两组都不合格。
+
+同样的方法可以在平均耗时没有增加的线路中选择**本期调用最多**的一条。下面用纳秒合计和调用次数表示两期耗时。每条线路在本期有一条汇总记录。
+
+```sh
+./target/release/mica run --top-only -e '
+jsonl.group_by(.route, totals(.ns, .calls), .count, 1)
+jsonl.at_most(.mean, per_group(ratio(.old_ns, .old_calls)))' <<'DATA'
+{"route":"a","ns":109951162777601,"calls":100,"old_ns":111050674405377,"old_calls":101}
+{"route":"z","ns":98956046544841,"calls":90,"old_ns":98956046544841,"old_calls":90}
+{"route":"g","ns":87960930222080,"calls":80,"old_ns":142936511611010,"old_calls":130}
+DATA
+```
+
+`z` 的平均值持平，以本期 90 次胜过 `g` 的 80 次。`a` 有 100 次，两边交叉相乘后本期多 1，实际变慢了。用双精度除法会误判成持平。改用 `below` 则只保留确实变快的 `g`。若两期都是明细，可以用 `jsonl.at_most(.mean, same_metric(.period == "old"))` [一次扫描比较两期](#一次扫描比较两期明细)。对调两期再用 `at_least` 会按上期调用量排名，选中 `g`。
+
+已有完整的上次构建报告时，可以让 Mica [核对指标和筛选条件](#核对两期指标和筛选条件)，再选出本次体积没有增长的最大一类文件。
+
+```sh
+prior=$(./target/release/mica run -e '
+jsonl.sum_by(.extension, .bytes, all)
+jsonl.report("quote_wide")' < examples/files.jsonl)
+./target/release/mica run --top-only --arg "prior=$prior" -e '
+jsonl.sum_by(.extension, .bytes, 1)
+jsonl.at_most(.sum, same_metric($prior))' < examples/files-grown.jsonl
+```
+
+得到 `[{"key":"map","sum":8192,"thresholds":{"sum":8192}}]`。上期没有记录的组会让交付停止。只有分段汇总时，在[合并后](#合并后按原始键对照基准)比较。
+
+* 每个指标最多用一个 `per_group` 或 `same_metric` 基准，可另设统一的上下限。按超额或增长率排名的指标要用分组下界。配对明细的普通行数相等，只有 `count_if` 等条件计数才可能减少。
+* 在 `check`、`mica_check` 和完整报告的 `per_group` 中检查 `bound`。上面两条脚本分别是 `{"at_most":"old_ns"}` 和 `{"at_most":"$prior"}`，严格上限用 `below`。同时核对分母或已批准的基准报告。上限自动启用 `quote_wide`。Rust 的 `GroupThreshold.bound` 改用 `ReferenceBound`，包含 `AtMost`、`Below`、`AtLeast` 和 `Above`。旧的分组下界写法只需将该字段的 `GroupBound` 换成 `ReferenceBound`。
+
+### 按剩余额度排名
+
+新任务要占 5 个单位，宿主准备分给能容纳它且剩余额度最多的工具。`test` 的净用量最低，但只剩 1 个单位。`lint` 用得最多，剩 4 个。先把退款算入[用量](examples/usage.jsonl)，再按各自的预算减去净用量排名。
+
+```sh
+budget=$(./target/release/mica run -e '
+jsonl.require_unique(.tool: text)
+jsonl.sum_by(.tool, .budget, all)
+jsonl.report("quote_wide")' <<'DATA'
+{"tool":"build","budget":14}
+{"tool":"lint","budget":13}
+{"tool":"format, lint","budget":5}
+{"tool":"test","budget":1}
+DATA
+)
+./target/release/mica run --top-only --arg "caps=$budget" --arg need=5 -e '
+jsonl.group_by(.tool, .units, headroom(.sum), 1)
+jsonl.at_most(.sum, per_group($caps))
+jsonl.at_least(.headroom, $need)' < examples/usage.jsonl
+```
+
+输出 `[{"key":"build","count":3,"sum":8,"thresholds":{"sum":14}}]`。`build` 还剩 6 个单位。把它的预算降为 11 后，没有工具容得下新任务，结果是 `[]`。此时把 `need` 改成 4 就会选中 `lint`。有等待步骤时，名单为空的任务直接完成。结果只表示这批数据下的余量，实际分配前仍由宿主确认额度并授权。
+
+同样的差额可以比较平均耗时的改善。下例的两条线路都比上期快了超过 1 毫秒。每个整数都能精确传给 JavaScript，但先用 `Number` 做两次除法再相减，会把 `z` 的改善算成恰好 1 毫秒。
+
+```sh
+./target/release/mica run --top-only -e '
+jsonl.group_by(.route, totals(.ns, .calls), headroom(.mean), reject_split_ties(1))
+jsonl.below(.mean, per_group(ratio(.old_ns, .old_calls)))
+jsonl.above(.headroom, 1000000)' <<'DATA'
+{"route":"a","ns":112150186033153,"calls":102,"old_ns":111050775405377,"old_calls":101}
+{"route":"z","ns":111050674405377,"calls":101,"old_ns":109951262777601,"old_calls":100}
+DATA
+```
+
+两条都超过 1,000,000 纳秒。`z` 多出 1/10,100 纳秒，`a` 多出 1/10,302 纳秒，`z` 排第一。若实际改善量相同，`reject_split_ties(1)` 会在交付前报错。
+
+* `headroom` 按分组上限减去本期值的差额降序排名。用 `at_most` 或 `below` 为同一项 `.count`、`.sum` 或 `.mean` 指定 [`per_group` 或 `same_metric` 基准](#每组有自己的上限)。只用统一上限时，按[最低值排名](#按最低值排名)即可。要找超支最多的组，用 [`excess`](#按超出门槛的差额排名)。
+* `.headroom` 可选，用 `at_least` 或 `above` 设置非负下界。次数和合计按原单位用整数，均值也可用 `ratio`。先算所有组的最终值，再比较上限和余量，最后判断并列与名额。`count_if` 不能用作均值分母。
+* 在 `check`、`mica_check` 和完整报告中核对 `rank_by`、`per_group` 和 `min_headroom`。原始上限保留在 `thresholds`，大整数自动使用 `quote_wide`。Rust 对应 `GroupOrder::Headroom`、`ReportSpec.min_headroom` 和 `SplitTie.by_headroom`。已有结构体字面量分别补 `None` 和 `false`。
+
+### 按完整键对照上期报告
+
+配额和[本期明细](examples/usage.jsonl)分开交付时，配额报告第一名是 `lint`，明细里第一个工具却是 `build`。按位置贴回配额会把复核名额给错工具。可以把整份小报告传一次，让 Mica 按键找回每组的配额。
+
+```sh
+budget=$(./target/release/mica run -e 'jsonl.require_unique(.tool:text)
+jsonl.sum_by(.tool, .budget, all)
+jsonl.report("quote_wide")' <<'DATA'
+{"tool":"build","budget":7}
+{"tool":"lint","budget":9}
+{"tool":"test","budget":0}
+{"tool":"format, lint","budget":2}
+DATA
+)
+./target/release/mica run --top-only --arg "budget=$budget" -e '
+jsonl.sum_by(.tool, .units, 1)
+jsonl.above(.sum, per_group($budget))' < examples/usage.jsonl
+```
+
+结果为 `[{"key":"build","sum":8,"thresholds":{"sum":7}}]`。配额表每个工具应有一行，所以先用 `require_unique` 防止重复累加。若按账号分组，两段都写 `.id:int`。保留原始字节或转发 `quote_wide` 值。JavaScript 的 `Number(key)` 会把 `9007199254740992` 和 `9007199254740993` 合成同一个键。
+
+* **基准**　用 `--arg` 或 MCP 的 `args` 传入完整 `summary`。`per_group($budget)` 也可写作 `per_group($budget: report)`。所有参数文本合计最多 4,096 个 UTF-8 字节。已保存的报告可[按回执绑定](#按回执绑定已保存的基准)。传入 `quote_wide`、`all`、单一排名的 `count_by`、`sum_by` 或 `group_by` 报告，须包含待比较的指标。基准可筛行，不能筛组、限单键或使用 `count_if`、`totals`。本期的条件计数不能与普通次数相比。过大的基准可沿用[逐行附列](#每组有自己的门槛)或宿主已有的精确函数。
+* **核对**　分组列名、顺序、类型和匹配后的整套键都要相同。在任何组筛选和排名之前，缺组、多组、重键或不完整报告都会停止交付。新增或退出的账号需先由宿主确定处理规则。宿主还要核准来源、时间段、筛选条件和单位。
+* **比较**　`jsonl.above(.mean, per_group($previous))` 用同一组上期的原始合计和次数作精确比较。`indicator` 必须使用相同条件。上期已经达到 100% 的组不会增长，其他组仍可入选。多个指标可以共用一份基准。
+* **交付**　使用报告基准时，输出自动保留 `quote_wide`。在 `check --pin`、`mica_check` 或 Rust 的 `ReportSpec.per_group` 里核对 `reference.groups` 和 `reference.sha256`。内联时摘要覆盖等号后实际传入的报告字节，空白也算在内。把它与独立核准的副本比对。完整结果保留基准摘要、组数、可选的来源回执和上榜项的实际门槛。Rust 构造列门槛时用 `reference: None`、`prior: None`。
+
+#### 转发基准时保留字段和原值
+
+把 `top` 中的每项保留为带字段名的对象。`[key, sum, count]` 和 `[key, count, sum]` 都可能通过次数合计检查，给出的平均值却不同。组合键本身仍可用数组。筛选条件里的 `0` 也要保留。例如[用量记录](examples/usage.jsonl)有 8 行，`.units > 0` 只留下 5 行，`build` 的合计从 8 变成 10。若丢了这个条件，本期的 9 就可能被漏过。`same_metric` 和 `per_group` 在绑定时拒绝位置数组形式的统计项，也拒绝没有行筛选却出现 `matched != rows` 的基准。出错时保留待决状态。
+
+仅对配额做一次 JavaScript `String(Number(sum))` 转换，就会换掉复核对象。下表按用量严格超过配额来决定。
+
+| 账号 | 用量 | 原配额 | 转换后的配额 | 按原值复核 | 按转换值复核 |
+| --- | ---: | ---: | ---: | --- | --- |
+| `9007199254740992` | 9007199254741001 | 9007199254741001 | 9007199254741000 | 否 | 是 |
+| `9007199254740993` | 9007199254741000 | 9007199254740999 | 9007199254741000 | 是 | 否 |
+
+两份基准的格式都正确。转发前，宿主先保存独立核准的参数原文摘要。接收端核对 `per_group` 中对应指标的 `reference.sha256` 和整份计划，通过后再[按核准的程序摘要执行](#运行宿主核准的程序)。若等到转换后才首次核准，已经无法知道原配额。
+
+#### 在绑定前核对参数原文
+
+配额表可能先获批，稍后才决定按用量还是按超额排名。宿主可在转发前记录一次配额原文的 SHA-256。下面的摘要取自[上例](#按完整键对照上期报告)的 `budget`，共 288 个 UTF-8 字节，命令替换已去掉末尾换行。接收端传入收到的 `budget` 和事先保存的摘要。
+
+```sh
+approved=7c9fac2f5028f8ca0215d7c2f45856b9cfba913ecd9b76064b1816a98b3d49a9
+./target/release/mica run --top-only --arg "budget@$approved=$budget" -e '
+jsonl.sum_by(.tool, .units, 1)
+jsonl.above(.sum, per_group($budget))' < examples/usage.jsonl
+```
+
+原件选出 `build`，用量 8、配额 7。只把配额改成 8，命令会在读取用量前报错，标准输出为空。如果转发时重新排版、改了字段顺序或多加换行，核对也会失败。应保留原文。收到后才对同一副本计算摘要，无法发现途中发生的改动。
+
+* **用法**　在 `--arg`、`--from-arg`、MCP 的 `args` 和 Rust 的 `bind` 里都可传 `name@sha256=value`。将 `sha256` 替换为 64 位十六进制摘要，大小写均可。核对第一个等号之后的所有 UTF-8 字节。每个受检参数多用 65 字节，计入原有 4,096 字节上限。
+* **核准范围**　宿主决定哪些值要核对，并提供可信的名称和摘要。报告、整数、文本均可使用。一个参数不符就拒绝整个绑定，`batch` 不创建任何任务。相同的名称和原值产生相同的程序摘要与请求编号。核对信息不写入任务，无法从回执推断宿主是否做过这次检查。仍要核准操作、单位、期间和本次输入。若宿主已持有可信的值，直接传原值即可。
+
+#### 按回执绑定已保存的基准
+
+若配额表或上期报告已保存在同一工作目录，用 `名称@report=任务号:请求编号` 指向原件。宿主不用先取出 `summary` 再转成 JSON。这样既避免将两个大整数配额转成同一个浮点数，也避免重排字段导致原文摘要不符。已有可信的小报告时可以继续直接传值。
+
+下面在临时目录里保存上例的配额，按[提交前核准的请求编号](#提交前记录请求编号)读取。命令用 jq 提取两个字符串。清单中的摘要对应示例中的四行配额，含末尾换行。
+
+```sh
+REF_HOME=$(mktemp -d)
+MICA=./target/release/mica
+"$MICA" --home "$REF_HOME" init >/dev/null
+cat >"$REF_HOME/inputs/budget.jsonl" <<'DATA'
+{"tool":"build","budget":7}
+{"tool":"lint","budget":9}
+{"tool":"test","budget":0}
+{"tool":"format, lint","budget":2}
+DATA
+cat >"$REF_HOME/budget.mica" <<'MICA'
+jsonl.require_unique(.tool:text)
+jsonl.sum_by(.tool, .budget, all)
+jsonl.report("quote_wide")
+MICA
+cat >"$REF_HOME/jobs.json" <<'DATA'
+[{"id":"caps","input":"budget.jsonl","input_sha256":"d6113b2ddca6c20a6f26209b9e6ac37443b852be5ff315905cb5a03eb8b5f215"}]
+DATA
+pin=$("$MICA" --home "$REF_HOME" check --pin "$REF_HOME/budget.mica" \
+  --requests "$REF_HOME/jobs.json")
+request=$(printf '%s' "$pin" | jq -er '.requests[0].request')
+program=$(printf '%s' "$pin" | jq -er '.program_sha256')
+"$MICA" --home "$REF_HOME" submit caps budget.jsonl --script "$REF_HOME/budget.mica" \
+  --program-sha256 "$program" --request "$request" >/dev/null
+"$MICA" --home "$REF_HOME" run --top-only --arg "budget@report=caps:$request" -e '
+jsonl.sum_by(.tool, .units, 1)
+jsonl.above(.sum, per_group($budget))' < examples/usage.jsonl
+```
+
+结果仍是 `build`，用量 8、配额 7。去掉 `--top-only` 可在 `per_group[0].reference` 里核对 `receipt`、`groups` 和 `sha256`。摘要覆盖实际保存的 `summary` 原文，不含 CLI 输出的末尾换行。来源任务变了，即使数值相同，接收程序的摘要和请求编号也会改变。宿主仍须独立核准生产规则、期间、单位和输入。
+
+* 只在 `per_group($budget)` 或 `same_metric($prior)` 的报告参数上用 `@report`。检查时按任务号和请求编号读取已完成、没有回复的[完整基准](#按完整键对照上期报告)，不再读取原文件。每个参数每次绑定加载一次。参数文本合计仍限 4,096 字节，每份原报告和最终报告各限 8 KiB。
+* 在 `mica_check` 的顶层 `args` 里传同样的字符串并设 `pin: true`。核对计划和来源回执后，在同一会话用 `program_sha256` 提交，无需重传参数。[合并分段时](#合并后按原始键对照基准)把基准传给接收脚本。
+* Rust 用 `Template::bind_with_reports` 或 `ReportTemplate::bind_with_reports`。预先计算带等待的请求时用 `RequestPlan::compile_with_reports`。宿主提供读取函数，按 `ExpectedRequest` 的两项标识核对任务，确认已完成且没有回复，返回原始摘要。程序不保留读取函数。
+
+### 核对两期指标和筛选条件
+
+[工具日志](examples/usage.jsonl)按工具分别合计 `units` 和 `duration_ms`，两份报告都有相同的四个键。接错上期报告会把 `build` 的 200 毫秒和 8 个用量单位相比，误报耗时增长。比较同一指标时用 `same_metric($prior)`。它保留[完整报告的核对](#按完整键对照上期报告)，并在读取本期数据前检查求和列与行筛选条件。
+
+下面用两份清单找出体积增长超过 50% 的第一名。
+
+```sh
+prior=$(./target/release/mica run -e '
+jsonl.sum_by(.extension, .bytes, all)
+jsonl.report("quote_wide")' < examples/files.jsonl)
+./target/release/mica run --top-only --arg "prior=$prior" -e '
+jsonl.group_by(.extension, .bytes, growth_rate(.sum), 1)
+jsonl.above(.sum, same_metric($prior))
+jsonl.above(.growth_rate, ratio(1, 2))' < examples/files-grown.jsonl
+```
+
+结果为 `[{"key":"js","count":2,"sum":10240,"thresholds":{"sum":6144}}]`。
+
+* **比较范围**　`.sum` 和 `.mean` 要求相同的求和列，`indicator` 要求相同的命中条件。单独比较普通 `.count` 时，只要行筛选条件一致，就可以使用附带其他求和列的报告。普通 `totals` 输入缺少原始行的条件。要在合并时用 `same_metric($prior)`，请提供[已核准的生产程序与分段回执](#合并后按原始键对照基准)。
+* **筛选条件**　两边需要相同的列、比较符、类型和绑定后的值。脚本中独立筛选条件的先后顺序可以不同。`> 12` 和 `>= 13` 按不同规则处理。若有意把用量与配额相比，或两期在脚本中按不同日期筛行，用 `per_group($prior)` 并自行核准差异。两期明细齐备时可以[一次扫描比较两期明细](#一次扫描比较两期明细)。
+* **交付**　在 `check --pin`、`mica_check` 或完整报告的对应 `per_group` 项里核对 `reference.same_metric` 为 `true`，Rust 用 `GroupReference.same_metric`。转发 `quote_wide` 编号时保留精确值。若两边都误选同一项目，条件仍相同。宿主还须独立核对项目、来源、期间、单位、输入约束和[核准的请求编号](#提交前记录请求编号)。
+
+### 一次扫描比较两期明细
+
+两次构建的明细在同一份日志或[一组文件](#多份文件合计一次)里时，用 `jsonl.equals` 指定本期，再用 `same_metric(.build == $old: int)` 指定对照期。下面两个编号相差 1，转成 JavaScript 的 `Number` 就会合并。保留十进制文本，直接比较两期各类文件的大小，只复核增长超过 50% 的第一名。
+
+```sh
+./target/release/mica run --top-only \
+  --arg now=9007199254740993 --arg old=9007199254740992 -e '
+jsonl.read("quote_wide")
+jsonl.equals(.build, $now: int)
+jsonl.group_by(.extension, .bytes, growth_rate(.sum), 1)
+jsonl.above(.sum, same_metric(.build == $old: int))
+jsonl.above(.growth_rate, ratio(1, 2))' <<'DATA'
+{"build":"9007199254740992","extension":"js","bytes":4096}
+{"build":"9007199254740993","extension":"js","bytes":8192}
+{"build":"9007199254740992","extension":"map","bytes":8192}
+{"build":"9007199254740992","extension":"js","bytes":2048}
+{"build":"9007199254740993","extension":"map","bytes":8192}
+{"build":"9007199254740993","extension":"js","bytes":2048}
+DATA
+```
+
+结果为 `[{"key":"js","count":2,"sum":10240,"thresholds":{"sum":6144}}]`。完整报告的 `matched` 是本期 3 行，`prior_matched` 是对照期 3 行，`rows` 包括读到的所有明细。无需把上期整张排名表交给宿主。
+
+* **范围**　两期使用同一列、同一类型、两个不同的值。数字参数两处都写 `: int`。文本可用 `jsonl.equals(.cycle, "dec")` 配 `same_metric(.cycle == "nov")`。对照值由宿主选定，Mica 不推算时间顺序。分组键不含这列。其他行筛选条件、键、求和列和计数条件两期共用。用 [`--preserve-matches`](#防止上游筛掉下游需要的行) 联查选列脚本时会核对两期明细都能保留。
+* **判定**　两期都须有匹配行且键集完全相同，总共最多 2,048 个不同键。缺组或任一期合计越界就停止交付。合计为零仍算有记录。用 `growth_rate` 时基准必须为正。`.sum`、`.count`、`.mean` 可共享同一对照期。`.count` 只限制本期，要求两期都达到样本量时再加 [`.prior_count`](#两期都要有足够的观测)。`require_range(.sum, ...)` 检查两期。`require_unique` 在筛选前检查，若编号只在期内唯一，将期间列也列入标识。
+* **核准**　输出自动保留 `quote_wide`。用 `check`、`mica_check` 或完整报告核对本期的 `equals_int` 或 `equals`，以及对应 `per_group` 项的 `bound` 和 `prior`。本例中 `prior` 是 `{"int":"9007199254740992"}`。Rust 用 `ReportSpec.conditions` 和 `GroupThreshold.prior` 检查 `PriorValue::Int` 或 `PriorValue::Text`。构造其他门槛时填 `prior: None`。仍须独立核对输入是否完整和两期的身份。只有上期报告时用 [`same_metric($prior)`](#核对两期指标和筛选条件)。
+
+### 两期都要有足够的观测
+
+每个工具在两期都须至少调用两次，只复核总耗时增加最多的一组。`build` 增加了 190 毫秒，排名第一，但上期只有一次调用。先取第一名再排除它，会漏掉增加了 62 毫秒的 `test`。在排名之前分别限制本期 `.count` 和上期 `.prior_count`。
+
+```sh
+./target/release/mica run --top-only -e '
+jsonl.equals(.period, "b")
+jsonl.group_by(.tool, .ms, excess(.sum), 1)
+jsonl.at_least(.count, 2)
+jsonl.at_least(.prior_count, 2)
+jsonl.above(.sum, same_metric(.period == "a"))' <<'DATA'
+{"period":"a","tool":"build","ms":10}
+{"period":"a","tool":"test","ms":20}
+{"period":"a","tool":"test","ms":20}
+{"period":"b","tool":"build","ms":130}
+{"period":"b","tool":"build","ms":70}
+{"period":"b","tool":"test","ms":62}
+{"period":"b","tool":"test","ms":40}
+DATA
+```
+
+结果为 `[{"key":"test","count":2,"sum":102,"thresholds":{"sum":40},"prior_count":2}]`。把上期两次 20 合为一次 40，总耗时不变，结果为 `[]`。有 `await` 时，只有第一种情况需要等待。
+
+JavaScript 宿主可直接采用核准后的排名。若要核对增量，用 [`micaInt`](#跨语言交付大整数) 分别转换两期合计，再算 `micaInt(item.sum) - micaInt(item.thresholds.sum)`。[交接测试](tests/acceptance.py)中每笔都是安全整数，合计却超出了安全范围。两组实际分别增加 2 和 3，若将合计转成 `Number` 再相减，会得到 4 和 2，选错第一名。
+
+* **计数来源**　`.prior_count` 取同一键在对照期的 `.count`。合读明细时用 `group_by` 或 `count_by`。传入[独立报告](#按完整键对照上期报告)时，用 `same_metric($prior)` 或 `per_group($prior)`，报告须保留次数。多个指标可以共用同一份报告。只有合计、只附带门槛列、只有比值分母或同时使用不同对照来源时，无法确定上期次数。
+* **计数口径**　`indicator` 的次数包含未命中的观测，适合核对两期的超时占比。合读明细时，`count_if` 只统计各期符合该条件的行，可能为零。不能把条件计数与独立报告中的普通次数混用。两期的明细共用 500,000 行上限，分开的报告各自计数。缺组、越界或无效的增长率基准仍会停止交付，样本门槛不会掩盖错误。
+* **核准**　`at_least` 包含等号，`above` 严格超过。上期次数下界为非负整数，可用参数。核对计划和报告中的 `min_prior_count`、上榜项的 `prior_count` 及本期 `count`。合读时，`prior_matched` 是上期所有匹配行数。Rust 在 `ReportSpec.min_prior_count` 中核对下界，未要求时填 `None`。样本量相同也不保证对象相同。
+
+### 核对两期是否是同一批对象
+
+比较同一批测试的耗时变化时，即使两个阶段各自的测试数量没变，换了用例也会误导复核。把用例编号写在 `require_pairs` 中，仍按阶段排名。比较同一批文件的大小时可改用 `jsonl.require_pairs(.path: text)`，仍按扩展名排名。若要统计包括新增文件在内的全部交付量，省略这项约束。
+
+```sh
+./target/release/mica run --top-only -e '
+jsonl.read("quote_wide")
+jsonl.require_pairs(.case_id: int)
+jsonl.equals(.cycle, "dec")
+jsonl.group_by(.stage, .ms, excess(.mean), 1)
+jsonl.above(.mean, same_metric(.cycle == "nov"))' <<'DATA'
+{"cycle":"nov","case_id":"9007199254740992","stage":"compile","ms":10}
+{"cycle":"nov","case_id":"9007199254740993","stage":"verify","ms":40}
+{"cycle":"dec","case_id":"9007199254740992","stage":"compile","ms":40}
+{"cycle":"dec","case_id":"9007199254740993","stage":"verify","ms":44}
+DATA
+```
+
+`compile` 平均增加 30 毫秒，排在增加 4 毫秒的 `verify` 前面。只交换十二月两行的编号，分组、次数和合计都不变，配对检查会在交付前报告第 2、3 行的对象换了组。JavaScript 的 `Number` 会把这两个编号合并。转发时保留原始字节，或按 [`quote_wide` 约定](#读回宿主转发的大整数)传递。若先舍入再补引号，两个不同对象可能被当成一对。需要原样转发时，在发送前记录字节摘要，接收时用 [`--input-sha256`](#核对宿主批准的输入) 核对。
+
+* **声明**　在行筛选前写一次，完整写法为 `checked = jsonl.require_pairs(rows, .suite: text, .case_id: int)`。多列共同标识一个对象。按[唯一标识](#声明唯一标识)的类型规则检查每一行。只支持同一输入中的 `same_metric(.cycle == "nov")` 比较。标识中排除期间列。
+* **范围**　只有两期通过行筛选的明细参与配对。每个标识在每期全局恰好出现一次，两次的完整分组键相同。顺序和文件可以不同。缺失、重复或换组都会停止交付，即使该组不会达标或上榜。`count_if` 只改变条件计数，未命中的观测仍参与配对。若还要检查所有输入行的期内唯一性，另写 `jsonl.require_unique(.cycle: text, .case_id: int)`。
+* **核准**　用 `check`、`mica_check` 或完整报告的 `require_pairs` 核对按名称排序的列和类型。Rust 用 `ReportSpec.require_pairs`，未启用时填 `BTreeMap::new()`。扫描时按不同标识保存索引，等待时只保留报告，检查专用列的值不进入报告。两期都漏掉的对象仍需用独立清单核对。
+
+### 同时找出增加和减少最多的组
+
+比较同一批操作的两期净用量，找出增加和减少最多的工具。宿主要复核增加量严格超过 2⁵³ 的组。下面每个输入整数用 JavaScript 的 `Number` 都能精确表示，但在宿主里相减会让第一组的增加量少 1，导致漏审。
+
+```sh
+./target/release/mica run --top-only -e '
+jsonl.require_pairs(.seq: int)
+jsonl.equals(.period, "new")
+jsonl.group_by(.tool, .units, changes(.sum, same_metric(.period == "old")), 2)' <<'DATA'
+{"seq":1,"period":"old","tool":"build","units":-4503599627370496}
+{"seq":1,"period":"new","tool":"build","units":4503599627370497}
+{"seq":2,"period":"old","tool":"test","units":-4503599627370496}
+{"seq":2,"period":"new","tool":"test","units":4503599627370496}
+{"seq":3,"period":"old","tool":"review","units":9}
+{"seq":3,"period":"new","tool":"review","units":4}
+DATA
+```
+
+`increases` 中先是 `build`，`delta` 为 `"9007199254740993"`，其次是 `test`，`delta` 为 `"9007199254740992"`。`decreases` 中 `review` 的 `delta` 为 `-5`。把这个结果记为 `top`，用 `top.increases.filter(r => BigInt(r.delta) > 2n ** 53n)` 只选中 `build`。两份名单都用 `sum` 表示本期值，`thresholds.sum` 表示基准值，`delta` 始终为本期减基准。
+
+* **指标。** 在 `group_by` 的排名位置写 `changes(.count, 基准)`、`changes(.sum, 基准)` 或 `changes(.mean, 基准)`。平均值的 `delta` 保留约分前的有符号分子 `numerator` 和正分母 `denominator`。这也适用于 `indicator` 的命中占比变化。用精确整数交叉相乘比较分数。大整数[自动加引号](#跨语言交付大整数)，包括超出有符号 64 位范围的差额。宿主可用 `BigInt` 读取这些值。再次作为 Mica 的 `int` 传入时仍需在有符号 64 位范围内。
+* **基准。** 可[在同一份输入中比较两期](#一次扫描比较两期明细)，用 `same_metric($prior)` 对照[完整的上期报告](#核对两期指标和筛选条件)，或用 `per_group(.budget)` 等[各组自己的基准](#每组有自己的门槛)。两期对比时缺组会停止交付。[`require_pairs`](#核对两期是否是同一批对象) 还会检查对象身份。逐项配对时行数相同，要比较计数，需用 `count_if` 限定命中条件。
+* **名额。** 固定的组门槛作用于本期值。跳过未变化的组，`groups` 统计截取前有变化的合格组数。要判断是否遗漏，用完整报告核对 `limit` 和各方向的总数。若 `change_counts.increases` 大于 `top.increases.length`，增加名单就有遗漏。减少名单同样核对 `decreases`。两个方向各取 K 项，按差额绝对值从大到小排列，同分时按键升序。使用 [`reject_split_ties`](#固定名额遇到并列时停止) 时，任一方向拆开并列组，或合并后的报告超过 8 KiB，两份名单都不交付。只需一个方向或要限定最小变化量时用 [`excess`](#按超出门槛的差额排名) 或 [`headroom`](#按剩余额度排名)。
+* **核准。** 上例的完整报告和检查计划包含 `rank_by: {"changes":"sum"}`，`per_group` 中有 `bound: {"different":"period"}` 与 `prior: {"text":"old"}`。Rust 核对 `GroupOrder::Changes` 和 `ReferenceBound::Different`。可以让两份名单一起等候文本答复。按位置答复和整份名单的范围检查要求单一排名。
+
+### 对照全部合格组
+
+两个资源池的每次调用仍分别耗时 10 和 100 毫秒。分给慢池的调用变多了，所有调用的平均耗时变了多少？
+
+```sh
+./target/release/mica run -e '
+jsonl.equals(.period, "new")
+jsonl.group_by(.pool, .ms, changes(.mean, same_metric(.period == "old"), "overall"), 1)' <<'DATA'
+{"period":"old","pool":"a","ms":10}
+{"period":"old","pool":"a","ms":10}
+{"period":"old","pool":"b","ms":100}
+{"period":"new","pool":"a","ms":10}
+{"period":"new","pool":"b","ms":100}
+{"period":"new","pool":"b","ms":100}
+DATA
+```
+
+两张榜都为空，`groups` 为 0。看完整报告中的 `overall`，两个资源池（`overall.groups`）的总体均值从 120/3 升到 210/3 毫秒。精确差额 `delta` 是 `{"numerator":270,"denominator":9}`，即每次多了 30 毫秒。带 `await llm.analyze()` 的任务在**任一组或整体数值变化**时等待文本答复。即使空榜，宿主也要看任务状态。
+
+* 给 `changes` 加上 `"overall"`，按本期组筛选条件选出合格的键，把这些键的两期数据都计入整体。相等的组也计入，之后才分别截取名次。`--top-only` 不含 `overall`。完整报告仍须在 8 KiB 以内。
+* 对 `.sum` 和 `.count`，`current` 和 `reference` 为两侧合计。`delta` 等于 `current − reference`，也等于 `increases + decreases`。两侧差额带符号，包含未上榜的项。例如各取首名，+10 和 −9 看起来合计 +1。算上另一个 −9，实际为 −8。筛选后没有合格组时，各项合计为零。
+* 对 `.mean`，两侧分别用总和除以各自的观测总数。`current`、`reference` 和 `delta` 都是精确分数，也适用于 `indicator` 的命中率。用 `same_metric` 或提供完整报告的 `per_group($prior)`。逐行门槛和任意比例不能证明样本量。筛选后没有样本时报错。均值不返回增减两侧的差额合计。
+* 上例计划显示 `rank_by: {"changes_with_overall":"mean"}`，Rust 对应 `GroupOrder::ChangesWithOverall`。宿主需单独核准。分数各项也要[保留大整数精度](#跨语言交付大整数)。
+
+### 按超出门槛的差额排名
+
+只有一个复核名额时，先明确要找用量最高的工具，还是超出各自配额最多的工具。`lint` 用了 9，配额 7，超出 2。`build` 扣除退款后用了 8，配额 5，超出 3。用 `.sum` 排名会选出 `lint`，用 `excess(.sum)` 会选出 `build`。
+
+```sh
+./target/release/mica run --top-only -e '
+jsonl.group_by(.tool, .units, excess(.sum), 1)
+jsonl.above(.sum, per_group(.budget))' <<'DATA'
+{"tool":"build","units":6,"budget":5}
+{"tool":"lint","units":9,"budget":7}
+{"tool":"build","units":4,"budget":5}
+{"tool":"build","units":-2,"budget":5}
+DATA
+```
+
+输出 `[{"key":"build","count":3,"sum":8,"thresholds":{"sum":5}}]`。`sum` 保留实际合计，`thresholds.sum` 保留配额。若将 `build` 的三处配额都改为 6，两组超额相同。用 `with_ties(1)` 交付两组，用 `reject_split_ties(1)` 在交付或等待前停止。
+
+* **写法**　在 `group_by` 的排名位置写 `excess(.sum)`、`excess(.count)` 或 `excess(.mean)`，随后对相同指标使用 `above` 或 `at_least` 和 `per_group` 或 [`same_metric`](#核对两期指标和筛选条件)。`at_least` 包含差额为零的组。所有组共用一个门槛时，直接按原值排名即可。
+* **增长**　以[上期完整报告](#按完整键对照上期报告)为基准时，用 `jsonl.group_by(.service, .ns, excess(.mean), 1)` 和 `jsonl.above(.mean, same_metric($previous))` 找出平均耗时增加最多的服务。比较的是本期均值减去上期均值，单位仍为纳秒。`indicator` 比较占比之差。上期 100% 的组不可能再增长，其他组照常比较。逐行附列也适用。
+* **精度和交付**　Mica 合并各段、检查所有下界，再按精确差额降序排名。仅差额相同才按完整键升序处理并列。差额本身可能超过有符号 64 位，输出保留两边的原值并自动使用 `quote_wide`。宿主应直接沿用名次，浮点减法可能把不同的增长量算成相同。
+* **核准**　用 `check` 或 `mica_check` 核对 `"rank_by":{"excess":"sum"}`、`per_group`、可选的[差额下界](#同时限制增加量和增长率)和名额。Rust 检查 `GroupOrder::Excess(GroupField::Sum)`。构造 `SplitTie` 时，差额并列用 `by_excess: true`，原值并列用 `false`。
+
+### 同一指标同时检查统一门槛和各组基准
+
+只复核总量严格超过 8 KiB 且超出各自配额的文件类型，名额给超额字节最多的一组。只按超额取第一名会得到 `map`。它刚好 8 KiB，宿主再将它排除，也看不到排在后面的 `js`。
+
+```sh
+./target/release/mica run --top-only -e '
+jsonl.group_by(.extension, .bytes, excess(.sum), 1)
+jsonl.above(.sum, per_group(.budget))
+jsonl.above(.sum, 8192)' <<'DATA'
+{"extension":"map","bytes":8192,"budget":4096}
+{"extension":"js","bytes":8192,"budget":7800}
+{"extension":"js","bytes":2048,"budget":7800}
+DATA
+```
+
+输出 `[{"key":"js","count":2,"sum":10240,"thresholds":{"sum":7800}}]`。超额仍按各组的配额计算，`js` 超出 2440 字节。把最后一行的 2048 改成 0，结果为空，带 `await` 的脚本也会直接结束。
+
+* **先筛组再排名**　对同一个 `.sum`、`.count` 或 `.mean`，统一上下限和分组基准可以交换顺序。统一门槛可传参，分组基准用 `per_group` 或 `same_metric`。先核对所有组的基准，再从同时达标的组里处理排名和并列。按 `excess` 或 `growth_rate` 排名的指标必须用 `above` 或 `at_least` 指定分组基准。
+* **比较两期**　要找慢请求占比增幅最大的组，且本期占比必须过半，可以在 `jsonl.above(.mean, same_metric(.period == "old"))` 后加 `jsonl.above(.mean, ratio(1, 2))`。上期样本量另用 `.prior_count`。同一输入中的两期共用行数上限，每期至少占一行。
+* **核准**　用 `check`、`mica_check` 或 Rust 的 `ReportSpec` 同时核对 `per_group` 和 `min_sum`、`min_count` 或 `min_mean`。单独求和或计数时看 `min_total`。本例完整报告保留 `"min_sum":{"above":8192}`，上榜项的 `thresholds.sum` 保留各自配额。只取 `--top-only` 时应另存核准计划。
+
+### 按增长率排名
+
+只复核增长超过 100% 且涨幅最大的一组。`map` 从 4096 增至 8192 字节，增加的字节最多，但恰好翻倍。`js` 的两份文件合计 6144 字节，比上期的 3000 字节增长 104.8%，只有它达标。
+
+```sh
+./target/release/mica run --top-only -e '
+jsonl.group_by(.extension, .bytes, growth_rate(.sum), 1)
+jsonl.above(.sum, per_group(.previous))
+jsonl.above(.growth_rate, ratio(1, 1))' <<'DATA'
+{"extension":"map","bytes":8192,"previous":4096}
+{"extension":"js","bytes":4096,"previous":3000}
+{"extension":"js","bytes":2048,"previous":3000}
+DATA
+```
+
+结果为 `[{"key":"js","count":2,"sum":6144,"thresholds":{"sum":3000}}]`。
+
+* **基准**　在 `group_by` 里用 `growth_rate(.sum)`、`growth_rate(.count)` 或 `growth_rate(.mean)`，为同一指标指定 `per_group` 列或[上期完整报告](#按完整键对照上期报告)。比较相同指标时优先用 [`same_metric($prior)`](#核对两期指标和筛选条件)。增长率是本期值减去基准值，再除以基准值。所有匹配组的基准都必须大于零，即使另有最低样本量或名额限制。基准为零时若仍需比较增量，可用 [`excess`](#按超出门槛的差额排名)。
+* **门槛**　写 `above` 要求严格超过，`at_least` 包含等号。基准条件和可选的 `.growth_rate` 条件必须同时满足。只有按增长率排名时才能设置后者。用 `ratio(1, 2)` 表示 50%，`ratio(1, 1)` 表示 100%。分子是非负的 `i64`，分母是正的 `u32`。例如命中占比从 10% 升到 15%，相对增长 50%，增加了 5 个百分点。
+* **交付**　Mica 在截取名单和决定是否等待前精确比较增长率，包括 `reject_split_ties` 的并列判定。结果自动使用 `quote_wide`，保留原始合计、次数和 `thresholds`。宿主直接用入选名单，把百分比留给显示。即使输入都是安全整数，双精度除法或乘法也可能把刚超过 50% 的增长算成恰好 50%。
+* **核准**　用 `check` 或 `mica_check` 核对 `"rank_by":{"growth_rate":"sum"}`、`per_group`、可选的 `min_growth_rate`、`min_excess` 和名额。Rust 用 `GroupOrder::GrowthRate(GroupField::Sum)` 和 `ReportSpec.min_growth_rate`，未设增长率门槛时填 `None`。构造 `SplitTie` 时仅增长率并列用 `by_growth_rate: true`，此时 `by_excess: false`。
+
+### 同时限制增加量和增长率
+
+复核体积增长最快的一类文件，要求增加超过 2 KiB，增长率也超过 20%。`svg` 从 380 增至 1000 字节，增幅最大，却只多了 620 字节。先取第一名再排除它会漏掉 `js`。
+
+```sh
+./target/release/mica run --top-only -e '
+jsonl.group_by(.extension, .bytes, growth_rate(.sum), 1)
+jsonl.above(.sum, per_group(.previous))
+jsonl.above(.excess, 2048)
+jsonl.above(.growth_rate, ratio(1, 5))' <<'DATA'
+{"extension":"svg","bytes":1000,"previous":380}
+{"extension":"js","bytes":8192,"previous":6144}
+{"extension":"js","bytes":2048,"previous":6144}
+DATA
+```
+
+返回 `[{"key":"js","count":2,"sum":10240,"thresholds":{"sum":6144}}]`。将两处 6144 改成 8192，`js` 恰好多了 2048 字节，返回 `[]`。用 `jsonl.at_least(.excess, 2048)` 才包含等号。
+
+* `.excess` 是本期值减去基准值，单位与排名指标相同。排名用 `excess(指标)` 或 `growth_rate(指标)`，基准可来自 `per_group` 或 `same_metric`。每组先满足基准条件和所有额外下界，再判断并列、名额和是否等待。用 `.count` 或 `.sum` 时下界写非负 `i64`。用 `.mean` 时也可以写 `ratio(分子, 分母)`，分子是非负 `i64`，分母是正 `u32`。可传入参数，例见 `jsonl.above(.excess, $bytes)`。
+* 比较 `indicator` 的平均值时，`jsonl.above(.excess, ratio(5, 100))` 表示占比增加超过 **5 个百分点**。慢调用从 10/20 增至 11/20 时，恰好增加 5 个百分点，应排除。JavaScript 的 `11/20 - 10/20 > 0.05` 却是 `true`。用 `.growth_rate` 比较相对涨幅时，同一组增长了 10%。
+* 用 `check`、`mica_check` 或完整报告分别核对 `min_excess` 和 `min_growth_rate`。本例的 `min_excess` 是 `{"above":2048}`。Rust 用 `ReportSpec.min_excess`，未启用时填 `None`。使用 [`require_pairs`](#核对两期是否是同一批对象) 时，两期配对后的普通行数相等，要求行数或其增长率严格增加会在读入前报错。`count_if` 的命中次数仍可变化。
+
+### 一组占总量的多少
+
+只复核净用量超过全部工具一半的那一组。以下两笔用量各自都能用 JavaScript `Number` 精确表示。若先相加，实际的 9007199254740995 会变成 9007199254740996，`build` 多出的一个单位就不足以让宿主判定它过半。
+
+```sh
+./target/release/mica run --top-only -e '
+jsonl.sum_by(.tool, .units, 1)
+jsonl.above(share(.sum), ratio(1, 2))' <<'DATA'
+{"tool":"build","units":4503599627370498}
+{"tool":"lint","units":4503599627370497}
+DATA
+```
+
+输出 `[{"key":"build","sum":4503599627370498}]`。完整报告保留 `"total_sum":"9007199254740995"`。Mica 根据总量把份额门槛精确换算成整数界限。两笔用量改成相同的正数，结果为空，带 `await` 的脚本也会直接结束。
+
+若要找至少占一半的错误类型，用 `at_least`。四条失败记录中，`cache-timeout` 占两条，恰好入选。改用 `above` 就得到空名单。
+
+```sh
+./target/release/mica run --top-only -e '
+jsonl.equals(.status, "failed")
+jsonl.count_by(.signature, 1)
+jsonl.at_least(share(.count), ratio(1, 2))' < examples/ci.jsonl
+```
+
+* **分母包括谁**　先做行筛选，再取本期所有匹配组的总和。后续的组上下限、分组基准、名额和并列规则都不会缩小分母。上期数据只作基准。多份输入要先合并，在[分段汇总的接收端](#合并分段汇总)使用 `share`。`count_if` 只把条件成立的次数计入 `total_count`。
+* **选择指标**　`share(.sum)` 和 `share(.count)` 各可设一个下界和一个上界，需先算出相应指标。用 `indicator` 统计慢请求时，`share(.sum)` 衡量本组慢请求占所有慢请求的份额，`.mean` 衡量[本组内的慢请求占比](#按命中占比排名)。按份额排名时，直接按相应的 `.sum` 或 `.count` 排名即可。
+* **门槛与边界**　`above` 和 `below` 不含等号，`at_least` 和 `at_most` 含等号。用 `ratio(分子, 分母)`，可传参。分母为 1 到 4294967295，分子在 0 和分母之间，含两端。不能要求严格超过 1 或严格低于 0。`share(.sum)` 允许退款，每组最终净额须非负。所用总量须为正且不超过有符号 64 位上限，否则停止交付。无匹配组时返回空名单，省略总量。
+* **核准与交付**　用 `check`、`mica_check` 或 Rust 的 `ReportSpec` 核对下界 `min_sum_share`、`min_count_share` 和上界 `max_sum_share`、`max_count_share`。构造 `ReportSpec` 时未启用的字段填 `None`。完整报告按需附上 `total_sum`、`total_count`，自动使用 [`quote_wide`](#跨语言交付大整数)。`--top-only` 省略分母。宿主已有全部匹配组或已知完整分母时，也能用精确整数直接判断。
+
+### 按份额上限选择灰度组
+
+先在一个边缘节点试运行新版本。按上一时段的字节数，选出流量最大且不超过全网 10% 的节点。
+
+```sh
+./target/release/mica run --top-only -e '
+jsonl.sum_by(.edge, .bytes, 1)
+jsonl.at_most(share(.sum), ratio(1, 10))' <<'DATA'
+{"edge":"a","bytes":900719925474099}
+{"edge":"b","bytes":900719925474098}
+{"edge":"z","bytes":7205759403792792}
+DATA
+```
+
+输出 `[{"key":"b","sum":900719925474098}]`。三个合计与总量 9007199254740989 都是 JavaScript 安全整数，但 `a` 的合计除以总量会舍入成 `0.1`。把 `a` 的合计乘 10，实际比总量大 1。使用核准的排名。宿主复核时可用 `10n * BigInt(item.sum) <= BigInt(report.total_sum)`。条件逐组生效。要同时采用多个节点，请[检查整份名单的总量](#检查整份名单的总量)。历史流量无法保证上线后的实际占比。
+
+再看[工具日志](examples/usage.jsonl)。要试调一个阶段，要求它有耗时、涉及的扣款笔数不超过所有扣款的三分之一，按累计耗时取第一名。
+
+```sh
+./target/release/mica run --top-only -e '
+jsonl.group_by(.stage, .duration_ms, .sum, 1, count_if(.units > 0))
+jsonl.at_least(.sum, 1)
+jsonl.at_most(share(.count), ratio(1, 3))' < examples/usage.jsonl
+```
+
+原日志中 `compile` 占 2/5，`check` 占 3/5，结果为空。把 `build` 的调整从 −2 改为 10，零耗时的调整组仍未入选，但总扣款增至 6 笔，`compile` 以 2/6 入选，累计 200 毫秒。把 `at_most` 改成 `below` 则不入选。`share(.count)` 的上限设为零时，只有用了 `count_if` 才可能有符合条件的组，且其他组必须至少有一次命中。
+
+### 检查整份名单的总量
+
+缓存最多装 12 KiB。按文件类型选最大的两组，保留末位并列。`at_most` 先排除单独就装不下的组，`require_range` 再核对整份名单。
+
+```sh
+./target/release/mica run --top-only -e '
+jsonl.sum_by(.extension, .bytes, with_ties(2))
+jsonl.at_most(.sum, $capacity)
+jsonl.require_range(top(.sum), 0, $capacity)' --arg capacity=12288 <<'DATA'
+{"extension":"js","bytes":10240}
+{"extension":"css","bytes":1984}
+{"extension":"map","bytes":1983}
+{"extension":"svg","bytes":380}
+DATA
+```
+
+选出 `js` 和 `css`，共 12,224 字节。把 `map` 增至 1,984 字节，末位并列让总量升到 14,208。三组各自都装得下，整份名单超限。Mica 报错，不交付部分名单，不创建等待任务。名次和并列政策保持不变，不自动改选更小的组合。
+
+若两个节点要同时灰度，还要检查它们合计的流量份额。
+
+```sh
+./target/release/mica run --top-only -e '
+jsonl.sum_by(.edge, .bytes, 2)
+jsonl.at_most(share(.sum), ratio(1, 10))
+jsonl.require_range(share(top(.sum)), 0, ratio(1, 10))' <<'DATA'
+{"edge":"a","bytes":450359962737050}
+{"edge":"b","bytes":450359962737049}
+{"edge":"z","bytes":8106479329266891}
+DATA
+```
+
+`a` 和 `b` 合计 900719925474099 字节，恰占总体 9007199254740990 的 10%。只把未入选的 `z` 减少 1 字节，前两名不变，合计却超限。两个输入用 JavaScript `Number` 相除都得到 `0.1`。拿到完整报告的宿主可用 `10n * BigInt(report.top_sum) <= BigInt(report.total_sum)` 独立核对。
+
+* **检查时机**　把名单检查放在全部组筛选之后、等待或交付之前。若让宿主从中选择，可另行[限制最终选中的条目](#限制最终选中的条目)。涉及平均值或命中率时可[按原始次数合并](#检查整份名单或所选条目的均值)。`top(.sum)` 把入选组的最终净额相加，`top(.count)` 累加次数，`count_if` 时只数命中。`groups` 仍是截取前的合格组数。`with_ties` 包括所有末位并列组。[`merged`](#两份排名共用复核名额) 每个键计一次。`separate` 和 `changes` 有两份名单，需先明确要采用的排名。只检查一个方向时用 `excess` 或 `headroom`。
+* **份额和空名单**　`share(top(.sum))` 和 `share(top(.count))` 的分母来自本期全部匹配组，遵循[份额规则](#一组占总量的多少)。空名单的合计和次数均为零。若要求份额，必须有正分母，没有匹配组也会报错。分段时在[合并后](#合并分段汇总)检查。
+* **上下界**　每种检查最多一次，两端都包含，可传参。合计用有符号 64 位整数，次数用非负整数，份额用 `0`、`1` 或区间内的 `ratio`。需要每组净额都非负时，在组筛选前另加 `jsonl.require_range(.sum, 0, 9223372036854775807)`。普通合计允许退款抵扣。
+* **宿主核准**　核对 `require_top` 的检查顺序和范围。第二例为 `[{"sum_share":{"min":0,"max":{"numerator":1,"denominator":10}}}]`。Rust 的 `ReportSpec.require_top` 是 `&[TopRange]`，旧结构体字面量补 `&[]`。完整报告按需返回 `top_sum`、`top_count` 及分母，自动使用 `quote_wide`。`--top-only` 同样先检查，成功时只输出名单。
+
+### 按命中占比排名
+
+找出慢调用占比最高的阶段。耗时至少 50 毫秒算慢，阶段至少要有 2 次调用。把条件写在求和的位置，每次成立记 1，其余记 0。
+
+```sh
+./target/release/mica run --top-only -e 'jsonl.group_by(.stage, indicator(.duration_ms >= 50), .mean, 1)
+jsonl.at_least(.count, 2)' < examples/usage.jsonl
+```
+
+```json
+[{"key":"compile","count":2,"sum":2}]
+```
+
+[日志](examples/usage.jsonl)中 `compile` 有 2/2 次慢调用，`check` 有 3/4 次。按次数选会得到 `check`。先把低于 50 毫秒的行删掉，会让两组的慢调用占比都变成 100%。两段脚本交接时，用 [`--preserve-matches`](#防止上游筛掉下游需要的行) 检查上游是否保留了分母所需的行。
+
+| 要核对的量 | `group_by` 中的写法 | `sum` | `count` |
+| --- | --- | --- | --- |
+| 慢调用占比 | `indicator(.duration_ms >= 50)` 作求和值，按 `.mean` 排名 | 慢调用次数 | 全部匹配次数 |
+| 慢调用次数与总耗时 | `.duration_ms` 作求和值，末尾加 [`count_if(.duration_ms >= 50)`](#只数扣款但保留退款) | 全部匹配耗时 | 慢调用次数 |
+
+* `indicator` 接受一个比较，例如 `.status == "failed"`、`.attempt == $n: int` 或 `.bytes >= $size`。先用行筛选确定分母，再在每个组内判断条件。不能同时写 `count_if`。零命中组仍有分母，只有命中才复核时加 `jsonl.at_least(.sum, 1)`。跨文件时先合并命中数和总次数。
+* [构建清单](examples/files.jsonl)中，用 `jsonl.group_by(.extension, indicator(.bytes >= 4096), .mean, 1)` 得到 `map` 的 1/1。加 `jsonl.at_least(.count, 2)` 后返回 `js` 的 1/2。
+* 占比下界在 0 到 1 之间，包含等号。67% 写成 `jsonl.at_least(.mean, ratio(67, 100))`。2/3 显示为整数百分比时是 67%，实际低于该门槛。用[原始分子和分母](#用上次的平均值作门槛)判定，最后再舍入。
+* 用 `check`、`mica_check` 或完整报告核对 `"indicator":{"at_least":{"field":"duration_ms","value":50}}`、`"rank_by":"mean"` 和 `"min_count":2`。Rust 在 `report_spec()` 中用 `Metric::Indicator` 核对条件和下界。
+
+### 每次调用都有自己的时限
+
+只复核**超过一半调用超时**的服务。给[六条日志](examples/latency.jsonl)逐条补上时限，刚好用完时间算准时。按统一的 `.duration_ms >= 80` 会选中 `cart`。按每次调用自己的时限，`auth` 超时 2/3，`cart` 只有 1/3。
+
+```sh
+printf '%s\n' \
+  '{"signature":"auth","duration_ms":90,"budget_ms":90}' \
+  '{"signature":"auth","duration_ms":45,"budget_ms":40}' \
+  '{"signature":"auth","duration_ms":45,"budget_ms":40}' \
+  '{"signature":"cart","duration_ms":90,"budget_ms":80}' \
+  '{"signature":"cart","duration_ms":80,"budget_ms":80}' \
+  '{"signature":"cart","duration_ms":10,"budget_ms":80}' |
+  ./target/release/mica run --top-only -e 'jsonl.group_by(.signature, indicator(.duration_ms > .budget_ms), .mean, all)
+jsonl.above(.mean, ratio(1, 2))'
+```
+
+```json
+[{"key":"auth","count":3,"sum":2}]
+```
+
+| 宿主需要什么 | 条件放在哪 | 这六行的结果 |
+| --- | --- | --- |
+| 超时占比 | 像上面那样用 `indicator`，按 `.mean` 比较 | 只有 `auth` 超过一半 |
+| 超时次数和全部耗时 | `jsonl.group_by(.signature, .duration_ms, .sum, all, count_if(.duration_ms > .budget_ms))` | 两组都是 180 毫秒，超时分别为 2 次和 1 次 |
+| 仅超时调用的耗时 | 先用 `jsonl.above(.duration_ms, .budget_ms)` 筛行，再用 `jsonl.sum_by(.signature, .duration_ms, all)` | 两组各 90 毫秒 |
+
+先筛掉准时调用再算占比，结果会变成 2/2 和 1/1。分两段脚本时，用 [`--preserve-matches`](#防止上游筛掉下游需要的行) 检查上游是否保留分母。任何超时都必须停止交付时，用 [`jsonl.require_range(.duration_ms, 0, .budget_ms)`](#用同一行的列限定范围) 检查每一行。
+
+同样的规则还能找出变大的文件。宿主按唯一的 `path` 配对[旧清单](examples/files.jsonl)和[新清单](examples/files-grown.jsonl)，确认路径集合相同，把旧大小放入新记录的 `previous`。先用 `jsonl.above(.bytes, .previous)` 再按扩展名求和，只有 `js` 的 8,192 字节。要保留所有当前文件的大小，改用 `count_if(.bytes > .previous)`。此时 `js` 合计 10,240 字节，其中一个文件变大。新增和删除的路径由宿主另行处理。
+
+* 分组前的 `jsonl.above`、`jsonl.at_least`、`jsonl.equals` 分别对应 `>`、`>=`、`==`。两列必须是同一行的不同有符号 64 位整数列。右侧可以改用常量或参数，例如 `jsonl.above(.units, $quota)`。列名在编译时确定。两列都要逐行校验，包括被筛掉的行。
+* 转发前按[大整数约定](#读回宿主转发的大整数)保留两列。JavaScript 读入未加引号的 `9007199254740993` 后可能已经得到 `9007199254740992`。此时再转 `BigInt` 也会漏掉一次超限。
+* 在计划和报告中核对 `"indicator":{"compare_int":{"field":"duration_ms","op":"above","other":"budget_ms"}}`。只限制计数时检查 `count_if` 内的条件，筛行时检查顶层。Rust 宿主在 `MatchConditions` 和 `RowRequirement` 检查 `above` 和 `compare_int`，在指标中检查 `CountIf::Above` 或 `CountIf::CompareInt`。同时核对左右列、运算符、单位和时限来源。
+
+### 按两项排序
+
+[文件清单](examples/files.jsonl)中，哪种扩展名的文件最多？数量相同时，优先复核总字节数较大的那种。`css` 和 `js` 都有两个文件。单按 `.count` 排名，`css` 因为键名靠前胜出。单按 `.sum` 排名，只有一个文件的 `map` 胜出。要让 `js` 的 6,144 字节排在 `css` 的 1,984 字节前面，把两项按优先级写在一起。
+
+```sh
+./target/release/mica run --top-only -e 'jsonl.group_by(.extension, .bytes, [.count, .sum], 1)' < examples/files.jsonl
+```
+
+```json
+[{"key":"js","count":2,"sum":6144}]
+```
+
+反过来，先按净用量复核，同额时挑扣款次数较多的工具，用 `jsonl.group_by(.tool, .units, [.sum, .count], 1, count_if(.units >= 1))`。这里两项都降序，两项都相同时按键升序。比较发生在筛选达标组之后、截取前 K 名之前。分开取两份前 20 名可能都漏掉最终要找的组，见[提交和恢复用例](tests/acceptance.py)。
+
+`check`、`mica_check` 和汇总报告用 `"rank_by":["count","sum"]` 表示先比较次数，反序表示先比较合计。按单项原值降序时仍使用字符串。Rust 的 `Metric::CountAndSum.rank_by` 对应 `GroupOrder::Pair([GroupField::Count, GroupField::Sum])` 或 `GroupOrder::One(GroupField::Count)` 等。宿主应核对完整顺序，再使用 `--top-only`。
+
+### 按最低值排名
+
+要选失败率最低的线路，不能只看失败次数。下面两条线路的失败率转换成 JavaScript `Number` 后都显示为 `0.009999999995`。如果宿主把它们当成并列，再按名称选择，就会选到 `a`。直接在 `group_by` 的排名位置写 `asc(.mean)`，让 Mica 在截取名单前比较分数。
+
+```sh
+./target/release/mica run --top-only -e '
+jsonl.require_range(.failed, 0, .calls)
+jsonl.group_by(.route, totals(.failed, .calls), asc(.mean), reject_split_ties(1))' <<'DATA'
+{"route":"a","failed":20000001,"calls":2000000101}
+{"route":"z","failed":20000000,"calls":2000000001}
+DATA
+```
+
+输出 `[{"key":"z","count":2000000001,"sum":20000000}]`。两边交叉相乘只差 1，`z` 的失败率更低。若把第二行改成与第一行相同的次数和失败数，`reject_split_ties(1)` 会[拒绝拆开并列组](#固定名额遇到并列时停止)。需要交付所有并列最低的组时，用 `with_ties(1)`。
+
+也可以单独指定[第二项](#按两项排序)的方向。要在调用最多的工具中优先试用平均耗时更短的工具，写成下面这样。
+
+```sh
+./target/release/mica run --top-only -e '
+jsonl.group_by(.tool, .duration_ms, [.count, asc(.mean)], 1)' < examples/usage.jsonl
+```
+
+`build` 和 `test` 都调用了三次，分别耗时 200 和 102 毫秒。此时 `test` 排第一。只取次数第一名再查平均值，会按键名选到 `build`。
+
+* **方向**　在 `group_by` 的单项或双项排名中，`.count`、`.sum`、`.mean` 默认降序，`asc` 包裹的那一项升序。两项必须是不同指标。指标都相同时始终按完整键升序。`asc` 不改变行筛选、组门槛或分母。要限制样本量，可在分组后加 `jsonl.at_least(.count, 100)`。要让超出预算的组退出排名，可先[按组筛选上限](#按组筛选上限)。是否采取行动仍由宿主核准。
+* **核对**　`check`、`mica_check` 和完整报告中，两个例子的 `rank_by` 分别为 `{"asc":"mean"}` 和 `["count",{"asc":"mean"}]`。带 `asc` 的脚本自动使用 [`quote_wide`](#跨语言交付大整数)。Rust 用 `GroupOrder::sort_fields()` 读取这类排名的优先级和 `SortField::Asc` 或 `SortField::Desc`。宿主已持有完整候选时，也可以直接用精确整数交叉相乘。
+
+### 分别按次数和合计排名
+
+要查重试，先看扣款次数最多的工具。要检查额度，先看净用量最高的工具。两项都需要时，在 `group_by` 的排名位置写 `separate`。用[工具日志](examples/usage.jsonl)只读一遍，退款只影响合计。
+
+```sh
+./target/release/mica run --top-only -e 'jsonl.group_by(.tool, .units, separate, 1, count_if(.units >= 1))' < examples/usage.jsonl
+```
+
+```json
+{"count":[{"key":"build","count":2,"sum":8}],"sum":[{"key":"lint","count":1,"sum":9}]}
+```
+
+用 `check` 或 `mica_check` 核对 `"rank_by":"separate"` 和 `limit`，Rust 用 `GroupOrder::Separate`。完整摘要中分别读取 `top.count` 和 `top.sum`。两份名单共享行筛选、分组键、组门槛和名额。各自按对应指标降序，同分时直接按键升序。`[.count, .sum]` 只交付一份名单，合计仅用于区分同次数的组。
+
+* 同一组可以同时上榜。`groups` 只数一次达标组。数字名额对每份名单分别生效。`all` 要求两份名单都列全，整个摘要共用 8 KiB。没有达标组时 `top` 为 `{"count":[],"sum":[]}`。两份名单一起交给一次 `await` 或一起跳过等待。
+* 用[构建清单](examples/files.jsonl)先执行 `jsonl.at_least(.bytes, 1024)`，再执行 `jsonl.group_by(.extension, .bytes, separate, 1)`。文件数第一是 `js`，有 2 个文件。总大小第一是 `map`，共 8,192 字节。
+* 宿主可直接使用两份名单的顺序。即使所有明细和最终合计都能用 JavaScript 安全整数表示，退款前的小计仍可能超出范围。[回归用例](tests/acceptance.py)中，浮点累加会让本来并列的 `build` 少算 1，误选 `lint`。如需读取更大的合计，请用 [`--quote-wide-ints`](#跨语言交付大整数)。
+
+### 两份排名共用复核名额
+
+扣款次数和净用量各取第一名，每个工具只复核一次。用 `merged(2)` 允许最多两个不同工具。先用 `check` 核对规则，再取名单。
+
+```sh
+./target/release/mica run --top-only -e 'jsonl.group_by(.tool, .units, merged(2), 1, count_if(.units >= 1))' < examples/usage.jsonl
+```
+
+```json
+[{"key":"build","count":2,"sum":8,"count_position":1},{"key":"lint","count":1,"sum":9,"sum_position":1}]
+```
+
+如果只有一个复核名额，改用 `merged(1)`。这里有两个工具，Mica 会报错，整份名单都不交付，提交时也不会创建等待任务。把 `build` 的退款从 −2 改成 −1 后，两者净用量同为 9。数字名额 `1` 按键选出 `build`，它同时占据两个第一，名单中只有它一项。若不允许按键打破并列，改用 [`reject_split_ties(1)`](#固定名额遇到并列时停止)。
+
+* 两份排名各自使用与 [`separate`](#分别按次数和合计排名) 相同的规则。先按数字名额、`with_ties(k)`、`reject_split_ties(k)` 或 `all` 选组，再按完整分组键合并，最后检查总名额。`merged($slots)` 接受 0 到 2,048 的整数。0 只允许空名单。完整摘要仍须装进 8 KiB。
+* `top` 先列次数榜，再依次追加只上合计榜的组。`count_position` 和 `sum_position` 是从 1 开始的展示位置，并列组也各有位置。缺少某一项表示没上该榜。按对应位置升序可还原原榜。数组长度是复核对象数，`groups` 是截取前的达标组数。请勿将数组顺序当成综合排名。
+* `check`、`mica_check` 和完整摘要中应同时核对 `"rank_by":{"merged":{"max_groups":2}}` 和 `"limit":1`。Rust 宿主检查 `GroupOrder::Merged { max_groups: 2 }` 与 `GroupLimit::Top(1)`，可从 `MergedLimitExceeded` 读取准许数和实际所需数。
+* Mica 在编码前比较完整键。JavaScript 按键派单时，仍需用 [`--quote-wide-ints`](#跨语言交付大整数) 保留大整数，并按[全部分量](#在-javascript-中查找组合键)识别对象。重试时由宿主结合请求标识和分组键避免重复派单。
+
+### 只数扣款但保留退款
+
+复核至少有两笔正向扣款且净额至少为 8 的工具。在 `group_by` 末尾加 `count_if`，只让正数增加次数。
+
+```text
+jsonl.group_by(.tool, .units, .sum, 1, count_if(.units >= 1))
+jsonl.at_least(.count, 2)
+jsonl.at_least(.sum, 8)
+```
+
+| `build` 的三笔用量 | 扣款次数 | 净额 | 送审 |
+| --- | ---: | ---: | --- |
+| 6、4、−2 | 2 | 8 | 是 |
+| 9、0、−1 | 1 | 8 | 否 |
+| 6、4、−3 | 2 | 7 | 否 |
+
+在[原日志](examples/usage.jsonl)上，`matched` 仍是 8，`top` 中只有 `{"key":"build","count":2,"sum":8}`。直接数行会把第二种情况也送审。先用 `jsonl.at_least(.units, 1)` 筛行会把第三种情况的净额算成 10。
+
+* 若要计算占比，用 [`indicator`](#按命中占比排名)。`count_if` 只作用于 `.count`，不改变 `matched` 或 `.sum`。次数为零的组也有合计。如果只希望为次数大于零的组等待回复，加 `jsonl.at_least(.count, 1)`。
+* 最多写一个比较。`>` 和 `>=` 用于有符号 64 位整数，`==` 用于文本或整数。右侧可用参数，比较整数时还可用[另一列](#每次调用都有自己的时限)。涉及的输入字段都遵守 `--fields` 和逐行校验。例如 `jsonl.group_by(.signature, .duration_ms, .sum, 3, count_if(.status == "failed"))` 只数失败，耗时包含成功的尝试。
+* 若行筛选和 `count_if` 在同一字段上无法同时满足，并且次数下界为正，检查会报错。允许零次时可保留这组的合计。
+
+### 给同一份脚本传入不同的值
+
+单个文件满 1 KiB 才计入合计。只想改变每组送审的门槛时，把可变的值写成 `$floor`。在终端用单引号保留源码中的 `$`。
+
+```sh
+rule='jsonl.at_least(.bytes, 1024)
+jsonl.sum_by(.extension, .bytes, 3)
+jsonl.at_least(.sum, $floor)'
+./target/release/mica check -e "$rule" --arg floor=5120
+./target/release/mica --home "$FILES_HOME" run -e "$rule" --arg floor=5120 < examples/files.jsonl
+```
+
+[清单](examples/files.jsonl)上有 4 行命中，达标组为 `map` 和 `js`。用 `--arg floor=1024` 再运行，`css` 也达标。把源码里两个 1024 一起改成 5120 会漏掉 `js`。核对计划时，行门槛 `at_least.value` 始终为 1024，只有组门槛 `min_total` 变化。
+
+* `check`、`run`、`submit`、`batch` 都接受 `--arg 名称=值`。每个名称传一次，多处引用共享这个值。缺少、多传、重复或类型冲突都会报错。一次调用中的所有任务共用这组值。
+* 名称遵守输入字段的标识符规则。可替换整数上下界、排名名额、文本或整数等值条件、指定键和[按组对照的完整报告](#按完整键对照上期报告)，字段和操作固定。参数独占一个值位置。源码中的 `"$tool"` 是普通文本。第一个等号之后的内容直接作为值，保留逗号、引号和后续等号。例如 `--arg 'tool=format, lint'`。
+* 所有参数文本合计最多 4,096 个 UTF-8 字节，源码另计。若参数在转发前已获核准，可用 [`名称@摘要=值` 核对原文](#在绑定前核对参数原文)。每处使用仍遵守对应的类型和范围限制。检查结果和保存的摘要会显示实际条件，命令行参数也可能进入历史记录。请勿传入密钥。
+
+MCP 的 `mica_check`、`mica_submit` 和 `mica_batch` 使用字符串数组 `args`。下面的检查保持只取第一名。传大整数时，从精确整数或原始十进制文本生成参数。需要保留返回值精度时，参见[跨语言交付大整数](#跨语言交付大整数)。
+
+```json
+{"script":"jsonl.sum_by(.tool, .units, 1)\njsonl.at_least(.sum, $floor)","args":["floor=8"]}
+```
+
+Rust 宿主可编译一次，重复绑定。用 `Template::compile_for` 可以在编译时顺便核对输入字段。每次 `bind` 产生独立的 `Program`，绑定失败不会影响旧程序。
+
+```rust
+let template = mica::Template::compile(
+    "jsonl.sum_by(.tool, .units, 1)\njsonl.at_least(.sum, $floor)"
+)?;
+let first = template.bind(&["floor=8"])?;
+let second = template.bind(&["floor=9"])?;
+assert_eq!(first.counts(log)?.groups, 2);
+assert_eq!(second.counts(log)?.groups, 1);
+```
+
+这里的 `log` 是[工具日志](examples/usage.jsonl)的字节切片。若宿主已有接收门槛的函数，直接传参即可。
 
 ### 检查阶段有哪些工具耗时至少 50 毫秒？
 
@@ -180,9 +1267,11 @@ jsonl.select(.path: text, .bytes: int)
 
 [第二份脚本](examples/slow-tools.mica)保留耗时至少 50 毫秒的工具调用。下游会分别收到 `build` 的 130 和 70 毫秒两条记录。两份脚本都按输入顺序逐行输出 JSON，只保留列出的字段。
 
-**什么时候可以交给下游？** `jsonl.select` 必须是简写的最后一行。至少选一列，列名不能重复。每行的输出列和筛选列都必须恰好出现一次，即使这一行会被过滤。要求 `text` 为字符串，`int` 为有符号 64 位整数。路径可以超过分组键的 128 字节限制，仍受每行 16 KiB 的输入限制。空输入报错，有输入但无匹配时正常退出且输出零字节。
+**什么时候可以交给下游？** `jsonl.select` 必须是简写的最后一行。至少选一列，列名不能重复。每行的输出列和筛选列都必须恰好出现一次，即使这一行会被过滤。要求 `text` 为字符串，`int` 为有符号 64 位整数。路径可以超过分组键的 128 字节限制，仍受每行 16 KiB 的输入限制。空输入报错，默认有输入但无匹配时正常退出且输出零字节。也可以[写出末尾记录数](#确认清单已交付完毕)。
 
-[读取器](src/stream/select.rs)扫描一次，在内存中暂存编码后的输出，最多交付 32 MiB。首行也要等输入校验完毕才写出。遇到坏行时标准输出为空。写出过程本身仍可能出错，接收方应先检查退出状态再使用结果。仅支持 `check` 和标准输入上的 `run`。不能搭配 `--top-only`、清单、持久化任务或 MCP。
+[读取器](src/stream/select.rs)扫描一次，在内存中暂存编码后的输出，最多交付 32 MiB。筛选、标识和输出合计用到的不同字段不超过 4 个时，行内的临时列表无需单独分配堆内存。更多列会自动扩展。转义文本、唯一性索引和输出仍可能分配内存。
+
+首行也要等输入校验完毕才写出。遇到坏行时标准输出为空。写出过程本身仍可能出错，接收方应先检查退出状态再使用结果。可用本地 `check`、从标准输入或 [`--parts`](#多份文件合计一次) 读取的 `run` 以及 Rust 的 `Program::run` 或 `Program::run_parts`。不能搭配 `--top-only`、`--manifest`、持久化任务或 MCP。
 
 **已有工具怎么选？** 已知字段类型时，短 jq 就够了。已有 Python 进程可直接调用[函数](examples/project_rows.py)。需要单独启动脚本并检查字段时，可以比较 Mica 和先收集再输出的 jq。
 
@@ -206,6 +1295,175 @@ python3 examples/select_rows.py --compare
 | 调用 · 2,048 | 9.398 | 13.784 | 15.605 | 34.484 | 7.370 |
 
 [复现程序](examples/select_rows.py)和[逐次记录](evidence/select-cost.json)使用 macOS arm64、Mica 0.22.0、jq 1.7.1 和 Python 3.14.4。较大输入是把原文件重复 256 次。最大的输出只有 45,056 字节。已有 Python 进程在四组中都最快。原始小文件上，先收集再输出的 jq 也略快于 Mica。样本很少，不能据此估算 Agent 编写、修正、模型费用或真实工具执行的节省。记录中的峰值内存仅覆盖子进程。
+
+### 确认清单已交付完毕
+
+[文件清单](examples/files.jsonl)中，最大的文件有 8,192 字节。如果只转发至少 8,193 字节的文件，接收方如何区分确实没有命中和根本没收到数据？给 `select` 和 `read` 都加 `"counted"`。
+
+```sh
+./target/release/mica run -e 'jsonl.at_least(.bytes, 8193)
+jsonl.select(.extension: text, .bytes: int, "counted")' < examples/files.jsonl |
+./target/release/mica run --top-only -e 'jsonl.read("counted")
+jsonl.at_least(.bytes, 8193)
+jsonl.count_by(.extension, 2)'
+```
+
+上游输出一行 `["rows",0]`，下游得到 `[]`。两处都改为 8,192 时，上游交出一个对象，再写 `["rows",1]`，下游得到 `[{"key":"map","count":1}]`。管道仅演示两端，宿主采用结果前要确认两端都成功退出。
+
+* **交付格式。** 每行一个数据对象，最后另起一行写 `["rows",N]`，N 为本份实际交付的对象数，使用非负 JSON 整数。转发时保留这一行。零字节、缺少末行、数目不符、末行重复或后面还有内容都会报错。接收端不会交出部分结果或为这份输入创建任务。若要求[指定记录存在](#要求输入中有指定记录)，零行仍然无法通过。
+* **多文件。** [`--parts`](#多份文件合计一次) 分别检查每份文件的末行，再按完整输入交付一个结果。用 `select` 合并输出时只写一次总数。标记计入 `input_bytes` 和 32 MiB 预算，数据行号、`rows`、`matched` 和 50 万行上限只数对象。每行含换行最多 16 KiB。
+* **检查两端。** [`check --from-select`](#检查两段脚本之间的交接) 和 `mica_check` 会核对发送端 `output_counted` 与接收端 `input_counted`。Rust 宿主查看 `SelectionSpec.output_counted` 和 `MatchConditions.input_counted`。未启用时计划省略对应字段。转发大整数时发送端加 `--quote-wide-ints`，接收端写 `jsonl.read("quote_wide", "counted")`。完整写法为 `rows = jsonl.read(run, "quote_wide", "counted")`。
+* **适用边界。** 如果漏掉最后一笔退款，剩余行仍是合法 JSON 对象。末行检查能发现少行或缺尾，不能发现等量替换、重排或整份文件缺失。按需要另行[核对输入字节](#核对宿主批准的输入)或[核对整份清单](#核对整份文件清单)。要防止上游过早删行，使用 [`--preserve-matches`](#防止上游筛掉下游需要的行)。只接收对象的工具继续使用普通 JSONL。
+
+### 跨语言交付大整数
+
+**超出 8 PiB 配额 1 字节，宿主能看出来吗？** 下面两条记录的字节数都能用 JavaScript 的 `Number` 精确表示。它们合计 9,007,199,254,740,993 字节，默认的 `JSON.parse` 会把这个数读成 9,007,199,254,740,992，刚好等于配额。同样的舍入还会把相邻的两个大整数事件编号合并成一个。
+
+```sh
+printf '%s\n' '{"extension":"map","bytes":4503599627370496}' \
+  '{"extension":"map","bytes":4503599627370497}' |
+  ./target/release/mica --quote-wide-ints run examples/size-short.mica
+```
+
+结果中 `top[0].sum` 是 `"9007199254740993"`。开启 `--quote-wide-ints` 后，绝对值达到 2⁵³ 的整数以十进制字符串交付，较小的整数仍是 JSON 数字。只转换约定为整数的字段，保留文本键的原样。下面的 JavaScript 在读到缺失值或不安全的数字时抛错，宿主应暂停决定。
+
+```js
+function micaInt(value) {
+  if (Number.isSafeInteger(value)) return BigInt(value);
+  if (typeof value === "string" && /^-?(0|[1-9][0-9]*)$/.test(value)) {
+    return BigInt(value);
+  }
+  throw new TypeError("expected an exact Mica integer");
+}
+const overQuota = micaInt(report.top[0]?.sum) > 9007199254740992n;
+```
+
+**先确认合计真的相等，再比较笔数。** 两个独立任务各交一名候选，宿主只有一个名额。[交接测试](tests/acceptance.py)里的每一笔都在安全整数范围内。`lint` 两笔合计 9,007,199,254,740,993，`build` 三笔合计 9,007,199,254,740,992。普通 JSON 数字经 `JSON.parse` 后打平，按笔数会误选 `build`。此时再转 `BigInt` 已经晚了。
+
+同一输入可直接让 Mica [按两项排序](#按两项排序)取第一名。确实要比较两份独立结果时，双方都用 `--quote-wide-ints`，按 `micaInt(a.sum) > micaInt(b.sum)` 比较合计。只有 `micaInt(a.sum) === micaInt(b.sum)` 时才比较笔数。直接比较字符串也可能出错，例如 `"9999999999999999"` 会排在 `"10000000000000000"` 前面。若同一工具的记录分散在多份输入中，应[先合并明细再排名](#多份文件合计一次)，只比较每份的第一名可能漏选。
+
+在 `check`、`run` 和读取任务时使用同一选项。它覆盖筛选下界、范围上下界、整数等值条件、整数分组键、排名、`--top-only`、清单和 `jsonl.select` 的整数列。启动 MCP 时用 `mica --quote-wide-ints serve`。解析工具返回的 `content[0].text` 后，取任务的 `summary` 作为上面的 `report`。分页以实际返回字节数为准，沿 `next_after` 读到末页。用 `Program::compile` 或普通 `Template::bind` 得到程序后，Rust 宿主可按次调用 `program.run_with_integers(input, mica::JsonIntegers::QuoteWide)`。
+
+每个加引号的整数多占两个字节。默认输出、输入类型、求和范围、已存摘要和请求编号不变，旧任务可以直接读回。宿主若用 Python 的 `json.loads` 等能精确读取 64 位整数的解析器，沿用默认格式即可。
+
+也要保留输入精度。9,007,199,254,740,993 和 −9,007,199,254,740,992 的净额是 1。若宿主先用双精度浮点数读入再转发，净额可能变成 0，导致漏审。请直接传原始 JSONL，或用精确整数生成输入。输出选项无法修复已舍入的值。中途必须重新编码时，可[核对选列值](#重新排版后核对选列值)。
+
+### 重启后保留大整数
+
+同一份报告可能由一个进程提交，另一个进程读待办，再由第三个进程按编号派单。`--quote-wide-ints` 只影响本次调用。若后续进程漏传选项，JavaScript 可能把相差 1 的两个编号当成同一个。需要每次交付都保留大整数时，在脚本的返回值上声明 `"quote_wide"`。
+
+```text
+rows = jsonl.read(run)
+sizes = jsonl.sum_by(rows, .extension, .bytes, 3)
+reply = await llm.analyze(sizes)
+return report(run, sizes, reply, "quote_wide")
+```
+
+上面的 [8 PiB 例子](#跨语言交付大整数)超出配额 1 字节。即使新进程不传选项，`show`、`pending --details` 和对应的 MCP 工具仍会在 `summary.top[0].sum` 交付 `"9007199254740993"`。用 `micaInt` 做整数比较。只核对请求编号无法判断返回值的编码。
+
+* **同步报告**　完整写法用 `return report(run, sizes, "quote_wide")`。短写法在汇总和组筛选之后，最后加一行 `jsonl.report("quote_wide")`。
+* **转发明细**　用 `jsonl.select(.id: int, .tool: text, "quote_wide", "counted")`。不需要末尾计数时可省略 `"counted"`。接收方单独声明 `jsonl.read("quote_wide", "counted")`。[检查交接](#检查两段脚本之间的交接)时会从选列推导格式。输出声明不改变输入要求。
+* **核准规则**　格式只能写成字面量。`check --pin` 和开启 `pin` 的 `mica_check` 返回的 `plan.output_integers` 标明脚本要求，外层 `output_integers` 是本次生效的格式。声明后两项均为 `"quote_wide"`。重复添加命令行选项不会改变程序摘要。删掉声明会改变摘要。Rust 的 `ReportSpec` 和 `SelectionSpec` 新增 `output_integers`，用结构体字面量时须填写该字段。用 `program.output_integers(requested)` 查询生效格式。
+* **保存与回读**　完整摘要中的 `"output_integers":"quote_wide"` 和引号都计入 8 KiB。未声明的脚本仍按普通数字保存。混合读取新旧任务时，给读取命令加 `--quote-wide-ints`，或逐份核对声明再使用。已经被宿主舍入的数据无法恢复。
+
+### 在 JavaScript 中查找组合键
+
+假设 `["a","b,c"]` 超额 1 个单位，`["a,b","c"]` 恰好用完配额。用 `obj[key] = sum` 建表会把两组都写到 `"a,b,c"`，排在后面的第二组会覆盖第一组。直接把数组当作 `Map` 的键时，用内容相同的新数组也查不到原值。
+
+宿主已核准 `jsonl.sum_by([.project, .tool], .units, all)` 及输入，并用 `--quote-wide-ints` 取得完整报告。若要多次查表，保留字段顺序，用 `JSON.stringify` 给每对文本编码。下面沿用上面的 `micaInt`。这笔复核必须找到指定组合，缺失时停止决定。
+
+```js
+function usageByPair(report) {
+  if (JSON.stringify(report.sum_by) !== '["project","tool"]' ||
+      report.value !== "units" || report.limit !== "all" ||
+      report.top.length !== report.groups) throw new Error("unexpected grouping");
+  const totals = new Map();
+  for (const {key, sum} of report.top) {
+    if (!Array.isArray(key) || key.length !== 2 ||
+        !key.every(x => typeof x === "string")) throw new Error("invalid pair");
+    const id = JSON.stringify(key);
+    if (totals.has(id)) throw new Error("duplicate pair");
+    totals.set(id, micaInt(sum));
+  }
+  return totals;
+}
+const totals = usageByPair(report);
+const units = totals.get(JSON.stringify(["a", "b,c"]));
+if (units === undefined) throw new Error("missing pair");
+const needsReview = units > 9007199254740992n;
+```
+
+配额固定且只需超额名单时，在脚本末尾加 `jsonl.above(.sum, 9007199254740992)` 即可，宿主直接遍历结果。JavaScript 的 `Number` 给这项配额加一仍等于原值，若用作 `at_least` 的下界会误收恰好用完配额的组。
+
+### 合并两份复核名单
+
+如果能在提交前确定总名额，用 [`merged`](#两份排名共用复核名额) 在交付前核对。已有 `separate` 报告也能在宿主中合并。
+
+当同一组只需复核一次时，保留它上榜的全部原因。假设宿主已核准 `jsonl.group_by([.team, .tool], .units, separate, with_ties(1))`。`["a","b,c"]` 用量为 3 和 3，`["a,b","c"]` 为 4 和 1。两个组都按次数上榜，前者还按合计上榜。两份名单共三项，需要复核两个组。
+
+```js
+function reviewGroups(report) {
+  if (report.rank_by !== "separate" || report.limit?.with_ties !== 1 ||
+      JSON.stringify(report.group_by) !== '["team","tool"]') {
+    throw new Error("unexpected ranking");
+  }
+  const reviews = new Map();
+  for (const reason of ["count", "sum"]) {
+    for (const {key} of report.top[reason]) {
+      if (!Array.isArray(key) || key.length !== 2 ||
+          !key.every(x => typeof x === "string")) throw new Error("invalid pair");
+      const id = JSON.stringify(key);
+      const review = reviews.get(id) ?? {key, reasons: []};
+      review.reasons.push(reason);
+      reviews.set(id, review);
+    }
+  }
+  return [...reviews.values()];
+}
+```
+
+把完整摘要传给 `reviewGroups`。该函数只合并同一份摘要里的重复键。重试同一请求时，外部操作仍由宿主结合请求标识和分组键去重。
+
+### 读回宿主转发的大整数
+
+如果 JavaScript 必须解析再转发每行数据，发送端先用 `--quote-wide-ints` 输出选中的字段。宿主保留数字和字符串的类型。接收脚本的第一条指令指定读取格式。
+
+```sh
+printf '%s\n' '{"tool":"build","units":9007199254740993}' \
+  '{"tool":"build","units":-9007199254740992}' |
+  ./target/release/mica --quote-wide-ints run -e 'jsonl.select(.tool: text, .units: int)' |
+  ./target/release/mica run -e 'jsonl.read("quote_wide")
+jsonl.sum_by(.tool, .units, 1)
+jsonl.at_least(.sum, 1)'
+```
+
+这里用管道展示两端。中间的两笔用量带引号，即使逐行经过 `JSON.stringify(JSON.parse(line))`，接收端仍得到 `{"key":"build","sum":1}`。上游能原样传递输入时，直接读取原始 JSONL 即可。
+
+**第 21 个工具超额 1 个单位，名单里能看到它吗？** [交接用例](tests/acceptance.py)中，`build` 的用量为 9,007,199,254,740,993，前面还有 20 个用量更高的工具。普通 JSON 数字经过 JavaScript 转发后，`build` 落回配额内，此时 `groups` 和名单长度都是 20。精确保留整数后，`groups` 为 21。要把全部超额工具交给宿主，下游还要用 [`all`](#交付所有达标组)。
+
+```text
+jsonl.read("quote_wide")
+jsonl.sum_by(.tool, .units, all)
+jsonl.at_least(.sum, 9007199254740993)
+```
+
+* 完整写法以 `rows = jsonl.read(run, "quote_wide")` 开头。输入格式固定在脚本内，不能用参数替换。`--fields` 仍声明 `.units: int`。只输出加引号的大整数不会改变读入方式。
+* 对脚本引用的整数列，绝对值小于 2⁵³ 时用 JSON 整数，达到 2⁵³ 时必须用十进制字符串。字符串只允许数字和可选的开头负号，禁止前导零、加号和空格。所有值都必须在有符号 64 位范围内。文本列保留原样。转发后的每行含换行符仍限 16 KiB。
+* `check`、`mica_check` 和完整汇总报告用 `input_integers` 标明 `"quote_wide"`。省略表示默认只接受 JSON 数字。Rust 宿主可查看 `Program::input_integers()` 和 `MatchConditions::input_integers`。更换读取格式时要使用新任务号。
+
+**发布窗口前一纳秒的通过记录能算本次通过吗？** 假设窗口从 `1700000000000000000` 纳秒开始。宿主要求窗口内至少有一次 `publish` 通过，且没有一次失败。下游可以这样写。
+
+```text
+jsonl.read("quote_wide")
+jsonl.require_row(.signature == "publish", .status == "passed", .time_ns >= $since)
+jsonl.at_least(.time_ns, $since)
+jsonl.equals(.status, "failed")
+jsonl.count_value(.signature, "publish")
+```
+
+上游选出 `.signature: text, .status: text, .time_ns: int` 时用 `--quote-wide-ints`。普通数字 `1699999999999999999` 经 JavaScript 转发会被舍入到窗口起点，过早的记录也会让检查通过。保留原值时，只有旧记录就会报错。若恰好在起点通过且没有失败，命令成功返回零命中。宿主先查退出状态，再查结果。
+
+审批计划也有同样的风险。以十进制文本传入 `--arg since=1700000000000000000`，用 `mica check --quote-wide-ints` 核准 `require_rows` 和行筛选里的两个下界。JavaScript 按原字符串或 `BigInt` 核对。先转成 `Number` 会让相差一纳秒的这两份计划看起来相同。
 
 ### 在 Rust 进程内运行
 
@@ -232,7 +1490,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-每次调用都使用独立的输入、计数器和输出。一次失败后，仍可复用同一个程序。摘要末尾带换行，逐行筛选返回 JSONL，无匹配时返回零字节。宿主提供有限输入并控制并发。库沿用扫描器的限制，执行时不需要 CLI 工作目录、共享扫描槽或任务数据库。带 `await` 的脚本仍需持久化任务。当前接口面向 Rust，尚无 Python 绑定。
+每次调用都使用独立的输入、计数器和输出。一次失败后，仍可复用同一个程序。摘要末尾带换行，逐行筛选返回 JSONL，无匹配时默认返回零字节。宿主提供有限输入并控制并发。库沿用扫描器的限制，执行时不需要 CLI 工作目录、共享扫描槽或任务数据库。带 `await` 的脚本仍需持久化任务。当前接口面向 Rust，尚无 Python 绑定。
 
 **计算本身需要多久？** 从内存中的 JSONL 字节开始，到编码后的逐行结果就绪为止。[Rust 宿主](examples/embedded.rs)和 [Python 宿主](examples/embedded.py)分别在各自进程内计时。下表为 macOS arm64 上四轮的中位数，单位为微秒，使用 Python 3.14.4 和 Rust 发布构建。
 
@@ -270,7 +1528,33 @@ let decision = match rule.matched(&input[..])? {
 
 [Rust 宿主](examples/decision.rs)先放行[原始构建](examples/files.jsonl)，再用同一规则检查 [app.js 增大的构建](examples/files-grown.jsonl)，结果变为送审。在第二份清单上把门槛降到 2 KiB，vendor.js 也命中，宿主建议拆包。新规则运行成功后才替换旧规则。字段写错会返回错误，旧规则仍可用。
 
-`Program::matched` 直接返回分组排名截断之前的命中数，省去宿主解析 JSON 的步骤。Mica 仍校验和编码完整报告。即使只显示排名第一的组，也可能有多行命中。需要 `jsonl.select` 的逐行结果时用 `run`。
+**两条规则都返回零，能放心替换吗？** 在原始清单上，把 `.extension` 写成 `.path` 也得到零。两个字段都是文本。到了第二次构建，错误规则仍返回零，宿主就会放行本该送审的文件。上面的脚本由宿主提供。接受别人提议的规则时，可以在运行前核对哪些行会计入 `matched`。
+
+```rust
+use std::collections::BTreeMap;
+let approved = mica::MatchConditions {
+    input_integers: mica::JsonIntegers::Numbers,
+    input_counted: false,
+    require_selection: None,
+    require_unique: BTreeMap::new(),
+    require_rows: &[],
+    require_ranges: &[],
+    equals_int: BTreeMap::new(),
+    equals: BTreeMap::from([("extension", "js")]),
+    at_least: BTreeMap::from([("bytes", 8192)]),
+    above: BTreeMap::new(),
+    compare_int: &[],
+};
+if rule.match_conditions() != Some(approved) {
+    return Err("unexpected match conditions".into());
+}
+```
+
+宿主独立给出允许的条件。逐项比较完整的条件可以发现新增或遗漏的约束。`Program::match_conditions` 查看编译后的 JSONL 汇总规则，字段名不带点号。`equals` 包括 `count_value` 和 `sum_value` 指定的键，文本已经过 JSON 解码。`equals_int` 保留精确匹配的整数，`at_least` 和 `above` 分别保留含等号和严格下界，`compare_int` 列出两列之间的行筛选条件。`require_unique` 记录[唯一标识](#声明唯一标识)各列的类型。`require_rows` 按顺序保存[必需记录](#要求输入中有指定记录)的条件。没有这些约束时，各表为空，`compare_int`、`require_rows` 和 [`require_ranges`](#交付前检查整数范围) 都为 `&[]`。`select` 和 CI 脚本返回 `None`。提交前，宿主也可核对 [`mica check` 或 `mica_check`](#在提交前检查字段) 返回的 `require_unique`、`require_rows`、`require_ranges`、`equals`、`equals_int`、`at_least`、`above`、`compare_int` 及 `only_key` 对应的分组字段。
+
+这些条件仅说明报告成功时哪些行计入命中数。它们不保证分组、求和或排名符合任务要求。`Program::matched` 直接返回排名截断之前的命中数，仍校验和编码完整报告。即使只显示排名第一的组，也可能有多行命中。需要 `jsonl.select` 的逐行结果时用 `run`。
+
+下表保留加入宿主条件核对前的测量。
 
 | 宿主起点 | Rust 函数 | Python 函数 | Mica 再解析报告 | Mica matched |
 | --- | ---: | ---: | ---: | ---: |
@@ -284,6 +1568,65 @@ cargo build --release --locked --bin mica
 cargo build --release --locked --example decision
 python3 examples/decision.py
 ```
+
+### 同样命中五行，复核名单为什么变了？
+
+只看用量为正的调用，按工具累计用量，送审前三名。[工具日志](examples/usage.jsonl)里有五条这样的记录，涉及四个工具。按 `.units` 求和，入选的是 `build`、`lint`、`test`。误把求和列写成 `.duration_ms`，筛选和字段类型检查都通过，`test` 却被 `format, lint` 挤出前三。
+
+宿主若接受候选脚本，可以像[复核示例](examples/field_check.rs)一样，独立写明要交付的结果，打开输入前用 `Program::report_spec` 核对。核对通过后运行同一个程序。
+
+```rust
+use mica::{GroupLimit, MatchConditions, Metric, ReportSpec};
+use std::collections::BTreeMap;
+
+let approved = ReportSpec {
+    output_integers: mica::JsonIntegers::Numbers,
+    conditions: MatchConditions {
+        input_integers: mica::JsonIntegers::Numbers,
+        input_counted: false,
+        require_selection: None,
+        require_unique: BTreeMap::new(),
+        require_rows: &[],
+        require_ranges: &[],
+        equals_int: BTreeMap::new(),
+        equals: BTreeMap::new(),
+        at_least: BTreeMap::from([("units", 1)]),
+        above: BTreeMap::new(),
+        compare_int: &[],
+    },
+    group_by: vec!["tool"],
+    group_types: vec![mica::FieldType::Text],
+    metric: Metric::Sum("units"),
+    require_sum: None,
+    require_top: &[],
+    require_pairs: BTreeMap::new(),
+    per_group: &[],
+    min_growth_rate: None,
+    min_prior_count: None,
+    min_excess: None,
+    min_headroom: None,
+    min_count_share: None,
+    min_sum_share: None,
+    max_count_share: None,
+    max_sum_share: None,
+    max_count: None,
+    max_sum: None,
+    max_mean: None,
+    min_total: None,
+    limit: GroupLimit::Top(3),
+};
+if candidate.report_spec() != Some(approved) {
+    return Err("unexpected tool ranking".into());
+}
+```
+
+Rust 的 `ReportSpec.group_by` 和 `group_types` 分别列出字段名和类型，始终保持脚本中的顺序，单字段也一样。交换[分组字段](#按多个字段分组)会改变交付的键和同分次序，宿主应核对完整列表。
+
+`Metric::Count` 按行计数。`limit` 用 `GroupLimit::Top(k)` 表示数字名额，指定键时为 `Top(1)`。`GroupLimit::WithTies(k)` [保留末位并列组](#保留末位并列组)，`GroupLimit::RejectSplitTies(k)` [在并列跨过名额时停止](#固定名额遇到并列时停止)，`GroupLimit::All` 要求[列全达标组](#交付所有达标组)。`select` 和 CI 脚本返回 `None`。在[原始清单](examples/files.jsonl)上，按扩展名求和取前三和取前四的报告逐字节相同。新增第四种符合条件的扩展名后，取前四的规则才会多交出一项。
+
+通过 CLI 或 MCP 提交前，用 `mica check` 或 `mica_check` 核对同一份脚本的行筛选条件、分组键、求和列 `value` 或 [`indicator` 条件](#按命中占比排名)、组门槛、`limit` 和 `wait`。单项报告检查 `count_by` 或 `sum_by` 及 `min_total`。同时计数与求和时检查 `group_by`、`rank_by` 和可选的 `count_if`、`min_count`、`min_sum`、`min_mean`、`min_growth_rate` 和 `require_sum`。Rust 的 `Metric::CountAndSum` 包含求和列、[排名优先级](#按两项排序)、计数条件和各项下界，此时 `min_total` 为 `None`。在 `ReportSpec.require_sum` 核对合计范围，在 `ReportSpec.per_group` 核对[每组的门槛列](#每组有自己的门槛)。`match_conditions()` 说明输入约束和哪些行计入 `matched`，用 `report_spec()` 检查 `count_if` 或 `Metric::Indicator` 中的条件。
+
+使用数字名额时，运行后要用完整摘要确认 `groups` 是否等于每份名单的长度。检查 `top`，或在[分别排名](#分别按次数和合计排名)时检查 `top.count` 和 `top.sum`。`--top-only` 缺少组数。若任务始终是按同一列筛选、求和取前三，可直接用[已有函数](examples/sum_three.py)。
 
 ### 脚本更短，整次交接也更短吗？
 
@@ -431,9 +1774,174 @@ jsonl.sum_by(.extension, .byte, 3)'
 
 运行 `python3 tests/readme.py Walkthrough.test_missing_fields` 可[逐一核对](tests/readme.py) 30 份简写中的 67 处字段引用。每次只给一处加上 `_x`。67 次均报告缺失的字段名和用途。这个实验检验报错信息，Agent 能否据此改对仍待验证。
 
-**宿主已经知道字段名吗？** Rust 宿主可用 `Program::compile_for(source, lookup)` 在打开输入前检查 JSONL 脚本。查询函数接收不带点号的字段名，返回 `Some(FieldType::Int)`、`Some(FieldType::Text)` 或 `None`。不匹配时，[FieldError](src/plan.rs) 给出行号、参数位置、字段名和类型。查询函数只在编译时运行。未知字段布局或 CI 脚本仍用 `Program::compile`。
+### 在提交前检查字段
 
-运行 `cargo run --locked --example field_check`，看[宿主怎样处理提议的规则](examples/field_check.rs)。字段拼错时，读日志前就能反馈位置。把 50 毫秒写成 51 毫秒时，需要一条恰好 50 毫秒的公开样例才能发现差异。日志本身缺列时，宿主暂缓决定，把数据错误留在本地。样例只能核对覆盖到的情况。
+宿主知道输入的字段和类型时，可以先核对脚本，再决定是否提供数据。把 `.bytes` 写成 `.byte` 时，下面的命令会直接指出第 2 行第 2 个参数有误。
+
+```sh
+./target/release/mica check --fields '.extension: text, .bytes: int' examples/size-short.mica
+```
+
+声明使用 `jsonl.select` 的列写法，最多 4,096 个 UTF-8 字节。列出脚本可用的 JSONL 字段，每个字段只声明一次。输入可以有其他列。省略声明时仍按脚本本身检查。CI 脚本使用固定字段，不接受这项声明。
+
+MCP 宿主可把下面的参数传给 `mica_check`，无需提供文件名或任务号。
+
+```json
+{"script":"jsonl.at_least(.bytes, 1024)\njsonl.sum_by(.extension, .bytes, 3)","fields":".extension: text, .bytes: int"}
+```
+
+工具返回汇总脚本的计划。宿主可以独立写下预期计划，对照解码后的对象。下面这份计划要求按扩展名累计字节，取前三名，不等待回复。
+
+```json
+{"at_least":{"field":"bytes","value":1024},"limit":3,"sum_by":"extension","value":"bytes","wait":false}
+```
+
+只声明允许使用的列。如果还允许 `.path: text`，把分组列换成 `.path` 也能通过类型检查。在[示例清单](examples/files.jsonl)上，两种写法都命中 4 行，后者却把 `js` 的 6,144 字节拆成 4,096 和 2,048。若每组达到 5 KiB 就要复核，宿主会漏掉这一组。发现 `sum_by` 变成 `path` 时应停止提交。检查本身不会授权或提交任务。需要逐行结果时，用[本地命令或 Rust 接口](#下游需要逐行清单时)。
+
+默认情况下，单独检查汇总脚本后，在同一会话中，下一次 `mica_submit` 或 `mica_batch` 可复用同一份源码的编译结果。每次都要传全参数。检查不锁定参数值，宿主应提交刚核准的源码和参数。改变源码会重新编译。新检查会重新核对声明，旧模板随会话结束释放。检查多一次往返，固定规则可以直接提交。每次提交仍会读取并校验实际输入。
+
+Rust 宿主可用 `Program::compile_for(source, lookup)` 在打开输入前检查 JSONL 脚本。查询函数接收不带点号的字段名，返回 `Some(FieldType::Int)`、`Some(FieldType::Text)` 或 `None`。不匹配时，[FieldError](src/plan.rs) 给出行号、参数位置、字段名和类型。查询函数只在编译时运行。未知字段布局或 CI 脚本仍用 `Program::compile`。
+
+例如，[送审规则](examples/paid-check.mica)第一行把 `.stage` 用作文本。若第三行误写成 `jsonl.at_least(.stage, 1)`，即使之前已经引用过这个字段，宿主仍会收到指向第 3 行第 1 个参数的 `FieldError`。没有字段声明时，编译器也会指出 `.stage` 在脚本中同时用作文本和整数。
+
+运行 `cargo run --locked --example field_check`，看[宿主怎样处理提议的规则](examples/field_check.rs)。恰好 50 毫秒的样例能发现把下界写成 51 的错误。改成 40，或把最后一行改成统计任意工具的 `jsonl.count_by(.tool, 1)`，原有两组样例都会通过。在[原始日志](examples/usage.jsonl)上，正确规则命中 0 次，这两种改法分别命中 1 次和 2 次。宿主核对 `match_conditions()` 后会在打开日志前拒绝这两种提案。日志本身缺列时，宿主暂缓决定。
+
+### 运行宿主核准的程序
+
+[清单脚本](examples/size-short.mica)按扩展名汇总四个文件。核准后若把 `.extension` 改成 `.path`，仍命中四行，宿主却看不到合计 6,144 字节的 `js` 组。只核对输入摘要发现不了这次改动。下面用 jq 将完整计划与宿主独立给出的规则比对，通过后才取程序摘要。
+
+```sh
+exe=./target/release/mica
+rule=examples/size-short.mica
+approved=$("$exe" check --pin "$rule" | jq -er '
+  select(.output_integers == "numbers" and .plan == {
+    at_least:{field:"bytes",value:1024},
+    sum_by:"extension",value:"bytes",limit:3,wait:false
+  }) | .program_sha256') &&
+"$exe" run "$rule" --program-sha256 "$approved" < examples/files.jsonl
+```
+
+* **命令行**　在 `run`、`submit` 或 `batch` 时传入核准的 `program_sha256`，沿用原脚本、参数和整数输出设置。Mica 在打开输入前核对。不一致时报错，不输出报告，也不新建任务。摘要涵盖源码原文（包括换行）、参数名和原始值、绑定后的计划和整数输出方式。参数顺序可以调整。直接使用检查返回的摘要。更换构建版本后可能需要重新检查。
+* **MCP**　调用 `mica_check` 时加 `"pin":true`，先核对 `plan` 和 `output_integers`。检查单份汇总脚本后，把 `program_sha256` 交给 `mica_submit` 或 `mica_batch`，省略 `script` 和 `args`。同一会话可以多次引用这份已编译程序和已绑定的值。每次仍要指定任务，重新读取并校验输入。下一次检查即使失败也会清除原来的程序。重连后重新检查并与原先核准的摘要比对。查不到摘要会报错。省略摘要时仍按普通提交处理，此时省略源码会执行默认脚本。
+* **两段交接**　一起用 `--from-select` 和 `--pin` 时，返回的 `from_select` 和 `consumer` 各带计划、整数输出方式和摘要。分别在命令行使用对应的摘要。上游运行时的 `--quote-wide-ints` 要与检查时的 `--from-quote-wide-ints` 一致。检查选列或使用 `--from-select` 时，MCP 不保留可提交的汇总程序。[分段汇总联查](#检查分段汇总的交接)加 `pin` 后，MCP 默认保留接收程序。把请求清单放在 `from_partials.requests` 时，默认只保留生产程序。另加 [`merge`](#在批准原件时确定最终复核任务) 可同时保留两端。
+* **Rust**　`Program::compile_with_digest(source, &args, output)` 返回程序和摘要。它和 `ReportTemplate::bind` 返回的程序都保留摘要对应的整数格式。`run(input)` 直接沿用，`counts` 和 `matched` 也按此格式核对大小。显式指定的格式若会改变结果编码，运行前就会拒绝，不读取输入，也不打开清单中的文件。检查上下游交接时同样核对生产程序的格式。
+
+例如，两份文件的字节数都在 JavaScript 安全整数范围内，合计却比 `2^53` 多 1。用 `QuoteWide` 核准后，直接调用 `run` 会交付 `"9007199254740993"`。核准前用 `program.output_integers(output)` 确认实际格式能满足接收方要求。`report_spec()` 和 `selection_spec()` 的 `output_integers` 只反映脚本声明。需要其他进程读回时也保留引号，请[在脚本中声明格式](#重启后保留大整数)。
+
+[发布窗口](#读回宿主转发的大整数)的起点也可能在**提交参数**时被舍入。即使每行数据逐字节不变，JavaScript 把 `1700000000000000001` 转成 `Number` 再拼回参数，也会让早一纳秒的记录参与本轮决定。核对原来批准的程序摘要会在读取输入前发现变动。
+
+摘要只标识程序。运行权限、输入、任务号和回复时限仍由宿主分别决定。需要时另行[核对批准的输入](#核对宿主批准的输入)。旧任务的请求编号保持不变。涉及[大整数](#跨语言交付大整数)时，检查和执行都使用 `--quote-wide-ints`，精确核对下界。宿主已经误认的舍入值无法靠摘要纠正。
+
+### 提交前记录请求编号
+
+两笔扣款从 6 和 4 改成 7 和 3，扣除 2 以后，`build` 仍是三笔合计 8。两份报告完全一样。如果首次提交的回执没有保存，原文件又已更新，重新提交只能检查现在的文件。可在交付前记录预期请求编号，之后只读核对原任务。
+
+把下面的记录保存为 `approved.json`。摘要取自原始[用量日志](examples/usage.jsonl)的完整字节。实际使用时应在批准原件时取得摘要，保留批准记录。
+
+```json
+[{"id":"cost","input":"usage.jsonl","input_sha256":"64c1bdbcdb47b2273caa18003bea98160c18210eb6f390ad02dc49f9369d4f7f","ttl_seconds":600}]
+```
+
+```sh
+./target/release/mica check --pin --requests approved.json \
+  examples/repeat-review.mica --arg records=2 --arg floor=8
+```
+
+检查不打开本期输入，不创建任务。显式使用 `@report` 时会读取指定的基准摘要。核准计划后保留 `program_sha256` 和按清单顺序返回的 `requests`，每项含 `id` 和 `request`。预期编号不能证明提交成功。
+
+* **提交。** `submit` 可同时传 `--program-sha256` 和 `--request`，并沿用原脚本、参数、文件名和 `--ttl-seconds 600`。前者在读取前核对程序和输出格式。后者在扫描后按实际字节、文件名、任务号、源码、参数和时限核对，失败不会创建或重放任务。读取端的整数选项不改变请求编号。`batch` 将 `request` 放在每个任务里，各自核对。`run --manifest` 无持久化请求。
+* **回读。** 将批准时的编号放入 `expected` 后，执行 `mica show cost --request "$expected"`。文件已换也能核对，编号不符不交付摘要。找不到任务时先核实提交状态。读待办时按 `id` 和 `request` 一起核对，再决定是否派单。`resolve` 和 `cancel` 仍核对同一个编号。继续用原工作目录，编号不区分两个目录中完全相同的提交。
+* **清单。** 允许 1–100 个不同任务号。每项可指定 `ttl_seconds`，省略表示无时限。每份文件必须带 `input_sha256`。一个任务使用多份文件时，`input` 是[有序数组](#核对整份文件清单)，还可核对整份清单摘要。选列没有任务编号。普通成对检查为下游汇总计算编号。联查分段汇总时，也可以选择[为上游计算编号](#检查分段汇总的交接)。
+* **MCP 与 Rust。** `mica_check` 用 `pin: true` 和 `requests` 数组。提交时仍要显式传入 `request` 才检查该编号。`mica_show` 可直接使用一条 `{id, request}`，也可将清单传给[已有的读取函数](examples/selection.py)。Rust 用 [`RequestPlan::compile_with_digest`](src/request.rs) 绑定汇总脚本，再用 `for_input`、`for_parts` 或 `requests` 计算编号。
+
+### 检查两段脚本之间的交接
+
+[上游脚本](examples/slow-tools.mica)保留耗时至少 50 毫秒的调用，交出两列。宿主可以在打开日志前，确认下游脚本能直接读取这些列。
+
+```sh
+./target/release/mica check --from-select examples/slow-tools.mica \
+  --fields '.tool: text, .duration_ms: int' \
+  -e 'jsonl.sum_by(.tool, .duration_ms, 1)'
+```
+
+结果分别列出上游计划 `from_select`、它的输出格式 `output_integers` 和下游计划 `plan`。可选的 `--fields` 描述最初的输入。上游仅用于筛选的列不会自动交给下游。若把这里的求和列改成 `.units`，即使原日志中有该列也会报错。
+
+* [转发大整数](#读回宿主转发的大整数)时，可在 `jsonl.select` 中声明 [`"quote_wide"`](#重启后保留大整数)。若由宿主选择格式，检查命令加 `--from-quote-wide-ints`，真正运行上游时加 `--quote-wide-ints`。如果下游读取整数列，就要用 `jsonl.read("quote_wide")`。两段脚本中任一段要求给大整数加引号，合并检查结果中的大整数都会加引号。每份程序摘要仍按各自的输出格式核对。
+* 上游用 `--from-arg`、下游用 `--arg` 传参。两边同名的参数可以取不同值。通过 `mica_check` 检查时可以这样传入两段源码。
+
+```json
+{"from_select":{"script":"jsonl.at_least(.duration_ms, $n)\njsonl.select(.tool: text, .duration_ms: int)","args":["n=50"],"quote_wide_ints":false},"script":"jsonl.sum_by(.tool, .duration_ms, $n)","args":["n=1"]}
+```
+
+两个计划都需要核对。上游先去掉退款再交出 `.tool` 和 `.units`，仍能通过类型检查，却把 `build` 的净额从 8 改为 10。[Rust 宿主示例](examples/field_check.rs)用 `Program::selection_spec()` 拒绝额外筛选和未获准的列。用 `Program::compile_after(source, &sender, format)` 或 `Template::compile_after` 对照已编译的上游检查下游。
+
+检查后由宿主安排执行。检查选列或两段脚本时不会保留可复用的提交模板。MCP 能检查选列，实际选列由本地 CLI 或 Rust 执行。转交前先核对上游退出状态，普通 JSONL 没有匹配行时单独处理。下游拒绝零字节输入，需要转发零行时可[附上记录数](#确认清单已交付完毕)。如果中间结果没有其他用途，通常直接写成一份汇总脚本更简单。
+
+### 防止上游筛掉下游需要的行
+
+宿主希望在原始日志上找出耗时至少 80 毫秒的调用。已经有一份[选列脚本](examples/slow-tools.mica)只转发耗时至少 50 毫秒的记录。加 `--preserve-matches`，让 Mica 在读取前核对每条可能命中的记录都能通过上游筛选。
+
+```sh
+./target/release/mica check --from-select examples/slow-tools.mica --preserve-matches \
+  -e 'jsonl.at_least(.duration_ms, $ms)
+jsonl.group_by(.tool, .duration_ms, .mean, 1)' --arg ms=80
+```
+
+结果带 `"preserves_matches":true`。把 `ms=80` 改为 `ms=49`，检查会指出上游可能漏掉 `.duration_ms` 为 49 的调用，即使这次日志恰好没有这样的记录。如果业务只关心上游选出的子集，可沿用普通的 `--from-select` 检查。
+
+| 上游提前筛选 | 下游要做的决定 | 为什么会拒绝 |
+| --- | --- | --- |
+| [用量](examples/usage.jsonl)至少 1 | 至少两笔扣款且净额至少 9 才送审 | `count_if` 只限制计数，漏掉 −2 会把 `build` 的 8 算成 10 |
+| [单个文件](examples/files-grown.jsonl)至少 4,096 字节 | 同一扩展名合计至少 9,000 字节就送审 | `js` 的 8,192 和 2,048 必须相加，筛掉后者会漏审 |
+
+* 下游的行筛选和 `count_value`、`sum_value` 指定的键必须保证匹配行通过上游的**每个**条件。条件可以更严格，例如下游精确匹配构建号 42，上游只要求至少 40。下游按 `.used > .cap` 筛行足以保证上游的 `.used >= .cap`，反过来会漏掉相等的行。合计门槛、排名、`indicator` 和 `count_if` 都不能证明哪些行可删除。
+* 每条下游 `require_row` 单独核对。下游若有 `require_unique`，上游一旦可能删行，就要在筛选前对同一组字段检查唯一性。跨文件时把整份输入交给上游[一次检查](#多份文件合计一次)。分开检查各份文件可能漏掉跨文件的重复。
+* 下游若对原始列使用普通的 [`require_range`](#交付前检查整数范围)，可能删行的上游必须在筛选前对同一列检查相同或更窄的范围。上游范围更窄会拒绝更多输入，宿主须批准这个差异。下游的合计范围只在计算出合计后检查。
+* `mica_check` 在 `from_select` 对象中传 `"preserve_matches":true`。Rust 用 `Program::compile_preserving_matches(source, &sender, format)` 或 `Template::compile_preserving_matches`。每次绑定都按实际值核对。与 [`--pin`](#运行宿主核准的程序) 合用时，保存两份程序摘要并核准这对计划。更换脚本、参数或对应的发送端时重新检查。
+* 检查假设原始记录符合字段约定，两端按核准计划执行，转发内容完整。它不会验证被删行中未声明的约束，也不会批准额外输出列。`rows` 和 `input_bytes` 统计接收端实际读取的内容。上游失败时停止交付，普通 JSONL 成功但输出为空时单独处理。要核对转发后的字节，用[输入摘要](#核对宿主批准的输入)。
+
+### 核对宿主批准的输入
+
+宿主可以在转发前记录选列结果的 SHA-256，再让接收端核对实际读到的字节。在[构建清单](examples/files.jsonl)中，如果 4,096 字节的 js 记录重复发送，替换了 2,048 字节的那一行，接收端仍会看到 6 行、194 字节、4 组，第一名仍是 8,192 字节。由于同分时按键名排序，第一名却从 `map` 变成了 `js`。
+
+下面的值对应原清单选出两列后的 194 字节，包含末尾换行。将这份已知结果作为核对依据。
+
+```sh
+./target/release/mica run -e 'jsonl.select(.extension: text, .bytes: int)' < examples/files.jsonl |
+  ./target/release/mica run --top-only \
+    --input-sha256 ae6f7552e01a00903039dfe33623b2d41d2fb8a64deb3ac56eed64e735ac4c28 \
+    -e 'jsonl.sum_by(.extension, .bytes, 1)'
+```
+
+结果为 `[{"key":"map","sum":8192}]`。预期值用 64 个十六进制字符表示。核对计入顺序、空格、转义、换行和被筛掉的行。即使只改了排版，也会报 `input SHA-256 mismatch`。从收到的副本临时计算预期值无法发现此前的遗漏。核对也无法发现发送端在批准前已过滤的退款。
+
+* 单份输入可在 `run` 读取标准输入时或 `submit` 提交时使用 `--input-sha256`。核对失败时不交付结果，不创建或重放任务。核对在扫描时完成，输入仍会被读取。
+* `mica_submit` 的单文件输入用 `input_sha256`。`--parts` 和 `mica_submit` 列表输入可同时[核对整份清单](#核对整份文件清单)和各份文件。`run --manifest`、`batch` 和 `mica_batch` 把它放在每项的 `id`、`input` 旁边。省略表示不要求核对。格式无效会拒绝整个请求。同一文件只扫描一次，每项独立核对。临时清单出错时不输出任何结果，持久化批次逐项提交。
+* Rust 宿主在转发前用 `InputSha256::of(&sent)`，或把已批准的十六进制文本解析为 `InputSha256`。接收时用 `program.run_verified(input, &expected, JsonIntegers::Numbers)` 或 `program.counts_verified(input, &expected)`。同一份编译结果可按次核对不同输入。
+* 预期值属于本次调用，由宿主提供。核准结果仍取决于脚本、参数和实际输入。在相同内容和其他参数下，加上正确的核对值会复用已有任务号对应的回执。
+
+### 重新排版后核对选列值
+
+转发程序用 JavaScript 的 `Number` 读取 `"9007199254740993"`，再把结果写成 `"9007199254740992"`。这仍是格式正确的大整数。扣除 9,007,199,254,740,992 的退款后，净额 1 就会消失。如果中间程序必须重新编码 JSON，先在转发前核准 `jsonl.select` 的输出，再让接收端核对这些字段。
+
+例中发送端使用 `jsonl.select(.tool:text, .units:int, "quote_wide", "counted")`。摘要对应发送端的 100 字节，含末尾计数和换行。下面转发的对象调整了空格和字段顺序。
+
+```sh
+approved=2397a3c5251f9ffbf6f3f3af8d054d08fbddd737550b248031c0b6e62b1a0db5
+printf '%s\n' '{"units": "9007199254740993", "tool": "build"}' \
+  '{"units": "-9007199254740992", "tool": "build"}' '["rows", 2]' |
+  ./target/release/mica run --top-only --arg "approved=$approved" -e '
+jsonl.read("quote_wide", "counted")
+jsonl.require_selection($approved, .tool:text, .units:int)
+jsonl.sum_by(.tool, .units, 1)
+jsonl.at_least(.sum, 1)'
+```
+
+结果为 `[{"key":"build","sum":1}]`。将正数末位改为 2，会报 `selection SHA-256 mismatch`，不输出结果，也不保存任务。能原样转发时，[直接核对输入字节](#核对宿主批准的输入)开销更低。
+
+* **范围**　第一步就声明检查。如有 `jsonl.read`，紧接着写。摘要可用引号包住的 64 位十六进制字符串或文本参数。完整写法为 `checked = jsonl.require_selection(rows, $approved, .tool:text, .units:int)`。用 `check --from-select` 或 `mica_check` 联查全部列名、顺序和类型。大整数和同形文本可能编码成相同字节，宿主还要核准字段类型。
+* **记录**　筛选前，按声明顺序和输入整数格式对每行选列重新编码，扫描时累计摘要。允许不同的 JSON 转义、对象字段顺序和换行。额外字段会被忽略，脚本也不能引用它们。记录顺序必须保留。使用 `"counted"` 时，每份文件的行数标记都须有效。核对摘要时合计全部记录，末尾只写一次总行数，与一次合读多文件的选列输出一致。
+* **核准**　计划和完整报告包含 `require_selection.fields` 和 `require_selection.sha256`。Rust 宿主查看 `MatchConditions.require_selection`，转发前用 `InputSha256::of(&sent)` 记录原件摘要。舍入后才计算的摘要无法还原原值。另传 `--input-sha256` 时仍会核对收到的原始字节，包括额外字段。这项检查增加编码工作和报告长度，无需再保留一整份输入。
 
 ### 一笔负数调整能改变排名吗？
 
@@ -446,7 +1954,7 @@ totals = jsonl.sum_by(selected, .tool, .units, 2)
 return report(run, totals)
 ```
 
-**lint 以 9 比 8 领先**。第 2 行的筛选下界包含 `build` 的那笔 −2。把下界改为 `-1`，**build 就以 10 比 9 领先**。`count_by` 和 `sum_by` 的最后一个参数决定返回多少组。若在第 3 行把它写成 `-2`，检查器会提示 `line 3, argument 4 (limit) must be an integer from 1 to 20`。
+**lint 以 9 比 8 领先**。第 2 行的筛选下界包含 `build` 的那笔 −2。把下界改为 `-1`，**build 就以 10 比 9 领先**。`count_by` 和 `sum_by` 的最后一个参数决定返回多少组。若在第 3 行把它写成 `-2`，检查器会提示 `line 3, argument 4 (limit) must be an integer from 1 to 20, with_ties(k), reject_split_ties(k) or all`。
 
 ### 哪些测试被跳过了？
 
@@ -465,13 +1973,13 @@ mica_files run examples/skipped.mica < examples/ci.jsonl
 
 [样例](examples/ci.jsonl)里只有 `e2e` 被跳过了一次。换成前面的构建产物清单，把筛选条件改成 `.extension, "js"`，再按 `.path` 分组，就能找到 `app.js` 和 `vendor.js`，各一次。
 
-`jsonl.equals` 的比较值写成 JSON 字符串，解码后最多 128 个 UTF-8 字节，允许空字符串。按解码后的文本精确比较，区分大小写、保留前后空格。只要每行的值都符合分组键规则，同一个文本字段可以同时用于筛选和分组。摘要在 `equals` 中保留字段名和比较值，重启后也能看出筛选条件。
+比较文本时，`jsonl.equals` 的比较值写成 JSON 字符串，解码后最多 128 个 UTF-8 字节，允许空字符串。按解码后的文本精确比较，区分大小写、保留前后空格。只要每行的值都符合分组键规则，同一个文本字段可以同时用于筛选和分组。摘要在 `equals` 中保留字段名和比较值，重启后也能看出筛选条件。
 
 ### `publish` 被跳过了吗？
 
 [六个测试](examples/six.jsonl)次数相同，前五名只列到 `login`。即使把第六项从 `publish` 换成 `preview`，整份摘要也完全相同。**名单没列全时，看不到某个名字，可能只是证据不足。**
 
-对 `jsonl.count_by` 的结果，用 `groups` 减去 `top` 的长度就是未列出的组数。用 `matched` 减去 `top` 中所有 `count` 之和，就是未列出的匹配行数。[客户端](examples/reuse.py)在列表不完整时标出覆盖范围。要找出遗漏的名字，还得读取原始输入。
+对 `jsonl.count_by` 的结果，用 `groups` 减去 `top` 的长度就是未列出的达标组数。用 `matched` 减去 `top` 中所有 `count` 之和，就是未列出的匹配行数，其中也包括未达到组门槛的行。[客户端](examples/reuse.py)在列表不完整时标出覆盖范围。要找出遗漏的名字，还得读取原始输入。
 
 知道要查哪个名字时，可以[直接统计指定值](examples/publish.mica)。
 
@@ -488,6 +1996,10 @@ mica_files run examples/publish.mica < examples/six.jsonl
 ```
 
 第二条命令返回 `only_key: "publish"`，`matched` 为 1，结果只有一组。没找到时仍保留 `only_key`，匹配行和分组均为零，`top` 为空。加上 `await` 后，只有指定值命中才会等待。目标值写成符合上述分组规则的 JSON 字符串。回到构建产物清单，`jsonl.count_value(large, .extension, "css")` 可以数出达到 1 KiB 的 CSS 文件，共一个。
+
+**同一字段不能同时等于两个不同的值。** 如果把第 3 行的 `.signature` 写成 `.status`，脚本就要求状态既是 `skipped` 又是 `publish`。以前它会返回空数组，带 `await` 的任务会直接完成。现在编译器在读输入前报告第 3 行第 2 个参数 `.status` 冲突，提交时不会创建任务。将分组字段改回 `.signature` 即可。
+
+这条检查适用于 `equals` 和 `count_value` 或 `sum_value` 使用同一字段的情况。按 JSON 解码后的文本比较，相同的值仍然允许。不同字段照常独立匹配，实际数据中没有命中时仍返回空数组。旧任务可以用 `show` 查看，重新提交会按当前规则编译。
 
 ### 检查阶段的 test 用了多少额度？
 
@@ -516,6 +2028,298 @@ mica_files run --top-only examples/test-units.mica < examples/usage.jsonl
 
 运行 `python3 examples/named_sum.py` 可复现[七组结果](evidence/named-sum.json)，用一段 [Python 循环](examples/named_sum.py)独立核算。这些样例单独记录。原来 30 道练习的共同语法说明保持不变，便于前后对照。
 
+### 多份文件合计一次
+
+**把两次扣款分在两个文件里，工具还会被送审吗？** 把[用量记录](examples/usage.jsonl)在第二行后拆开。只复核扣款至少两次的工具，退款照常冲减净额。各跑一次脚本，两份名单都会为空。
+
+```sh
+PARTS_HOME=$(mktemp -d)
+mkdir "$PARTS_HOME/inputs"
+head -n 2 examples/usage.jsonl > "$PARTS_HOME/inputs/first.jsonl"
+tail -n +3 examples/usage.jsonl > "$PARTS_HOME/inputs/next.jsonl"
+printf '%s\n' '[{"input":"first.jsonl"},{"input":"next.jsonl"}]' > "$PARTS_HOME/parts.json"
+./target/release/mica --home "$PARTS_HOME" run --parts "$PARTS_HOME/parts.json" --top-only -e 'jsonl.group_by(.tool, .units, [.sum, .count], 1,
+    count_if(.units >= 1))
+jsonl.at_least(.count, 2)'
+```
+
+结果是 `[{"key":"build","count":2,"sum":8}]`。`build` 在第一份扣了 6，第二份扣了 4 又退了 2。合并后才达到两笔门槛。若只取各自的第一名，即使保留了精确整数，也可能漏掉[总冠军](tests/acceptance.py)。
+
+* **宿主指定文件。** `--parts` 读取一个 JSON 数组，按顺序打开工作目录 `inputs/` 下的 1–100 份非空普通 JSONL 文件，每次只开一份。每项包含 `input`，可加 [`input_sha256`](#核对宿主批准的输入) 核对该文件的原始字节。不要把同一文件列两次。宿主还可以[核对整份清单](#核对整份文件清单)。文件内容相同也可能代表两批不同事件。
+* **共用一次扫描。** 每份文件最后一行可省略换行，行内的 JSON 不能跨文件。行号连续，`input_bytes` 为原始字节总和。所有文件共用一个槽和原有的 32 MiB、50 万行、2,048 组和 30 秒预算。在行筛选前检查[唯一标识](#声明唯一标识)和[必需记录](#要求输入中有指定记录)，两者都覆盖整份清单。等所有明细读完才检查最终合计的范围、筛组和排名。任一份出错，整次停止交付。`jsonl.select` 也可按这个顺序选列。
+* **保存一个决定。** `mica submit ID --parts PARTS.json --script SCRIPT` 可生成一次等待。调用 `mica_submit` 时，直接把同样的数组作为 `input`，各文件的摘要放在对应项内，整份清单的摘要可放在顶层。`show` 和 `pending --details` 保留文件名及顺序。重试仍需提供相同的文件名、顺序和字节。需要分开决定时用 `run --manifest` 或 `batch`。
+* **Rust 宿主。** 用 `program.run_parts([InputPart::new(a), InputPart::new(b)], JsonIntegers::Numbers)`，只需要数量时用 `program.counts_parts(parts)`。已有的 `Read` 输入由宿主提供，可在 `InputPart.expected` 中指定每份的 `InputSha256`。宿主负责检查读取器来源和顺序。已有可靠的单条记录流时，直接调用 `program.run(reader)` 即可。
+
+**存储兼容性。** `run --parts` 不建库，不迁移。首次用 `submit --parts` 或 `mica_submit` 成功保存列表输入时，即使只有一项，数据库也会在同一事务内升级到至少格式 4。回收预览会检查每份文件的等待状态和内容摘要。旧版客户端不能打开格式 4。若需要旧版继续运行，使用独立工作目录。升级已有目录前先关闭旧进程并备份。
+
+### 合并分段汇总
+
+假设两段日志只能交付每个工具的总耗时和调用次数。需要复核至少调用两次、平均耗时至少 60 毫秒的工具。把[工具日志](examples/usage.jsonl)从第三行后切开，`build` 在两段中分别是 200 毫秒两次、0 毫秒一次。把两段均值 100 和 0 再平均会得到 50，漏掉 `build`。应该比较 200/3。
+
+```sh
+printf '%s\n' '{"key":"build","sum":200,"count":2}' \
+  '{"key":"build","sum":0,"count":1}' |
+  ./target/release/mica run --top-only -e 'jsonl.group_by(.key, totals(.sum, .count), .mean, all)
+jsonl.at_least(.count, 2)
+jsonl.at_least(.mean, 60)'
+```
+
+结果为 `[{"key":"build","count":3,"sum":200}]`。完整报告的 `rows` 和 `matched` 都是 2，表示输入的汇总行。`top` 中的 `count` 是两段合起来的 3 次调用。
+
+**合并慢调用占比。** 把[失败记录](examples/latency.jsonl)从第 4 行后切开，耗时至少 80 毫秒的 `cart` 调用各占 1/1 和 1/2。整体的 2/3 没有超过 70%。若宿主误将累计慢调用数 2 配给第一段的 1 次调用，合并后得到 3/3，看起来仍是合法占比。用[逐行检查](#用同一行的列限定范围)在合并前拒绝 2/1。
+
+```text
+jsonl.require_range(.slow, 0, .calls)
+jsonl.group_by(.key, totals(.slow, .calls), .mean, all)
+jsonl.above(.mean, ratio(7, 10))
+```
+
+若把同一个错误的累计数 2 配给第二段的 2 次调用，2/2 仍能通过。宿主必须核对每一段的来源，确认分子与分母覆盖相同的记录。
+
+* **来源。** 原始明细仍在时，优先用 [`--parts`](#多份文件合计一次)。只有汇总时，先确认各段没有重叠、单位和筛选范围一致，交全了每个键的合计与次数。各段提前筛组、只给前几名、用 `count_if` 改过分母或只给舍入后的均值时，应重新取得完整数据。`totals` 不能恢复遗漏的组，也不检查各段是否代表同一批观测。
+* **脚本。** `totals` 的第一个参数是已算好的合计，第二个是对应的次数，必须是两个不同的整数列。每行次数须为 1 至 4,294,967,295，包括会被筛掉的行。每组最终次数也在此范围内。合计允许负数，最终要在有符号 64 位范围内。读完全部输入后检查范围、筛组、排名再决定是否等待。不能再加 `count_if`。用 `check` 或 `mica_check` 核对 `"totals":{"sum":"sum","count":"count"}`，Rust 宿主通过 `Metric::Totals` 核对两列的角色、排序和门槛。
+* **上游筛行。** 同时使用 `check --from-select` 和 `--preserve-matches` 时，若上游会筛掉行，应在筛选前用 `jsonl.require_range(.count, 1, 4294967295)` 核对原始次数列，或用更窄的范围。传输大整数时保留[双方的整数格式](#读回宿主转发的大整数)。
+
+**从 Node.js 交接。** 对每段用同一个已核准的脚本 `jsonl.group_by(.tool, .duration_ms, .count, all)`，末尾另加一行 `jsonl.report("quote_wide")`。按[提交前记录请求编号](#提交前记录请求编号)保存 `check --pin --requests` 的结果 `approval`，直接用 `submit` 返回的完整任务组成 `jobs`。批量回执或重启后，凭各自的 `id` 和 `request` 用 `show` 读回完整任务。在仓库根目录运行的宿主可调用[示例函数](examples/partials.mjs)。
+
+```js
+import { partialInput } from "./examples/partials.mjs";
+const jsonl = partialInput(approval, jobs);
+```
+
+它接收按文本、整数或[组合键](#检查分段汇总的交接)分组的同步报告。要求一份排名、`all`、无组门槛、原始行数作分母，以及脚本声明的 `"quote_wide"`。它核对回执、规则、组数和命中行数，按批准顺序交付 JSONL，末尾附一次总行数。将 `jsonl` 原样交给上例脚本，**在第一行前加 `jsonl.read("quote_wide", "counted")`**。宿主仍需独立核对原件及工作目录。不同任务号也可能引用相同的原始记录。
+
+### 检查分段汇总的交接
+
+把[文件清单](examples/files.jsonl)从中间分成两份，分别用[同一份脚本](examples/size-partials.mica)汇总。哪种扩展名平均体积最大？接收端把两列写成 `totals(.count, .sum)` 时，文件大小都是正整数，运行依然成功。它会选中 380 字节的 `svg`。用 `--from-partials` 在读文件前检查两段脚本，就能发现顺序写反了。正确合并后应当选中 8,192 字节的 `map`。
+
+```sh
+./target/release/mica check --from-partials examples/size-partials.mica \
+  --from-arg min=0 --fields '.extension:text, .bytes:int' --pin \
+  -e 'jsonl.read("quote_wide", "counted")
+jsonl.group_by(.key, totals(.sum, .count), .mean, 1)
+jsonl.report("quote_wide")'
+```
+
+* `--fields` 和 `--from-arg` 用于生产分段报告的脚本，`--arg` 用于接收脚本。`--pin` 返回 `from_partials` 和 `consumer` 两份计划及摘要。要预先计算[请求编号](#提交前记录请求编号)，在上例加 `--from-requests parts.json` 核对原件任务，或加 `--requests merged.json` 核对接收任务。两份清单只能选一份。可从原件清单[推导最终请求](#在批准原件时确定最终复核任务)。检查不读分段输入，也不创建任务。
+* 上游用 `group_by` 生成一份完整的 `all` 排名，保留原始次数，不加组门槛或等待，显式声明 `jsonl.report("quote_wide")`。求和值可用整数列或 `indicator`。下游用 `jsonl.read("quote_wide", "counted")` 读取[宿主转发的 JSONL](#合并分段汇总)，用 `totals(.sum, .count)` 合并，再筛组。先删掉样本少的分段会改变分母。上游用 `indicator` 时，下游仍按 0 到 1 检查占比门槛。
+* 按位置命名时，单键用 `.key` 或 `.key:int`。即使整数编号都被引号包住，也应按整数打破平局。上游按 `[.team, .tool, .id:int]` 分组时，下游按 `[.key1, .key2, .key3:int]` 分组。列数、位置、类型都须一致。也可[保留原分组字段](#保留原分组字段)。分别转发各列可以区分 `["a,b","c"]` 和 `["a","b,c"]`。
+* `mica_check` 联查时传 `pin: true`，在 `from_partials` 中传上游 `script` 和可选的 `args`。原件已经核准时，把任务数组放在 `from_partials.requests`。核对返回的两份计划，保存结果 `pair`。这里没有指定 `merge`，会话仅保留生产程序，提交时用 `pair.from_partials.program_sha256` 和各任务的 `request`。传给示例的 `approval` 就是 `pair.from_partials`。原先单独核准的 `approval` 仍可配合未带原件清单的联查结果。
+
+```js
+import { partialInput } from "./examples/partials.mjs";
+const jsonl = partialInput(approval, jobs, pair);
+const program = pair.consumer.program_sha256;
+```
+
+第三个参数让示例核对 `approval` 和 `pair.from_partials` 是否批准了同一个程序。宿主须核对各份原件、单位、覆盖范围和有无重叠。按段检查唯一性不能排除跨段重复。需要对全部原始记录统一检查时，优先使用 [`--parts`](#多份文件合计一次)。
+
+CLI 执行时用 `run --program-sha256` 核对各自的程序。MCP 联查时，若省略 `from_partials.requests`，会话仅保留接收程序，顶层 `requests` 属于接收端。两处同时传清单会报错。
+
+原件任务完成后，将 `jsonl` 原样写入接收端输入并核准其字节。接收计划已经联查过时，可单独用 `mica_check` 对同一接收脚本、参数和输出方式传 `pin: true` 和顶层 `requests`。核对返回的 `program_sha256` 与先前保存的 `program` 相同，再用 `program` 和新的请求编号提交。摘要不符时停止，重新核对两端。重新连接或其他检查会清除之前保留的程序。
+
+**Rust 嵌入。** 只做本地计算时用 `Program::compile_from_partials` 或 `Template::compile_from_partials`。要反复绑定参数并提交同步汇总时，[`ReportTemplate`](src/request.rs) 借用原始源码。`ReportTemplate::compile(writer)?` 或 `compile_for` 编译一次，`template.bind(&args, output)?` 同时返回 `(producer, requests, digest)`。核对 `producer` 后，用 `requests.for_input` 或 `for_parts` 计算编号。接收模板可用 `ReportTemplate::compile_from_partials(reader, &producer)?`。本地的 `producer.run(input)` 沿用绑定时核准的格式。含等待的任务仍用 `RequestPlan::compile_with_digest`。
+
+### 保留原分组字段
+
+假设要复核东区发往西队列的用量。两段分别报告 14 和 7，反方向分别为 35 和 8。合并后两项都在允许的 1 到 50 之间。若宿主把 `{"queue":"west","region":"east"}` 的值依次填进 `key1` 和 `key2`，会选中反方向的 43。提交时核对名单摘要也发现不了这个错误。
+
+每段都按来源、目的地的顺序分组。
+
+```text
+jsonl.group_by([.region, .queue], .units, .sum, all)
+jsonl.report("quote_wide")
+```
+
+接收脚本写同一组字段。用 `check --from-partials` 核对两端，再[按回执合并](#按回执合并已保存的报告)。
+
+```text
+jsonl.read("quote_wide", "counted")
+jsonl.group_by([.region, .queue], totals(.sum, .count), .sum, all)
+jsonl.require_range(selected(.sum), 1, 50)
+await llm.analyze("positions")
+```
+
+最终报告的 `group_by` 为 `["region","queue"]`。把上面的对象直接交给[按键选择](#按字段名和键值选择条目)的函数，得到第二项，合计 21。对象的字段顺序不影响选择。付款方和收款方的编号也可在两端都写成 `[.payer:int, .payee:int]`，Node 选择时用 `BigInt` 保留大整数。
+
+* 两端须保留全部原名、顺序和类型。联查时就会拒绝调换两列。单独用 `--partials` 合并时从首份报告核对，即使首段没有命中也会检查。后续段须沿用同一分组规则。
+* 也可整组按位置命名。原名与 `sum`、`count` 或其他位置的 `key1`、`key2` 等冲突时用这种方式。换用原名后重新核准接收脚本和请求。
+* [Node 转发](examples/partials.mjs)的 `partialInput(approval, jobs, pair)` 使用联查的接收字段，省略 `pair` 时按位置命名。长字段名会增加每行的字节数。直接读取转发的 JSONL 时，脚本只看到输入列，宿主须核对上游及映射。
+
+### 按回执合并已保存的报告
+
+原始明细齐全时，优先[一次合读](#多份文件合计一次)。若各段已经在同一工作目录完成，直接交付任务编号和请求编号即可。比如两段的净额分别为 `9007199254740993` 和 `-9007199254740992`。若转发时先把合计转成 JavaScript `Number`，相抵后会把 1 算成 0，漏掉复核。`--partials` 从已保存的报告中读取键、合计和次数，不重读原件。
+
+用上例的文件清单试一次。以下命令在临时目录中提交两个本地任务，jq 只挑出两份回执的标识。实际交接时，应从[提交前已核准的请求清单](#提交前记录请求编号)取得这两项。
+
+```sh
+PARTIAL_HOME=$(mktemp -d)
+MICA=./target/release/mica
+"$MICA" --home "$PARTIAL_HOME" init >/dev/null
+head -n 3 examples/files.jsonl >"$PARTIAL_HOME/inputs/a.jsonl"
+tail -n +4 examples/files.jsonl >"$PARTIAL_HOME/inputs/b.jsonl"
+for part in a b; do
+  "$MICA" --home "$PARTIAL_HOME" submit "$part" "$part.jsonl" \
+    --script examples/size-partials.mica --arg min=0 >"$PARTIAL_HOME/$part.json"
+done
+jq -s '{partials:map({id,request})}' "$PARTIAL_HOME/a.json" "$PARTIAL_HOME/b.json" \
+  >"$PARTIAL_HOME/approved.json"
+"$MICA" --home "$PARTIAL_HOME" run --partials "$PARTIAL_HOME/approved.json" --top-only -e '
+jsonl.read("quote_wide","counted")
+jsonl.group_by(.key,totals(.sum,.count),.mean,1)
+jsonl.report("quote_wide")'
+```
+
+结果为 `[{"key":"map","count":1,"sum":8192}]`。每份报告在内部生成一段带行数的汇总输入。`rows` 和 `matched` 统计汇总行，`input_bytes` 包含各段的行数标记。每组 `count` 仍是原始观测次数。要保存最终决定时，用 `submit ID --partials FILE --script SCRIPT`，接收脚本可等待宿主回复。JavaScript 要读最终结果时，接收脚本也要声明 `"quote_wide"`。
+
+* **来源**　沿用[分段联查](#检查分段汇总的交接)的规则。清单为 `{"partials":[{"id":"…","request":"…"}]}`，按核准顺序列出 1 至 100 个不同任务。任务必须已完成、没有回复，且分组、指标、筛选和输入约束一致。重复使用同名且摘要相同的文件会报错，包括文件清单中重用的一项。不同文件仍可能包含相同观测。宿主须核准生产程序、单位、来源和覆盖范围。
+* **清单**　MCP 可用 `const input = {partials: pair.from_partials.requests}`。先把 `{id, input}` 放入接收端 `mica_check` 的 `requests`，传 `pin: true`。同时传入 `from_partials: {script: writer, args}` 可在执行时逐份核对生产规则。核对两份摘要与原核准值相同。用同一个 `input`、目标 `id`、预期 `request` 和接收程序摘要调用 `mica_submit`。预检不读分段报告，执行时逐份核对。`show` 只在 `input.partials` 列出原任务编号。保留原清单供重提。省略预期请求和清单摘要时，无法发现整份有效回执被漏交或换序。
+* **连续编号**　若上游逐段声明了[完整编号区间](#核对分段编号)，可在 `partials` 同级提供 `"coverage":{"field":"offset","first":9007199254740989,"last":"9007199254740994"}`。从独立来源取两端，按 `quote_wide` 传递。只有该列的区间端点可逐段变化。包括零命中段在内，所有原始行必须恰好覆盖指定范围。区间可乱序，核准后仍须按原清单顺序提交。
+* **核准**　`--input-sha256` 可核对紧凑 UTF-8 JSON，先写 `partials`，各项先 `id` 后 `request`，可选的 `coverage` 按 `field`、`first`、`last` 排列，不含末尾换行。Rust 用 `PartialList::new` 或 `from_json`、`with_coverage`、`sha256` 和 `RequestPlan::for_partials`。`Program::run_partials` 的读取函数须从可信存储按两项标识检查任务、状态与来源，返回原始摘要 JSON。
+
+### 在批准原件时确定最终复核任务
+
+[用量记录](examples/usage.jsonl)按工具合计，净用量严格超过 8 的第一名是 `lint`，共 9。若两段都交成耗时，第一名会变成 `build`，合计 200。两份回执都有效，彼此也一致。单独用 `--partials` 无法知道宿主想加哪一列。用 `run` 或 `submit` 时补上 `--from-partials` 和原 `--from-arg`，每一段的键、求和值、筛选条件和输入约束都要与已绑定的生产规则一致，零命中也要核对。
+
+若筛选账期 `9007199254740993`，经 JavaScript `Number` 转换的参数会选中相邻账期 `9007199254740992`。按原账期核准后，合并时能发现整批取错了账期。若参数在核准前就经过转发，请在发出前保留原值摘要，用 [`--from-arg cycle@摘要=值`](#在绑定前核对参数原文) 检查。
+
+若整批共用同一生产程序和参数，可在核准原件时直接定下接收任务。沿用上例的临时目录。把原件的[请求清单](#提交前记录请求编号)存为 `$PARTIAL_HOME/parts.json`，按 `a`、`b` 的顺序列出 `id`、`input` 和 `input_sha256`。每项也可使用已核准的文件列表。本例检查只读脚本和清单，原件和分段报告可以稍后才到。若另传 `@report` 基准，它在检查时就须可读。
+
+```sh
+jq -n --arg a "$(shasum -a 256 "$PARTIAL_HOME/inputs/a.jsonl" | cut -c1-64)" \
+      --arg b "$(shasum -a 256 "$PARTIAL_HOME/inputs/b.jsonl" | cut -c1-64)" \
+  '[{id:"a",input:"a.jsonl",input_sha256:$a},{id:"b",input:"b.jsonl",input_sha256:$b}]' \
+  >"$PARTIAL_HOME/parts.json"
+cat >"$PARTIAL_HOME/top.mica" <<'MICA'
+jsonl.read("quote_wide","counted")
+jsonl.group_by(.key,totals(.sum,.count),.mean,1)
+jsonl.report("quote_wide")
+MICA
+"$MICA" check --pin "$PARTIAL_HOME/top.mica" \
+  --from-partials examples/size-partials.mica --from-arg min=0 \
+  --from-requests "$PARTIAL_HOME/parts.json" --merge-id top \
+  >"$PARTIAL_HOME/pair.json"
+```
+
+先核准两份计划和输入清单，保存两端的摘要与请求编号。`from_partials.requests` 给出预期的原件回执，`consumer.requests[0]` 绑定本次合并的目标编号、顺序、接收程序和可选期限。预期编号不能证明任务已经完成。核对原件任务已按这些编号完成后，执行以下命令。结果应当仍是 `map`，共 8,192 字节。
+
+```sh
+pair="$PARTIAL_HOME/pair.json"
+jq '{partials:.from_partials.requests}' "$pair" >"$PARTIAL_HOME/refs.json"
+"$MICA" --home "$PARTIAL_HOME" submit top --script "$PARTIAL_HOME/top.mica" \
+  --partials "$PARTIAL_HOME/refs.json" \
+  --from-partials examples/size-partials.mica --from-arg min=0 \
+  --from-program-sha256 "$(jq -er .from_partials.program_sha256 "$pair")" \
+  --program-sha256 "$(jq -er .consumer.program_sha256 "$pair")" \
+  --request "$(jq -er '.consumer.requests[0].request' "$pair")"
+```
+
+**同一 MCP 会话**可以用三次调用完成。
+
+1. 用 `mica_check` 传 `{script: reader, pin: true, from_partials: {script: writer, args: ["min=0"], requests: jobs, merge: {id: "top"}}}`，核准返回的 `pair`。
+2. 用 `mica_batch` 传 `pair.from_partials.program_sha256`，给 `jobs` 中每项加上同一 `id` 对应的 `request`。这个生产程序摘要只接受已核准的原件编号和请求。若一项含多份文件，改用 `mica_submit` 提交该项。核对每份回执的编号和完成状态。遇到错误就停止合并。
+3. 用 `mica_submit` 传 `{...pair.consumer.requests[0], program_sha256: pair.consumer.program_sha256, input: {partials: "checked"}}`。也能显式传 `{partials: pair.from_partials.requests}`。两种写法都必须带上原先核准的最终 `request`。另一批任务即使用了同一程序和目标编号，请求也会不同。若 `merge` 中给出 `ttl_seconds`，提交时传相同的值。CLI 两次均用 `--ttl-seconds`。
+
+会话只保留最近一次检查。指定 `merge` 时，两份程序和有序回执一起保留。下一次检查即使失败也会清除它们。重连后重新检查，与原先保存的两份摘要和请求编号逐一比对。Rust 可用生产端的 `RequestPlan::partial_list` 生成清单，交给接收端的 `for_partials`。用 `Program::compile_from_partials` 编译后，`run_partials` 同样核对原生产规则。
+
+分段参数各异时，逐段核准后用显式清单。使用 [`coverage`](#核对分段编号) 时，联查脚本中指定的完整区间应为整批范围或其中一段的范围。
+
+### 合并后按原始键对照基准
+
+[用量记录](examples/usage.jsonl)中，`lint` 用了 9，刚好用完配额。若只交付净用量第一名，再让宿主判断是否超额，就会漏掉用量为 8、配额为 7 的 `build`。已经保存的各段都含有全部组时，可以先合并，再逐组核对配额，最后按超额选出第一名。
+
+先运行[配额示例](#按完整键对照上期报告)，在同一终端保留 `budget`。下面把明细分成两段，模拟已有两份完整报告。实际交接时用[预先核准的回执清单](#在批准原件时确定最终复核任务)和[配额原文摘要](#在绑定前核对参数原文)。
+
+```sh
+MICA=./target/release/mica
+LEDGER=$(mktemp -d)
+"$MICA" --home "$LEDGER" init >/dev/null
+head -n 3 examples/usage.jsonl >"$LEDGER/inputs/a.jsonl"
+tail -n +4 examples/usage.jsonl >"$LEDGER/inputs/b.jsonl"
+cat >"$LEDGER/source.mica" <<'MICA'
+jsonl.group_by(.tool, .units, .sum, all)
+jsonl.report("quote_wide")
+MICA
+for part in a b; do
+  "$MICA" --home "$LEDGER" submit "$part" "$part.jsonl" \
+    --script "$LEDGER/source.mica" >"$LEDGER/$part.json"
+done
+jq -s '{partials:map({id,request})}' "$LEDGER/a.json" "$LEDGER/b.json" >"$LEDGER/refs.json"
+approved=7c9fac2f5028f8ca0215d7c2f45856b9cfba913ecd9b76064b1816a98b3d49a9
+"$MICA" --home "$LEDGER" run --top-only --partials "$LEDGER/refs.json" \
+  --from-partials "$LEDGER/source.mica" --arg "budget@$approved=$budget" -e '
+jsonl.read("quote_wide", "counted")
+jsonl.group_by(.key, totals(.sum, .count), excess(.sum), 1)
+jsonl.above(.sum, per_group($budget))'
+```
+
+输出 `[{"key":"build","count":3,"sum":8,"thresholds":{"sum":7}}]`。退款计入净额，`count` 仍是三笔原始记录。完整报告中 `totals.from_partials` 标明原分组列 `tool` 和求和列 `units`。基准按原始列名、顺序和类型核对完整键集，接收脚本可[保留原分组字段](#保留原分组字段)或按位置写 `.key` 等名称。任一组缺少基准，即使排不到第一名，也会停止交付。
+
+* 若比较同一指标的变化，用 `jsonl.above(.mean, same_metric($prior))` 等条件。核对原始筛选规则和所比较的指标，包括 `indicator` 的条件。按精确分数比较，`.prior_count` 和 `.count` 分别限制两期的原始次数。不同指标之间的配额比较仍用 `per_group($budget)`。
+* 基准必须是[完整报告](#按完整键对照上期报告)，可直接传值或[按回执绑定](#按回执绑定已保存的基准)。各段都要保留全部组。只能在接收端引用报告参数，分段自身的合计和次数不能充当独立基准。普通转发的 JSONL 无法证明原始指标。
+* MCP 用 `mica_check` 同时传 `from_partials`、`pin: true` 和接收端的 `args`。核对两端计划和基准摘要，按[回执](#在批准原件时确定最终复核任务)提交。Rust 用 `ReportTemplate::compile_from_partials` 后绑定基准。当 `Program::requires_partial_receipts()` 为真时，用 `run_partials`。含等待的接收任务可用 `RequestPlan::compile_from_partials` 和 `for_partials` 预先计算请求编号。
+
+### 核对分段编号
+
+[延迟记录](examples/latency.jsonl)里，`cart` 三次调用有两次耗时至少 80 毫秒，未超过 70%。只收到前两次就会误报。把第一次慢调用算两次并漏掉最后一次快调用，也会误报，即使总行数正确。若来源能为这六行提供稳定的[连续编号](#核对连续编号)，可在每段的上游脚本加一行检查。
+
+```text
+jsonl.require_range(.offset, $lo, $hi, "complete")
+jsonl.equals(.signature, "cart")
+jsonl.group_by(.signature, indicator(.duration_ms >= 80), .count, all)
+jsonl.report("quote_wide")
+```
+
+每段单独绑定 `lo`、`hi`，用 `from_partials.requests` 为一个原件任务[联查两端](#检查分段汇总的交接)，保留 `pair` 和 `submit` 返回的 `job`。所有段使用相同的接收脚本。旧流程可传单独核准的 `{approval, pair, job}`。
+
+```text
+jsonl.read("quote_wide", "counted")
+jsonl.group_by(.key, totals(.sum, .count), .mean, all)
+jsonl.above(.mean, ratio(7, 10))
+```
+
+```js
+import { coveredPartialInput } from "./examples/partials.mjs";
+// segments 的每一项都是 { pair, job }，包括零命中的段。
+const expected = {field: "offset", first: 9007199254740989n, last: 9007199254740994n};
+const jsonl = coveredPartialInput(expected, segments);
+const program = segments[0].pair.consumer.program_sha256;
+```
+
+宿主从来源独立核准全局起止值，直接使用 `BigInt`。示例接收 1 到 100 段，按精确编号排序，核对每段筛选前的行数，要求各段无缺口、无重叠，除目标区间外的规则一致。将返回的字节原样交给 `program`，此例结果的 `top` 为 `[]`。编号仍须属于同一份来源快照。要核对原始内容，请另行[检查文件清单](#核对整份文件清单)。
+
+### 核对整份文件清单
+
+**每份文件都核对了，仍会漏掉整份退款。** [复核示例](tests/acceptance.py)里，`lint` 和 `test` 各扣 9，第二份文件给 `lint` 退 2，第一名应是 `test`。少了退款文件，两项打平，按键名排就会误选 `lint`。换成另一批给 `test` 的退款，文件数、行数、字节数、组数和第一名合计都和原来相同，仍然会选错。
+
+宿主在交接前核准**有序文件名和各份原始字节**，另存整份清单的 SHA-256。沿用上一例的两份文件，下面的 Python 代码模拟批准端。实际交接时，接收端从宿主取得预期值，不能从刚收到的清单临时重算这个值。
+
+```sh
+PARTS_PIN=$(python3 - "$PARTS_HOME" <<'PY'
+from hashlib import sha256
+from pathlib import Path
+import json, sys
+
+home = Path(sys.argv[1])
+files = ["first.jsonl", "next.jsonl"]
+parts = [{"input": name, "input_sha256": sha256((home / "inputs" / name).read_bytes()).hexdigest()}
+         for name in files]
+approved = json.dumps(parts, separators=(",", ":")).encode("ascii")
+(home / "approved.json").write_bytes(approved)
+print(sha256(approved).hexdigest())
+PY
+)
+./target/release/mica --home "$PARTS_HOME" run --parts "$PARTS_HOME/approved.json" \
+    --input-sha256 "$PARTS_PIN" --top-only -e 'jsonl.sum_value(.tool, .units, "build")'
+```
+
+结果为 `[{"key":"build","sum":8}]`。`run --parts` 和 `submit --parts` 接受同一个 `--input-sha256`。MCP 的 `mica_submit` 用 `input` 传数组，用顶层 `input_sha256` 传清单摘要。
+
+* 提供清单摘要时，每项都需要 `input` 和 `input_sha256`。Mica 在打开数据文件前核对清单。少一项、换文件、改摘要或调换次序都会被拒绝。读取时再按项核对实际字节，全部通过才交付结果、保存或重放任务。
+* 清单摘要以紧凑 JSON 数组为准，保持数组顺序，每项先写 `input`，再写小写十六进制的 `input_sha256`。用 UTF-8 编码，无多余空白或末尾换行。传输清单时可以改变排版、对象内字段顺序或十六进制大小写。各份 JSONL 的原始字节仍须完全相同。
+* Rust 批准端可用 `PartList::from_json(source, None)?.sha256()?`。接收端用 `PartList::from_json(received, Some(&expected))?`，再把同一份清单和宿主的读取函数交给 `program.run_part_list(&list, open, JsonIntegers::Numbers)` 或 `program.counts_part_list(&list, open)`。
+* 省略整体摘要时，仅核对写有摘要的各项。批准前就缺失的文件仍需对照源记录查明。如果宿主一直持有原清单，直接沿用即可。
+
 ### 同一段脚本，处理多份文件
 
 一次要取多份结果时，沿用 `batch` 的 JSON 清单。假设两个调用方都需要统计同一份文件，在刚才的终端继续执行。
@@ -527,7 +2331,110 @@ mica_files run examples/files.mica --manifest "$FILES_HOME/list.json"
 
 结果中 `input_scans` 为 1，`items` 有两项，每项都包含 `id`、`input` 和 `summary`。Mica 占用一个扫描槽，按文件名对 `inputs/` 下的输入去重，每份只读一遍。输出顺序与清单一致。任一文件扫描失败时，标准输出为空。编号仅在本次调用中有效，和已有任务重名也不影响它的状态。
 
-也可以只准备工作目录和其中的 `inputs/` 目录。命令会创建锁文件，检查输入文件总大小。已有格式 3 的数据库时，只读打开它来查询限额。没有数据库时采用默认值 256 MiB，不会建库。脚本含 `await` 或需要日后重新读取结果时，请用 `batch`。
+也可以只准备工作目录和其中的 `inputs/` 目录。命令会创建锁文件，检查输入文件总大小。已有格式 3、4 或 5 的数据库时，只读打开它来查询限额。没有数据库时采用默认值 256 MiB，不会建库。脚本含 `await` 或需要日后重新读取结果时，请用 `batch`。
+
+### 从内存交付多份独立报告
+
+比较两次运行时，宿主要分别选出第一名。如果在 JavaScript 中先对每行调用 `JSON.parse`，较大的合计会少 1。两组合计相同时按键排序，宿主就会误以为两次都是 `test` 领先。把原始 UTF-8 文本直接装进字符串即可。装有 Node.js 时，在刚才的终端继续执行。
+
+```sh
+node <<'JS' | mica_files run --inputs -e 'jsonl.sum_by(.tool,.units,1)
+jsonl.report("quote_wide")'
+const last = '{"tool":"test","units":9007199254740992}\n{"tool":"z-build","units":9007199254740993}\n'
+const current = '{"tool":"test","units":2}\n{"tool":"z-build","units":1}\n'
+console.log(JSON.stringify([
+  {id: "last", jsonl: last},
+  {id: "current", jsonl: current},
+  {id: "again", jsonl: last}
+]))
+JS
+```
+
+预期 `input_scans` 为 2。`items` 按请求顺序返回三项，每项带有 `id` 和 `summary`。依次读取 `summary.top[0]`，第一名分别是合计 `"9007199254740993"` 的 `z-build`、合计 `2` 的 `test` 和再次出现的 `z-build`。用 `BigInt(sum)` 精确比较。脚本或参数不同时，见[一次核对和运行多份脚本](#一次核对和运行多份脚本)。
+
+* 传入 1–100 个不同的编号，最长 80 个字符，以 ASCII 字母或数字开头，其余可用 ASCII 字母、数字、点、连字符和下划线。标准输入中整个数组编码后最多 256 KiB。每个 `jsonl` 字符串包含一份完整输入，单独检查、分组和限制报告大小，每份最多 8 KiB。本次调用内字节完全相同的输入只扫描一次。任一项失败，标准输出为空。
+* 要核对原文，用原始字节为每个对象填写 `input_sha256`，保留换行符。要核对编号和顺序，给 `--input-sha256` 传入独立批准的整个数组摘要，包含实际发送的末尾换行。舍入后再计算摘要无法找回丢失的 1。可用 `check --pin` 或 MCP 的 `mica_check` 加 `pin: true` 批准规则，运行时传入 `--program-sha256`。
+* 仅用于同步报告。CLI 占一个扫描槽，可能创建锁文件，不保存任务或输入文件。Rust 调用 `program.run_inputs(reader, expected.as_ref(), JsonIntegers::QuoteWide)`，其中 `expected` 的类型为 `Option<InputSha256>`。输入已是文件时，用 `--manifest` 分别取结果，或用 [`--parts`](#多份文件合计一次) 合并排名。
+
+### 一次核对和运行多份脚本
+
+扣除退款后，哪个工具的净用量最大？哪个工具累计耗时最长？两个脚本都合法，混用就会找错复核对象。可以一次核对两份计划，再用一次调用取得两份报告。
+
+```sh
+python3 - <<'PY'
+import hashlib, json, pathlib, subprocess, tempfile
+
+approved = {"net": "units", "time": "duration_ms"}
+rules = [dict(id=name, script=f"jsonl.sum_by(.tool,.{column},1)")
+         for name, column in approved.items()]
+
+def call(args, items):
+    wire = json.dumps(items).encode()
+    return json.loads(subprocess.check_output(cmd + args, input=wire))["items"]
+
+with tempfile.TemporaryDirectory() as home:
+    cmd = ["./target/release/mica", "--home", home, "--quote-wide-ints"]
+    pins = call(["check", "--scripts", "--pin"], rules)
+    raw = pathlib.Path("examples/usage.jsonl").read_bytes()
+    jobs = []
+    for rule, pin in zip(rules, pins, strict=True):
+        want = dict(sum_by="tool", value=approved[rule["id"]], limit=1, wait=False)
+        if pin["id"] != rule["id"] or pin["plan"] != want or pin["output_integers"] != "quote_wide":
+            raise ValueError(rule["id"])
+        jobs.append(dict(rule, program_sha256=pin["program_sha256"],
+                         jsonl=raw.decode(), input_sha256=hashlib.sha256(raw).hexdigest()))
+    reports = call(["run", "--scripts"], jobs)
+    if [item["id"] for item in reports] != list(approved):
+        raise ValueError("unexpected report IDs")
+    for item in reports:
+        print(item["id"], item["summary"]["top"][0])
+PY
+```
+
+`net` 的第一名是 `lint`，净用量为 9。`time` 的第一名是 `build`，累计耗时 200 毫秒。两份报告分别读同一份原始数据。宿主用各自的完整 `summary` 作决定。
+
+* **核对。** 给 `check --scripts` 传入对象数组，每项有独立的 `id` 和 `script` 源码。还可以带 `args`（由 `名称=值` 字符串组成的数组）与 `fields`（格式同 `--fields`）。检查时只传这几项。结果 `items` 中每项有 `id` 和 `plan`。加 `--pin` 可取得与[逐份核准](#运行宿主核准的程序)一致的 `program_sha256` 和 `output_integers`。宿主先按原意核对编号和计划再批准。检查阶段也能接受选列和带等待的脚本。
+* **运行。** 同步报告用 `run --scripts`，每项增加 `jsonl` 字符串，保存 UTF-8 输入原文。可用 `program_sha256` 和 `input_sha256` 核对这份程序及原始输入。跨进程交接时，给 `--input-sha256` 传入独立批准的整个数组编码摘要，把编号、顺序和完整清单也纳入核对。两次调用用相同的整数格式。转发前[保留大整数原文](#跨语言交付大整数)。
+* **复用。** `scripts_compiled` 按本次调用中的脚本原文与字段声明组合计数。每项独立绑定参数。运行时占一个扫描槽，所有绑定和已提供的摘要都通过后才依次读行。`input_scans` 每项计一次。程序与参数相同、需要复用重复输入时，选 [`--inputs`](#从内存交付多份独立报告)。两种方式都不保存任务。
+* **范围。** 编号规则与 `--inputs` 相同，共 1–100 项，整个数组编码后最多 256 KiB。单份脚本最多 4,096 字节，单份完整报告最多 8 KiB。不读取 `@report` 或输入文件，不支持 `--top-only`。有一项失败就不输出任何结果。编译或读行出错时指出脚本编号。
+* **宿主。** Rust 提供 `mica_runtime::check_scripts(reader, integers, pin)` 和 `mica_runtime::run_scripts(reader, expected.as_ref(), integers)`，其中 `expected` 是 `Option<InputSha256>`，二者均返回 JSON 字节。在已有的 MCP 会话中，用 `mica_check` 依次核对脚本。共用一个程序且需要保存任务时用[批量提交](#提交一批任务)。
+
+### 逐次发送独立输入
+
+宿主检查构建清单时，可以先读当前结果，再决定下一份输入。启动一次进程，每次写入一行完整的 JSON 对象，刷新后读取一条以换行结束的回复。最后关闭标准输入并核对退出状态。
+
+```sh
+printf '%s\n' \
+  '{"id":"initial","jsonl":"{\"extension\":\"js\",\"bytes\":4096}\n"}' \
+  '{"id":"grown","jsonl":"{\"extension\":\"js\",\"bytes\":8192}\n"}' |
+  ./target/release/mica run --session -e 'jsonl.at_least(.bytes,8192)
+jsonl.count_value(.extension,"js")'
+
+python3 examples/report_session.py
+```
+
+第一条命令先返回 `initial`，其中 `summary.matched` 为 0，再返回 `grown`，命中 1 项。[Python 宿主](examples/report_session.py)预先核对两个门槛，只在第二份清单需要复核时才试较低的门槛。预期得到 `["clear", "review", "split"]`。已有合适的函数时直接调用即可。
+
+* **固定规则。** 用脚本文件或 `-e`，启动时编译一次并绑定命令行上的参数。可用 `--program-sha256` 核对[批准过的程序](#运行宿主核准的程序)。每条消息只含一个[内存输入](#从内存交付多份独立报告)，传入 `id`、`jsonl` 和可选的 `input_sha256`，无法在消息中更换规则。
+* **变更规则。** 用 `run --scripts --session`，每行发送一个[脚本条目](#一次核对和运行多份脚本)，包括 `script`、所需的完整 `args` 和 `jsonl` 原文。进程只保留最近一次编译的模板，源码和字段声明均相同时复用。每条均重新绑定并核对随附的 `program_sha256` 和 `input_sha256`，不继承上一条的参数或批准。宿主保留批准过的摘要，只发送已审阅的规则。
+* **转交或重试。** 重启后编号可以重复。加 `--receipts` 后，每次都要提供 `input_sha256`。固定规则在启动时提供 `--program-sha256`，变更规则时每条提供 `program_sha256`。成功回复在 `id` 和结果旁附上核对过的两项小写摘要。失败时仍只返回 `id` 和 `error`。采用结果前，把编号和两项摘要与宿主批准时独立保留的记录逐一比对。示例中两份清单都是 6 行、303 字节，误用同编号的旧回复就会放行变大的构建。回执只标明程序和输入，不能证明回复来自谁，也不检查报告内容是否被改写。应通过可信通道完整转交。
+* **交付。** 核对预期 `id`，检查 `summary` 或 `error`。宿主主动[允许选列](#在会话中转交选列结果)后，成功的选列会用 `jsonl` 替代 `summary`。规则被拒、摘要不符或行数据错误时，该编号返回错误，后续独立请求可使用新编号继续。不要把错误当作零命中。正常读到结尾时，全部成功退出 0，有拒绝项退出 2。消息结构错误、编号重复、缺少末尾换行或读写失败时停止并退出 1。此前完整回复仍有效。未收到完整回复的请求保持待核对。需要整批成功才交付时，沿用 `--inputs` 或 `--scripts` 的数组形式。
+* **范围。** 编号规则同 `--inputs`，共 1–100 个不同编号。每行编码后含末尾换行最多 256 KiB。保留 UTF-8 原文，避免先转换数字，按需[给大整数加引号](#跨语言交付大整数)。每份同步报告独立扫描，限 8 KiB。CLI 在写回复和等待下一条之前释放扫描槽，不保存任务。不支持整条流的 `--input-sha256`、`--top-only`、等待或输入清单。Rust 可直接复用 `Program` 或绑定 `Template`。需要用 MCP 保存任务时用 `mica_check` 和 `mica_submit`。
+
+### 在会话中转交选列结果
+
+即使 JavaScript 宿主不能精确表示某个构建号，也能原样转交。只在宿主获准接收明细时启用 `run --session --allow-select`。下一次要换规则时可同时用 `--scripts`。
+
+```sh
+printf '%s\n' '{"id":"release","jsonl":"{\"build\":9007199254740993,\"status\":\"failed\"}\n"}' |
+  ./target/release/mica run --session --allow-select \
+    -e 'jsonl.select(.build:int,.status:text,"counted")'
+```
+
+只解析外层回复。把 `reply.jsonl` 作为下一次输入的字符串原样传递。选列结果保留精确构建号、每行末尾的换行和最后的 `["rows",1]`。若把内层数字解析成 JavaScript 的 `Number` 再写回，就会把构建 9007199254740993 的失败记到 9007199254740992 上。若 JavaScript 要读列值，请用[带引号的大整数](#跨语言交付大整数)。
+
+* 会话默认只接受汇总。对选列要求返回 `id` 和 `jsonl`。用 `--receipts` 时，先按批准记录核对 `program_sha256` 和 `input_sha256`，再按 `jsonl` 的 UTF-8 字节核对 `output_sha256`。独立保留输出摘要，供下次交接核对。[Python 宿主](examples/report_session.py)在启动时传 `allow_select=True`，每次选列时另传 `select=True`。转交前[联查两份计划](#检查两段脚本之间的交接)。
+* 选列失败或超限时只返回该编号的错误，不交付任何行。整条编码后的回复含末尾换行最多 256 KiB。下一条请求的大小要另行核对。普通选列成功时可能返回空字符串。要把零行交给接收脚本，双方都用[带行数的格式](#确认清单已交付完毕)。选列只在本地 CLI 或 Rust 中执行，不把明细写入任务库。
 
 ### 什么时候值得保存一次决定
 
@@ -544,9 +2451,147 @@ jsonl.count_value(.extension, "js")
 
 运行 `python3 examples/review.py` 可核对结果，附加 `--measure` 可复现[四轮计时](evidence/review.json)。输入已准备好，未加入人工等待时间。峰值内存只统计子进程。
 
+### 用短写查询提交复核
+
+要在某个工具的净用量超过总量一半时等宿主答复，在[份额查询](#一组占总量的多少)后加一行。
+
+```text
+jsonl.sum_by(.tool, .units, 1)
+jsonl.above(share(.sum), ratio(1, 2))
+await llm.analyze()
+```
+
+`await llm.analyze()` 取当前汇总，必须放在分组和所有组筛选之后，作为最后一行。它等同于完整写法中的 `a = await llm.analyze(g)` 和 `return report(run, g, a, "quote_wide")`。只保存报告和恢复所需的信息。大整数的格式随报告保留，重启后用默认选项读回也精确。空榜时直接完成，除非[总体均值有变化](#对照全部合格组)。Mica 不会调用外部模型。
+
+* **核准**　如果短写以 `jsonl.report("quote_wide")` 结尾，用等待行替换它。`select` 交付的明细不能等待。用 `check` 或 `mica_check` 核对 `wait: true` 和 `output_integers: "quote_wide"`，更换写法后重新核准源码对应的程序和请求。`run` 和同步 Rust 程序拒绝等待。Rust 宿主可以用 `RequestPlan::compile_with_digest` 预测请求。
+* **交给后续进程**　`submit --receipt-only` 或 `mica_submit` 的 `receipt_only: true` 只返回 `id`、`request`、`state` 和 `created`。单文件、文件清单、已存分段合并都可用。完整报告和核对规则不变。多个独立文件仍可用 `batch`。提交后立即审阅时，保留默认完整输出可省去一次读取。
+* **恢复**　回执是提交或重放时的状态。`created: false` 表示复用既有任务。`done` 也可能是已经答复过的任务。不要仅凭回执再次派单。保存核准的编号和请求，用 `show ID --request REQUEST` 或 `mica_show` 重新核对状态、期限和报告，再[根据实际审阅的报告答复](#核对答复所依据的报告)。重新提交仍会核对输入。
+
+### 按名单位置答复
+
+按用量选中第一名账号 `9007199254740993`。报告里的账号是精确字符串，JavaScript 把它转为 `Number` 再写回时却会得到第二名的 `9007199254740992`。另一个例子是 `["a,b","c"]` 和 `["a","b,c"]`，用逗号拼接都会得到 `a,b,c`。如果决定是从报告里选出几项，可以只回复位置。
+
+```text
+jsonl.sum_by(.account:int, .units, 2)
+await llm.analyze("positions")
+```
+
+* 用 `check` 核对 `wait: true`、`reply: "positions"` 和 `output_integers: "quote_wide"`。完整写法用 `a = await llm.analyze(t, "positions")` 和 `return report(run, t, a)`。模式必须写成字面量。Rust 的 `RequestPlan::reply_mode()` 在此返回 `Some(ReplyMode::Positions)`。
+* 数字从 1 开始，按实际收到的 `summary.top` 数组顺序严格递增。末位并列时可能有第 K+1 项。[合并排名](#两份排名共用复核名额)后只数一次，不能用 `sum_position` 或 `count_position` 代替位置。返回两个独立数组的 `separate`、`changes` 和 CI 脚本不能使用此模式。
+* CLI 和 MCP 的 `answer` 仍是文本，如 `"[1,3]"`。**必须[核对输入、期限、完整报告和答复](#核对答复所依据的报告)**，首次和重试都要传同一份 `job:` 摘要。空数组 `"[]"` 表示明确不选，仍须满足[选择范围](#限制最终选中的条目)。没有达标组时自动完成，`answer` 为 `null`。取消任务仍用 `cancel`。
+
+假设 `approved` 是宿主独立保存的 `id` 和 `request`，`client` 是[本地 MCP 客户端](examples/replay.py)。审阅者确认选第一项后，使用 [Python 函数](examples/reuse.py)提交并取回原条目。
+
+```python
+from reuse import review_job_reply, selected_items
+
+job = client.tool("show", **approved)
+reply = review_job_reply(job, [1])
+# 另存 reply，重启后仍用这份原件
+client.tool("resolve", **reply)
+done = client.tool("show", **approved)
+account = selected_items(reply, done)[0]["key"]
+```
+
+[Node](examples/review.mjs) 用 `reviewJobReply(approved, job, [1])` 和 `selectedItems(reply, done)`。[Rust](src/request.rs) 用 `ExpectedRequest::review_job_sha256` 和 `selected_items(&done, &digest)`。保留当时发出的摘要，读回时用它核对名单和顺序。不要从新读到的任务重算一份当作原件。宿主仍须核对选择意图、保留键的原始类型并单独授权外部动作。已有函数能直接可靠地选取原条目时，继续用它。
+
+**升级前先关闭旧客户端，备份整个工作目录。** 第一次保存实际等待位置答复的任务时，任务库在同一事务内升级为格式 5。旧版重新打开会报错。普通文本任务和没有达标组的任务不会触发这次升级。需要并用旧版时，使用独立工作目录。
+
+### 按字段名和键值选择条目
+
+假设[上例](#按名单位置答复)中审阅者已指定账号 `9007199254740992`，它排第二。若先把名单里的账号转成 JavaScript `Number` 再查找，第一项 `9007199254740993` 也会匹配。此时发出的 `[1]` 是合法位置，核对回执也拦不住错选。保留原始账号，让宿主按报告声明的类型查找。
+
+```python
+from reuse import review_by_keys, confirmed_items
+
+job = client.tool("show", **approved)
+reply = review_by_keys(approved, job, [{"account": 9007199254740992}])
+receipt = client.tool("resolve", **reply, confirm_review=True)
+account = confirmed_items(reply, job, receipt)[0]["key"]
+```
+
+这份答复为 `"[2]"`，取回的账号为 `"9007199254740992"`。在 [Node](examples/review.mjs) 中用 `reviewByKeys(approved, job, [{account: 9007199254740992n}])`。在 [Rust](src/request.rs) 中用 `let (answer, digest) = approved.review_by_keys(&job, &[json!({"account": 9007199254740992_i64})])?;`。把 `answer` 和 `digest` 原样传给 `resolve` 的答复及 `--review-sha256`。三种宿主都在本地查找，仍用位置答复和原有的 `job:` 复核。
+
+* **字段**　每个对象恰好包含报告中 `count_by`、`sum_by` 或 `group_by` 声明的所有分组字段。字段顺序任意。对于 `[.team,.tool]`，`{"tool":"b,c","team":"a"}` 只匹配 `["a","b,c"]`，不会选中 `["a,b","c"]`。合并分段后按最终报告的字段名选择。可以[保留原分组字段](#保留原分组字段)。按 `key` 或 `key1`、`key2` 等位置字段选择前，先核对[上游字段顺序](#检查分段汇总的交接)。
+* **类型**　文本保留原样。指定整数键时用有符号 64 位范围内的整数。Node 接受安全整数和 `BigInt`，大整数从原始十进制文本直接构造 `BigInt`。`quote_wide` 的数字字符串只在解读报告中声明为整数的列时自动转换。查找函数无法恢复已舍入的账号。
+* **完整选择**　目标按集合处理，答复按名单顺序排列。找不到任一项、键重复、字段或类型不符都会停止。空数组仍需满足[选择限制](#限制最终选中的条目)。原件要保留到[核对确认回执](#用确认回执省去再次读取)或读回完成任务。若已选定名单位置，直接用位置更简单。
+
+### 用确认回执省去再次读取
+
+如果两个独立工作目录里有同一份账号名单，一边选了 `[1]`，另一边选了 `[2]`，任务名、请求编号和默认成功回执都可能相同。转交回执时，如何确定收到的是哪一份答复的确认？
+
+沿用[按名单位置答复](#按名单位置答复)的 `approved` 和 `client`。还持有审阅时的完整任务时，可在 `resolve` 时要求返回核对过的摘要，省去完成后的 `show`。提交前单独保存 `job` 和 `reply` 原件。
+
+```python
+from reuse import review_job_reply, confirmed_items
+
+job = client.tool("show", **approved)
+reply = review_job_reply(job, [1])
+receipt = client.tool("resolve", **reply, confirm_review=True)
+account = confirmed_items(reply, job, receipt)[0]["key"]
+```
+
+[Node](examples/review.mjs) 用 `confirmedItems(reply, job, receipt)`，[Rust](src/request.rs) 用 `approved.confirmed_items(&job, &answer, &digest, &receipt)`。三个函数都用原答复核对回执，再复核等待时的输入、期限、报告、位置及限制，返回原名单中的条目。回执不匹配时停止交付。只保留了原答复时，仍用 `show` 和 `selected_items`。
+
+* **开关**　CLI 在 `resolve --review-sha256` 的摘要后加 `--confirm-review`，MCP 传 `confirm_review: true`。必须提供 `review_sha256`。默认只返回 `id`、`state`、`committed`。开启后成功回执增加 `review_sha256`，十六进制字母为小写。位置答复仍要求 `job:`。文本答复也能请求确认，核对范围取决于[提交的摘要格式](#核对答复所依据的报告)。
+* **重试**　首次提交时 `committed` 为 `true`，重放时为 `false`。两者都可返回本次核对的摘要。原样重试可补取确认，无法据此推断首次提交时做了哪些检查。只接受目标运行时返回的回执，勿从中替换原答复或摘要。宿主仍需独立授权外部动作并避免重复执行。
+
+### 限制最终选中的条目
+
+给缓存留出 12 KiB，允许审阅者从[构建清单](examples/files-grown.jsonl)任选几种扩展名。[`top(.sum)`](#检查整份名单的总量) 检查整份候选名单。在不知道审阅者会挑哪几项时，把限制写在 `selected(.sum)` 上。
+
+```text
+jsonl.sum_by(.extension, .bytes, all)
+jsonl.require_range(selected(.sum), 0, 12288)
+await llm.analyze("positions")
+```
+
+按[名单位置](#按名单位置答复)回复 `[1,2]` 会选中 `js` 和 `map`，合计 18,432 字节。`resolve` 拒绝答复，未过期的任务仍在等待。用原报告重新复核 `[1,3]`，`js` 和 `css` 合计 12,224 字节，可以提交。若有退款，选中部分的净额甚至可能大于整份名单的净额。可以同时检查两者。
+
+要限制灰度站点合计不超过本期全部流量的 10%，可以先排除单站就超限的候选，再约束审阅者的最终选择。
+
+```text
+jsonl.sum_by(.site, .bytes, all)
+jsonl.at_most(share(.sum), ratio(1, 10))
+jsonl.require_range(share(selected(.sum)), 0, ratio(1, 10))
+await llm.analyze("positions")
+```
+
+四个站点的流量为 450359962737050、450359962737049、1 和 8106479329266889 字节。最后一个被筛掉，仍计入分母 9007199254740989。前两项之和是 900719925474099，浮点除法可能得到 0.1。精确上限为 900719925474098，故 `[1,2]` 超限，`[1,3]` 合规。
+
+* **声明**　把检查放在所有组筛选之后、`await llm.analyze("positions")` 之前。支持 `selected(.sum)`、`selected(.count)` 及各自的 `share(...)`，也可检查[合并均值](#检查整份名单或所选条目的均值)。次数是所选组的 `count` 之和。例如，两个组各有三次调用，计为六次。分母按[份额规则](#一组占总量的多少)在筛组前确定。上下界都包含端点，允许参数。
+* **核准与恢复**　用 `check` 核对 `reply: "bounded_positions"` 和 `require_selected`。Rust 宿主可核对 `RequestPlan::reply_mode()` 返回的 `ReplyMode::BoundedPositions` 以及 `selected_ranges()`。读取 `summary.require_selected`。有份额限制时，`summary.selected_limits` 还列出合计和次数的有效整数范围。均值的分母取决于答复，保留原来的上下界。两种情况都使用 [`job:` 复核摘要](#核对答复所依据的报告)。按原件重试。改选条目时重新生成摘要。JavaScript 独立核对时，先将**每项**转成 `BigInt` 再求和。
+* **停止条件**　没有达标组时自动完成，答复为 `null`。有候选时，若整数范围为空或连所有正额、负额或次数所能达到的范围都不相交，提交失败。Mica 不穷举组合，仍会在答复时检查实际选择。显式回复 `[]` 时合计和次数为零，仍需满足全部限制。要求检查均值时不能选择空集。
+
+### 检查整份名单或所选条目的均值
+
+假设缓存策略要求所选文件平均不超过 3,000 字节。在[文件清单](examples/files-grown.jsonl)里，第 2 项 JS 有两个文件，合计 10,240 字节。第 4 项 SVG 只有一个文件，380 字节。把两组均值再平均得到 2,750，看起来可以通过。按文件数算，10,620 ÷ 3 = 3,540，必须停止。
+
+```text
+jsonl.group_by(.extension, .bytes, .count, all)
+jsonl.require_range(selected(.mean), 0, 3000)
+await llm.analyze("positions")
+```
+
+答复 `[2,4]` 会被拒绝，任务仍在等待。改成 `[1,4]` 时，CSS 和 SVG 合计 2,364 字节，三个文件平均 788 字节。宿主复核新选择后可以提交。
+
+失败率也要保留原始分母。下面的三条路由各有一份已汇总的记录，`(failed, calls)` 分别为 `a (10000000, 1000000051)`、`b (10000001, 1000000050)`、`c (0, 1)`。整份名单符合上限。只选前两项时，`20000001/2000000101` 超过上限，交叉相乘恰好多 1。JavaScript 用 `Number` 相除会把两者算成相等。
+
+```text
+jsonl.require_range(.failed, 0, .calls)
+jsonl.group_by(.route, totals(.failed, .calls), .count, all)
+jsonl.require_range(top(.mean), 0, ratio(20000000, 2000000001))
+jsonl.require_range(selected(.mean), 0, ratio(20000000, 2000000001))
+await llm.analyze("positions")
+```
+
+* **口径**　`top(.mean)` 在交付或等待前检查整份最终名单，也支持同步查询。`selected(.mean)` 只用于位置答复。两者都用各项 `sum` 之和除以 `count` 之和，按整数交叉相乘判定。使用 `group_by` 的原始次数，可用 `indicator` 或 `totals`。`count_if` 会改变分母，不能搭配均值。双榜先用 `merged` 去重。均值不能再套 `share`。
+* **边界**　用有符号 64 位整数或 `ratio` 指定闭区间。分子为有符号 64 位整数，分母为 1 到 4,294,967,295，均可传参。`indicator` 的上下界限于 0 到 1。空名单无法通过 `top(.mean)`。只检查所选条目时，没有候选就自动完成。有候选时若所有条目均低于下限或均高于上限，会在等待前停止。`[]` 没有均值，放弃时用 `cancel`。
+* **核准**　在 `require_top` 或 `require_selected` 中核对 `mean`。Rust 宿主穷举匹配 `TopRange` 时需处理 `TopRange::Mean`。检查整份名单均值时，完整报告保留 `top_sum` 和 `top_count`。`top_sum` 可以超过有符号 64 位，宽整数仍以十进制字符串交付。另加 `top(.sum)` 或其份额限制时，合计仍须在有符号 64 位范围内。
+
 ### 重启后接着收回复
 
-持久化任务可以把脚本最后一行换成下面两行，将摘要交给调用方。没有匹配行时直接在本地完成。调用方可以自己按规则判断，也可以交给人或模型。
+在有变量名的完整写法中，可以把最后的 `return` 换成下面两行，将摘要交给调用方。空榜时直接在本地完成，除非[总体均值有变化](#对照全部合格组)。调用方可以自己按规则判断，也可以交给人或模型。
 
 ```text
 reply = await llm.analyze(counts)
@@ -580,6 +2625,47 @@ Finish    100 done  /  0 waiting
 **如果进程意外退出呢？** v0.3.1 的[存储实验](scripts/storage_trial.py)验证了数据库写入失败和进程异常退出后的恢复。[当时的记录](evidence/storage.json)显示，已提交的 37 份答案全部保留，补写其余 63 份后，逐一核对全部答案通过。快速上手只演示正常重启。
 
 去重的范围是同一个本地数据库中已经提交的结论。外部模型请求、重试、计费以及其他副作用仍由调用方管理。
+
+### 核对答复所依据的报告
+
+宿主收到一份正确的账单报告。它把 `"9007199254740993"` 转为 JavaScript `Number` 再转回文本，复核单就会落到相邻账号。此时任务号和请求编号仍然正确。类似地，两个构建号可能有完全相同的文件排名。只核对 `top` 会漏掉筛选条件中的构建号变化。
+
+让实际审阅报告的一方计算 `review_sha256`，随答复一起交给 `resolve`。下面用 Node 和[宿主函数](examples/review.mjs)演示。每次调用 CLI 都启动一个新进程。
+
+```sh
+REVIEW_HOME=$(mktemp -d)
+./target/release/mica --home "$REVIEW_HOME" init >/dev/null
+cat >"$REVIEW_HOME/inputs/charges.jsonl" <<'DATA'
+{"account":9007199254740992,"units":7}
+{"account":9007199254740993,"units":8}
+DATA
+cat >"$REVIEW_HOME/review.mica" <<'MICA'
+jsonl.sum_by(.account:int, .units, 1)
+await llm.analyze()
+MICA
+node --input-type=module - "$REVIEW_HOME" <<'JS'
+import {execFileSync} from "node:child_process";
+import {reviewJobReply} from "./examples/review.mjs";
+const home = process.argv[2];
+const mica = (...args) => JSON.parse(execFileSync("./target/release/mica", ["--home", home, ...args]));
+const ticket = mica("submit", "bill", "charges.jsonl", "--script", home + "/review.mica", "--receipt-only");
+const job = mica("show", ticket.id, "--request", ticket.request);
+const [item] = job.summary.top;
+const reply = reviewJobReply(ticket, job, "Review account " + item.key);
+const args = ["resolve", reply.id, reply.request, reply.answer, "--review-sha256", reply.review_sha256];
+console.log(reply.answer, mica(...args).committed, mica(...args).committed);
+JS
+```
+
+输出 `Review account 9007199254740993 true false`。第一次提交，第二次确认相同答复已保存。若在构造 `reply` 前加 `item.key = String(Number(item.key));`，核对会报错，任务仍在等待。停止派单并核对原件。只用原答复和原摘要重试。
+
+[分段汇总](#核对分段编号)还可能带有续读所需的末尾编号。若 `job.input.coverage.last` 是 `"9007199254740995"`，用 `BigInt(job.input.coverage.last) + 1n` 得到 `9007199254740996`。如果中间进程先把末尾编号转成 `Number` 再写回字符串，下一段就会从 `9007199254740997` 开始，漏掉一条。此时完整报告仍然正确。用 `reviewJobReply` 核对实际收到的输入，可以在提交前发现这个改动。
+
+* **审阅端**　按独立核准的回执匹配 `id` 和 `request`。MCP 把 `reviewJobReply` 的返回对象直接交给 `mica_resolve`。Rust 用 [`ExpectedRequest::review_job_sha256`](src/request.rs)。旧任务有大整数时，开启 `--quote-wide-ints` 或用精确整数解析器。
+* **连同来源一起核对**　对 `[id,request,input,expires_at_ms,summary,answer]` 算 SHA-256，传 `job:` 加 64 位十六进制值。使用同一份待办返回的 `input`，包括文件名、有序文件清单或带分段任务号的对象。不要用提交清单替换它。没有期限时填 `null`。
+* **文本答复只依赖报告时**　原有 `reviewReply` 和 `ExpectedRequest::review_sha256` 仍按 `[id,request,summary,answer]` 计算，传 64 位十六进制值。它不检查审阅端看到的来源或期限。
+* **两种格式**　用紧凑 UTF-8 JSON，对象字段名逐层升序，数组保序，整数沿用 [`quote_wide`](#跨语言交付大整数)。保留非 ASCII 字符，无末尾换行。答复中的空白和换行参与核对。用标准输入传答复时用 `printf '%s' "$answer"` 保留原文。
+* **范围**　文本答复可选 `--review-sha256`。[按位置答复](#按名单位置答复)必须提供 `job:` 摘要。提供时，首次提交和重放都核对。请用实际审阅的副本生成摘要，重试时原样发送。若原件没变，宿主只在计算中舍入或选错了对象，核对无法发现推理错误。外部动作须另获授权并按请求去重。
 
 ## 诊断第一份报告
 
@@ -766,7 +2852,7 @@ return report(run, evidence, decision)
 
 1. **检查脚本。** 扫描之前，[编译器](src/plan.rs)先检查每一步接收的值。数据流只能消费一次，跨过 `await` 时只保留聚合后的证据。
 2. **汇总输入。** [扫描器](src/stream.rs)按标识累加次数和耗时。`ci.top` 按次数排列，`ci.by_time` 按累计耗时排列，`ci.by_max_time` 按单次最长耗时排列，`ci.by_failure_rate` 按失败率排列，`ci.failure_streaks` 按当前连续失败次数排列。这五种排序均可取前 1 到 20 组。`ci.leaders` 从同一份统计中分别选出出现次数和累计耗时的第一名。同分时按标识升序排列。
-3. **保存进度。** [存储层](src/store.rs)把任务号、输入文件名、请求编号、摘要、状态和可选的截止时间写进 SQLite。等待中的任务不占扫描槽，不持有打开的输入文件，也不用让解释器一直运行。没有匹配记录时，直接跳过等待。
+3. **保存进度。** [存储层](src/store.rs)把任务号、输入文件名、请求编号、摘要、状态和可选的截止时间写进 SQLite。等待中的任务不占扫描槽，不持有打开的输入文件，也不用让解释器一直运行。没有达标组且没有需要复核的[整体变化](#对照全部合格组)时，跳过等待。
 4. **写回结论。** 由接入方读取摘要，决定交给人、模型还是规则来判断。Mica 在事务中核对请求编号并提交答案。`llm.analyze` 标记了这次交接，Mica 自身不会向外部模型发请求。
 
 按次数或耗时排序时，可以用 `ci.at_least_ms(stream, n)`，其中 n 为 1 到 4,294,967,295 的整数。它只看耗时，通过或跳过的记录只要达到门槛也会入选。只关心失败时可以配合 `ci.failed`，两项过滤条件各用一次，顺序不限。`rows` 和 `input_bytes` 仍统计整个文件，分组只统计匹配行。计算失败率和当前连续失败次数都必须使用原始未过滤的数据流。
@@ -794,13 +2880,14 @@ return report(run, evidence, decision)
 
 | 工具 | 参数 | 何时使用 |
 | --- | --- | --- |
-| `mica_submit` | `id`、`input`，可选 `script` 和 `ttl_seconds` | 扫描输入。MCP 中的脚本参数是**源码文本**。 |
+| `mica_check` | `script`，可选 `fields`、`args`、`from_select`、[`from_partials`](#检查分段汇总的交接)、[`pin`](#运行宿主核准的程序)、[`requests`](#提交前记录请求编号) | 检查汇总、选列或[两段脚本的交接](#检查两段脚本之间的交接)，不创建任务。仅 `@report` 读取指定的基准摘要。 |
+| `mica_submit` | `id`、`input`，可选 `script`、`ttl_seconds`、`args`、`input_sha256`、[`program_sha256`](#运行宿主核准的程序)、[`request`](#提交前记录请求编号)、[`receipt_only`](#用短写查询提交复核) | 扫描一份文件或[多份文件](#多份文件合计一次)，可[核对宿主批准的输入](#核对宿主批准的输入)。MCP 中的脚本参数是**源码文本**。 |
 | `mica_pending` | 可选 `after`、`limit`、`details` | 按任务号顺序读取待办列表或完整摘要。 |
-| `mica_show` | `id` | 查看摘要、请求编号、结论和截止时间。 |
-| `mica_resolve` | `id`、`request`、`answer` | 提交结论，或重试完全相同的答案。 |
+| `mica_show` | `id`，可选 `request` | 查看摘要、请求编号、结论和截止时间。 |
+| `mica_resolve` | `id`、`request`、`answer`，[`review_sha256`](#核对答复所依据的报告) 在[按位置答复](#按名单位置答复)时必填，文本答复时可选，有摘要时可加 [`confirm_review`](#用确认回执省去再次读取) | 提交结论，或重试完全相同的答案。 |
 | `mica_cancel` | `id`、`request` | 取消仍在等待的任务。 |
 | `mica_status` | 无 | 查看各状态任务数、保留的摘要和回复大小，以及存储用量。 |
-| `mica_batch` | `jobs`，可选 `script`、`ttl_seconds`、`workers` | 一次提交最多 100 项，逐项核对回执。 |
+| `mica_batch` | `jobs`，可选 `script`、`ttl_seconds`、`workers`、`args`、[`program_sha256`](#运行宿主核准的程序) | 一次提交最多 100 项，每项可带 `input_sha256` 和 `request`，逐项核对回执。 |
 
 ### 提交一批任务
 
@@ -851,7 +2938,7 @@ for row in waiting(client.tool, receipts):
 ```python
 import json
 from equality import REVIEW
-from reuse import describe, reviews
+from reuse import describe, review_job_reply, reviews
 from selection import waiting
 
 def analyze(data):
@@ -862,8 +2949,10 @@ if batch["errors"]:
     raise ValueError(batch["items"])
 receipts = batch["items"]
 for row, text in reviews(waiting(client.tool, receipts), analyze):
-    client.tool("resolve", id=row["id"], request=row["request"], answer=text)
+    client.tool("resolve", **review_job_reply(row, text))
 ```
+
+批量提交按清单顺序返回回执，`waiting` 按任务号返回待办。直接使用每条待办的 `input`，不要按位置补回文件名。[`review_job_reply`](examples/reuse.py) 按[含来源的格式](#核对答复所依据的报告)核对每条答复。
 
 使用前要确认这些字节足以确定结果，且任务之间允许复用。若文件名、指令或处理规则会改变分析结论，应把这些条件一起交给计算函数并计入缓存键，或逐项独立处理。示例每轮最多保留 100 项。Mica 仍单独保存每条回复。
 
@@ -1359,6 +3448,18 @@ MICA
 sh scripts/verify.sh source
 ```
 
+日常检查只加载一次[文档回归](tests/readme.py)。每个 `--next` 开始下一组 unittest 检查，保留各组结果和计时。某组失败就停止后续分组。文档回归中，宿主同时运行至多两个独立的本地检查，按原题顺序核对结果。各个独立的答题检查进程分别使用临时目录。Python 逐字节核对 30 对长短计划，Mica 复核编号、题目唯一性和每类脚本节省的字节数。另用 Python 独立答案核对 91 组输入。字节差额不能推算模型费用。
+
+[计划对照](tests/readme.py)用 `check --scripts`。[固定对照](examples/contrasts.py)、短写、成对答案和排名上限用 [`run --scripts`](#一次核对和运行多份脚本) 分别取结果。给提交的答案评分时仍逐份运行。使用 Python 3.12 或更高版本时，可在日常命令前设置 `MICA_TEST_DURATIONS=1`，让 `unittest` 逐项列出每组用时。
+
+[完整题面](examples/question.py)和[短题面](examples/brief.py)在同一解释器内走各自的命令行参数解析，逐字节检查全部 40 份输出。每种选项组合另起一次进程复核。设 `MICA_TEST_SERIAL=1` 时还会用独立命令核对全部 40 份。
+
+[验收](tests/acceptance.py)前两组和一组[期限检查](tests/scheduling.py)在三个进程中并行。过期检查仍实际等待。每个验收解释器先执行一次 `init`，后续各项把空库原始字节写入各自的新临时目录。用例之间不共享运行中的数据库。宿主按清单顺序打印结果，三组都结束后再运行包含自有工作线程的最后一组。任一组失败，整轮检查就失败。在日常命令前设置 `MICA_TEST_SERIAL=1`，可让四组依次运行并逐项执行 `init`。各项用时可能重叠，比较实际等待时间请计量整条命令。
+
+缺字段检查使用[短会话](#逐次发送独立输入)，每种字段用途另选一例独立核对命令的退出状态和诊断。设置 `MICA_TEST_SERIAL=1` 可把每条诊断都与独立调用对照。
+
+整数检查按两种整数输出格式各开一次会话，逐字节核对选列结果。每种写法保留一次独立核对。有 Node.js 时，末组验收只加载一次 [JavaScript 断言](tests/handoff.mjs)，每次通过标准输入输出传递固定函数名和新的 JSON 数据。设置 `MICA_TEST_SERIAL=1` 可用独立命令复核全部 32 份选列，并逐次启动 Node.js。
+
 **专项验收单独选择。** 其中包括本地 Unix 套接字、测试子进程异常退出、文件大小限制、数据库分配失败、多客户端争用和基准测量。请先审阅测试内容，并使用获准的隔离环境。日常命令不会运行这些项目。直接执行单个 Python 测试文件可能运行其中全部用例。
 
 保存专项验收报告时，本地脚本的参数为 `--extended source NEW_REPORT_DIR`，[Linux 严格验收脚本](scripts/cloud.sh)的参数为 `--extended NEW_REPORT_DIR source`。两者都要求显式选择专项模式并指定新目录。Linux 验收要求宿主机支持 Unix 套接字，会保留平台信息和校验清单，并[核对测量结果](scripts/summarize.py)与本次程序是否一致。日常检查通过时，专项结果仍须单独列出。
@@ -1382,7 +3483,7 @@ mica_demo status
 
 **同一批内，每个文件名只扫描一次。** 一批任务使用同一个脚本，文件名完全相同时复用扫描结果。文件名不同，即便内容相同也分别扫描。各任务独立保存请求编号、截止时间、摘要和结论。回执按清单顺序返回，下个批次会重新读取文件。
 
-每个新增任务独立提交。有任务失败时，`batch` 以状态码 `2` 退出，逐项返回错误。修复后可重试整份清单，已成功且未变更的任务会返回 `created: false`。复用同一个任务号时，输入文件名、文件内容、脚本源码和回复期限都要相同。修改其中任何一项时，请使用新的任务号。
+每个新增任务独立提交。有任务失败时，`batch` 以状态码 `2` 退出，逐项返回错误。修复后可重试整份清单，已成功且未变更的任务会返回 `created: false`。复用同一个任务号时，输入文件名、文件内容、脚本源码、参数和回复期限都要相同。参数顺序可以改变，名称和值按原文核对。即使结果相同，把 `k=1` 改成 `k=01` 也要使用新的任务号。
 
 同一工作目录下的进程共享四个[扫描槽](src/slots.rs)。批任务拿到一部分名额即可启动。`worker_limit` 是初始分配数，多余的名额在开始扫描前就会释放。`scan_workers` 是实际启动的扫描线程数，`input_scans` 是尝试扫描的次数，含失败。全部占满时默认等待五秒。全局选项 `--slot-wait-ms 0` 可以让调用方立即获知失败，最长可设为 60,000 毫秒。等待回复的任务不占扫描槽。其他工作目录、客户端进程和模型请求的资源开销需另计。
 
@@ -1390,7 +3491,7 @@ mica_demo status
 
 | 状态 | 可以执行的操作 |
 | --- | --- |
-| `waiting` | 用 `show ID` 读取证据。调用 `resolve ID REQUEST [ANSWER]` 或 `cancel ID REQUEST`。省略答案时从标准输入读取。 |
+| `waiting` | 用 `show ID` 读取证据。调用 `resolve ID REQUEST [ANSWER]` 或 `cancel ID REQUEST`。省略答案时从标准输入读取。可[核对答复所依据的报告](#核对答复所依据的报告)。 |
 | `done` | 查看结果。逐字节重复已提交的答案会返回 `committed: false`。 |
 | `cancelled` | 查看证据或重复取消。迟到的回复会被拒绝。 |
 | `expired` | 查看证据。重新尝试需要新的任务号。 |
@@ -1410,6 +3511,9 @@ mica_demo status
 | 扫描 | 30 秒，逐行检查。操作系统的阻塞读取可能更久。 |
 | 脚本 / 摘要 / 回复 | 4 KiB / 8 KiB / 4 KiB |
 | `run --manifest` | 1–100 个不同编号，清单最多 256 KiB，占用一个扫描槽。每个文件独立计算扫描限额。 |
+| `run --inputs` | 1–100 个不同编号，含 JSONL 字符串在内最多 256 KiB，占用一个扫描槽。每份输入独立计算扫描限额。 |
+| `run --session` | 1–100 个不同编号，每条请求含末尾换行最多 256 KiB。每次请求占一个扫描槽。 |
+| `check --scripts`、`run --scripts` | 1–100 个不同编号，整个数组最多 256 KiB。运行时占一个扫描槽，每份摘要分别计入大小限制。 |
 | 持久化批任务 | CLI 清单最多 256 KiB，每批 1–1,000 项。MCP 每帧 1–100 项。两者均允许 1–4 个扫描线程。 |
 | 工作目录 | 10,000 条任务，主数据库最多 8,192 页，每个目录的输入文件总预算默认为 256 MiB |
 | MCP | 入站单帧 64 KiB。`serve` 使用标准输入输出。`daemon` 在工作目录的 `mica.sock` 上同时处理最多四个 Unix 会话。 |
@@ -1447,7 +3551,7 @@ mica_demo status
 
 [查看存储实现](src/storage.rs) · [故障测试](tests/storage.py) · [数据库写满实验](scripts/storage_trial.py)
 
-**从 v0.1.0 或 v0.2.0 升级。** 请先关闭所有客户端，备份整个目录。v0.23.0 的持久化命令首次打开旧库时会迁移到格式 3。若需退回旧格式，请恢复备份。从 v0.3.0 到 v0.23.0 都使用格式 3。已保存的摘要保留原有字段。若需更换排序，请保留或找回输入文件，并用新任务号提交。旧记录没有输入内容摘要，仅凭这类记录无法回收文件。详见[从 v0.2.0 升到 v0.3.1 的实测结果](evidence/upgrade-03.json)和[验证脚本](scripts/check_upgrade.py)。归档时建议先验证完整备份，再启用新的工作目录。
+**从 v0.1.0 或 v0.2.0 升级。** 请先关闭所有客户端，备份整个目录。v0.23.0 的持久化命令首次打开旧库时会迁移到格式 3。若需退回旧格式，请恢复备份。已发布的 v0.3.0 到 v0.23.0 使用格式 3。开发版[保存多文件任务](#多份文件合计一次)至少需要格式 4，[等待位置答复](#按名单位置答复)需要格式 5。已保存的摘要保留原有字段。若需更换排序，请保留或找回输入文件，并用新任务号提交。旧记录没有输入内容摘要，仅凭这类记录无法回收文件。详见[从 v0.2.0 升到 v0.3.1 的实测结果](evidence/upgrade-03.json)和[验证脚本](scripts/check_upgrade.py)。归档时建议先验证完整备份，再启用新的工作目录。
 
 ## 路线图
 

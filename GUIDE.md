@@ -43,7 +43,7 @@ return report(run, counts)
 
 Four files qualify. The counts are **js × 2, css × 1, map × 1**. Each command prints one JSON object with `rows: 6`, `matched: 4` and three entries in `top`. Use **`mica run SCRIPT < input.jsonl`** for a local answer. Errors go to stderr. A bad row yields no partial summary.
 
-**Passing the ranking to another step?** Add `--top-only` to print the `top` array directly. The size query above goes from 213 to 76 bytes including the newline.
+**Passing the ranking to another step?** Add `--top-only` to print the value of `top` directly. The size query above goes from 213 to 76 bytes including the newline.
 
 ```sh
 ./target/release/mica --home "$FILES_HOME" run --top-only examples/size-short.mica < examples/files.jsonl
@@ -55,17 +55,17 @@ Four files qualify. The counts are **js × 2, css × 1, map × 1**. Each command
 
 Across [91 comparisons](tests/readme.py), output fell from **16,311** to **4,677** bytes with identical arrays. In **30 cases**, the ranking omitted at least one key. For example, four tools in the [tool log](examples/usage.jsonl) have positive usage. The top three leave out `format, lint`. To check coverage, keep the default report and compare `groups` with the length of `top`.
 
-Use this option with `run` reading data from stdin, with a script file or `-e`. An empty result is `[]`. Mica validates the full summary and checks its size before printing the array. A manifest needs job IDs, so `--manifest` and `--top-only` are mutually exclusive.
+Use this option with `run` reading from stdin or [several files](#one-report-across-files), with a script file or `-e`. A single empty list is `[]`. [Separate rankings](#rank-count-and-sum-separately) and [changes](#rank-increases-and-decreases-together) return an object with two arrays. Mica validates the full summary and checks its size before printing `top`. `--manifest`, `--inputs`, `--session` and `--scripts` keep job IDs and cannot be combined with `--top-only`.
 
 The caller supplies a finite stream. Input limits match a stored scan. Reports also share its group and summary limits. The home (default `.mica`) coordinates four scan slots. A new home gets four empty lock files. When reading stdin, `run` leaves no input copy, job or database and never opens a pre-existing job store. A producer that stalls can hold a slot because the deadline is checked between reads. Finish the input before calling when the producer might wait.
 
-**One stream, one final answer.** Write one `jsonl.` call per line. Use any number of `at_least` and `equals` filters in any order, one per field. For a ranking, finish with `count_by` or `sum_by`. For one known key, use `count_value` or `sum_value`. A single call counts the tool whose name includes a comma.
+**One stream, one final answer.** Start each `jsonl.` call on a new line. You can [wrap long calls](#wrap-long-calls). Before grouping, apply `at_least`, `above` and `equals` in any order. Each input field can appear on the left of at most one row filter. Use `count_by` or `sum_by` for rankings, [`group_by`](#count-and-sum-for-the-same-group) for both measures, and `count_value` or `sum_value` for one known key. Each accepts a subsequent [filter on group totals](#which-groups-qualify-for-review). A single call counts the tool whose name includes a comma.
 
 ```sh
 ./target/release/mica --home "$FILES_HOME" run -e 'jsonl.count_value(.tool, "format, lint")' < examples/usage.jsonl
 ```
 
-There is one match in the [log](examples/usage.jsonl). The comma inside quotes is part of the name. Short queries read the supplied input implicitly. For individual rows, finish with [`select`](#when-the-next-step-needs-individual-rows). Use the full form for `await` or `ci.*`. Keep one form per script. Compare the two-line sum with this [full script](examples/size.mica) using `mica check`. The plans match.
+There is one match in the [log](examples/usage.jsonl). The comma inside quotes is part of the name. Short queries read the supplied input implicitly. For individual rows, finish with [`select`](#when-the-next-step-needs-individual-rows). After grouping, you can [request a review from a short query](#request-a-review-from-a-short-query). Use the full form for `ci.*`. Keep one form per script. Compare the two-line sum with this [full script](examples/size.mica) using `mica check`. The plans match.
 
 ```text
 rows = jsonl.read(run)
@@ -87,12 +87,1099 @@ mica_files submit sizes files.jsonl --script examples/files.mica
 Look for `"state":"done"` and `summary.top`. The [reader](src/stream/records.rs) skips unselected values. A group owns one string and either a 32-bit count or a 128-bit accumulator for signed sums. The summary reports the chosen fields, the filter, and the number of matching rows and distinct groups **before** the top K cut.
 
 * `jsonl.read(run)` reads one object per line from the input supplied by the host. A selector is a dot followed by an ASCII identifier of up to 40 characters, starting with a letter or underscore.
-* Use either filter, both or neither. `jsonl.at_least` compares a signed 64-bit integer to an inclusive lower bound. `jsonl.equals` compares text. Repeat either operation on different fields. A row must satisfy every condition. For each operation, the plan and report omit unused filters, keep one condition as an object and list multiple conditions in field-name order. The original 30 exercises still use the smaller subset.
-* `jsonl.count_by` groups by a nonblank text field (up to 128 UTF-8 bytes, no control characters). Pick 1–20 groups. Ties go to the lexically smaller key.
+* Row filters are optional. `jsonl.at_least` includes the lower bound and `jsonl.above` requires a strictly greater signed 64-bit integer. `jsonl.equals` compares text or [exact integers](#match-an-exact-integer). All three can [compare two integer columns in one row](#compare-each-call-with-its-own-budget). A row must satisfy every condition. For each operation, the plan and report omit unused filters, keep one condition as an object and list multiple conditions in field-name order. The original 30 exercises still use the smaller subset.
+* `jsonl.count_by` groups by a nonblank text field (up to 128 UTF-8 bytes, no control characters) or an [integer key](#group-by-integer-keys). Pick 1–20 groups, [keep ties at the cutoff](#keep-ties-at-the-cutoff), [stop on a split tie](#stop-if-a-tie-crosses-the-cutoff) or [use `all` for a complete list](#return-every-qualifying-group). Tied groups sort by ascending key.
 * `jsonl.sum_by(stream, .key, .value, k)` adds a signed 64-bit integer per matching row. Rank by descending sum, then ascending key, with the same key and K limits as `count_by`. The output records `sum_by` and `value`. Each entry in `top` has a key and a sum. All final group sums must fit a signed 64-bit integer, including groups outside the ranking. A large intermediate sum may cancel out.
-* A filter can read the same integer that you sum. A row contributes to `matched` even if the addend is zero. With `await`, matching rows whose values cancel still cause a wait. An empty selection finishes locally.
+* A filter can read the same integer that you sum. A row contributes to `matched` even if the addend is zero. By default a group whose values cancel to zero stays in the report. A script with `await` waits if at least one group remains.
 * The [checker](src/plan.rs) rejects incompatible field uses before scanning. Each selected field must occur exactly once with the right type on **every** row, including filtered rows. The scanner reports the first invalid row.
 * For a second example, use `.duration_ms`, `7` and `.status` on [ci.jsonl](examples/ci.jsonl). The [same three operations](tests/acceptance.py) count four failures and one pass.
+
+### Wrap long calls
+
+Rank the [usage log](examples/usage.jsonl) by net units and break ties by the number of charges. Put the counting condition on its own line to make it easy to see that refunds still contribute to the sum.
+
+```sh
+./target/release/mica --home "$FILES_HOME" run --top-only -e 'jsonl.group_by(.tool, .units, [.sum, .count], 1,
+    count_if(.units >= 1))' < examples/usage.jsonl
+```
+
+The result is `[{"key":"lint","count":1,"sum":9}]`. The two charges for `build` add up to 10, but a refund of 2 brings the total down to 8, below `lint`.
+
+* Keep the opening parenthesis on the same line as the call name. Inside the call you can wrap arguments, field lists, `count_if` and `indicator` conditions. Omit the trailing comma. Start the next statement on a new line.
+* Write `#` comments on their own lines. Inside a JSON string, `#`, commas and parentheses are ordinary text. Use `\n` for a newline in the string.
+* `mica check` locates fields and arguments by source line, counting blank lines and comments. In the full form, the stream counts as the first argument. Whitespace and comments count toward the 4,096-byte UTF-8 limit. Retry a stored job with the original script, including its line breaks, and the original argument values.
+
+### Reject duplicate identities
+
+In the [inventory](examples/files.jsonl), `map` leads at 8,192 bytes. Importing `app.js` twice raises `js` from 6,144 to 10,240 bytes. Adding a different file, `dev.js`, of the same size would give the same ranking. If the inventory allows one record per path, check that condition before summing.
+
+```sh
+./target/release/mica run -e 'jsonl.require_unique(.path: text)
+jsonl.sum_by(.extension, .bytes, 1)' < examples/files.jsonl
+```
+
+The original inventory still returns `map`. Append the first line to the end and the command reports `duplicate identity at rows 1 and 7` with empty stdout. It also stops if the sizes disagree. The host can investigate before deciding which row to keep.
+
+For event IDs that are unique within each project, use this rule. Events with the same ID in different projects both contribute to usage.
+
+```text
+jsonl.require_unique(.project: text, .event_id: int)
+jsonl.sum_by([.project, .tool], .units, all)
+jsonl.at_least(.sum, 11)
+```
+
+* Declare the identity once, after the optional `jsonl.read` and before any row filters. The named form is `checked = jsonl.require_unique(rows, .event_id: int)`. The check covers every input row, including rows that subsequent filters discard. Multiple fields form a single identity. Text compares by decoded UTF-8 bytes and cannot be blank. Signed 64-bit integers follow the [input convention](#reading-integers-forwarded-by-a-host).
+* `check`, `mica_check` and summary reports list the identity fields and types in `require_unique`, sorted by field name. Rust hosts can inspect `MatchConditions.require_unique`. Fields used only for validation stay out of `select` output. A duplicate fails the entire scan. In a stored batch, no job depending on that scan is created. Other inputs proceed independently.
+* The index retains identities and row numbers for one scan. Memory grows with the number and length of identities. Omit the instruction if repeated identities are valid. Existing scripts still keep repeated rows. [One scan of multiple files](#one-report-across-files) also detects duplicates across files. Separate calls have independent indexes. The check cannot detect missing rows. To detect changes in transit, also [check the approved input](#check-the-input-approved-by-the-host).
+
+Forwarding the event IDs 2⁵³ and 2⁵³ + 1 through JavaScript can round both to the same number, producing a duplicate error. If only the second event is present, its rounded ID remains unique. Send with `--quote-wide-ints` and put `jsonl.read("quote_wide")` before `require_unique` in the receiver to preserve both IDs.
+
+### Require a matching input row
+
+In the [inventory](examples/files.jsonl), `mark.svg` is only 380 bytes. When summing files of at least 1,024 bytes, the host needs to know whether an empty result means the file was small or the inventory omitted it.
+
+```sh
+./target/release/mica run --top-only -e 'jsonl.require_row(.path == "mark.svg")
+jsonl.at_least(.bytes, 1024)
+jsonl.sum_value(.path, .bytes, "mark.svg")' < examples/files.jsonl
+```
+
+The original input returns `[]`. The file was present and below the threshold. Change only the name in the input to `mask.svg` and the command fails with `require_row 1: no input row matched all conditions` and empty stdout. Omit the first line of the script and even the full reports are identical.
+
+* Declare requirements after the optional `jsonl.read` and before row filters. With `jsonl.require_row(.stage == "check", .tool == $tool)`, **one row** must meet both conditions. The named form is `seen = jsonl.require_row(rows, .stage == "check", .tool == $tool)`. The check passes all rows through. Every declaration must be satisfied. Separate declarations can match rows in [different files](#one-report-across-files) or share a single row.
+* Each field can appear on the left once per declaration. `==` compares decoded JSON text or exact integers. Integers also support `>` and `>=`. For example, `jsonl.require_row(.id == .expected, .units > 1)` requires a row where the two integer IDs agree and usage exceeds 1. Every row must contain each field exactly once with the expected type, even after a match. Follow the [integer convention at both ends](#reading-integers-forwarded-by-a-host) when forwarding wide integers. For an [exact ID](#match-an-exact-integer) use `==`.
+* `check`, `mica_check` and summary reports list `require_rows` in declaration order, starting at 1 in error messages. Within each entry, `equals`, `equals_int`, `at_least`, `above` and `compare_int` are each sorted by field name. Rust hosts inspect `MatchConditions.require_rows`. A missing match withholds the report, counts or selection and prevents creation of any wait that depends on this scan. Fields used only for validation stay out of `select` output.
+
+For a single unfiltered key, `sum_value` already distinguishes a zero total from an absent key. A required row can be present while other rows are missing. To allow only one entry per path, also [declare a unique identity](#reject-duplicate-identities). To verify the entire input byte for byte, [check the approved input](#check-the-input-approved-by-the-host).
+
+### Check integer ranges before delivery
+
+A host stores milliseconds in an unsigned 32-bit field. Two durations of 2,147,483,648 ms each fit, but their sum becomes zero in a JavaScript `Uint32Array`. When the host can only accept that width, stop delivery on an out-of-range value.
+
+```sh
+./target/release/mica run --top-only -e 'jsonl.require_range(.duration_ms, 0, 4294967295)
+jsonl.equals(.status, "failed")
+jsonl.sum_by(.signature, .duration_ms, 1)
+jsonl.require_range(.sum, 0, 4294967295)' < examples/ci.jsonl
+```
+
+The [sample](examples/ci.jsonl) returns `[{"key":"db-unavailable","sum":2100}]`. The two checks protect individual inputs and the totals the host receives.
+
+* **Before grouping**, declare checks before row filters. Even a passing test must have exactly one valid `duration_ms`. Fields used only for validation stay out of `select` output. A filter like `jsonl.at_least` would silently drop smaller values.
+* **To check every group**, use `.sum` from `sum_by`, `sum_value` or `group_by`. Declare the check before group filters. Mica finishes all files and applies refunds before testing each final sum, even for groups excluded by filters or the ranking limit. A named sum covers only that key. No groups means no sums to check. Use [`require_row`](#require-a-matching-input-row) to require a record.
+* **Both bounds are inclusive.** For row values and group sums, use signed 64-bit integers or parameters. Before grouping, you can also [use bounds from the same row](#use-bounds-from-the-same-row). The minimum cannot exceed the maximum. Declare at most one range per field at each stage. The named forms include `valid = jsonl.require_range(rows, .duration_ms, 0, $max)` and `checked = jsonl.require_range(totals, .sum, 0, $max)`. A violation withholds all output and prevents creation of a wait that depends on this scan.
+* **Host approval.** Plans and reports list `field`, `min` and `max` in `require_ranges` in declaration order. The separate `require_sum` holds bounds on group sums. Rust exposes `MatchConditions.require_ranges` and `ReportSpec.require_sum`. To check [the entire ranked list](#check-totals-for-the-final-list), use `top` after group filters and verify `require_top`. Unused checks are absent from JSON.
+
+For a host that accepts only JavaScript safe integers, use bounds of `-9007199254740991` and `9007199254740991`. If the host supports larger values, [`--quote-wide-ints` and `BigInt`](#passing-large-integers-between-languages) preserve the full result. A range check cannot restore digits lost in an earlier conversion.
+
+### Check consecutive IDs
+
+Suppose a ledger assigns one ID to each entry in a known interval. In the [usage log](examples/usage.jsonl), `build` has a net charge of `6 + 4 - 2 = 8`. Repeating the `+4` and losing the `-2` preserves the eight rows but raises the total to 14, enough to trigger review at 9. If the source supplies consecutive IDs and independent endpoints, require each ID exactly once.
+
+```sh
+./target/release/mica run --top-only --arg lo=9007199254740992 --arg hi=9007199254740994 \
+  -e 'jsonl.read("quote_wide")
+jsonl.require_range(.offset, $lo, $hi, "complete")
+jsonl.sum_by(.tool, .units, all)
+jsonl.at_least(.sum, 9)' <<'DATA'
+{"offset":"9007199254740994","tool":"build","units":-2}
+{"offset":"9007199254740992","tool":"build","units":6}
+{"offset":"9007199254740993","tool":"build","units":4}
+DATA
+```
+
+The result is `[]`. Delete the first record or replace it with a copy of the last one and the check fails before delivery.
+
+* Declare the check before row filters. Both endpoints must be integers or integer parameters. The inclusive interval can contain up to 500,000 values in any order. With [`--parts`](#one-report-across-files), coverage spans the whole list. Individual files can have gaps. The full form is `checked = jsonl.require_range(rows, .offset, $lo, $hi, "complete")`.
+* Plans and reports add `"complete":true` to the relevant `require_ranges` entry. Check `InputRange.complete` in Rust. Ordinary ranges use `false` and omit the flag in JSON. If a producer filters rows, [`--preserve-matches`](#keep-the-rows-the-consumer-needs) requires the completeness check to run before those filters in the producer.
+* Obtain IDs and endpoints from the original source. Renumbering received rows or deriving endpoints from them can hide omissions. For sparse IDs, use [`require_unique`](#reject-duplicate-identities) to detect repeats. When only reports are available, [check the intervals across parts](#check-intervals-across-parts).
+
+### Use bounds from the same row
+
+Each build has its own release window. The host requires every event to fall within its window, including the endpoints. JavaScript `Number` treats the start below and the instant one nanosecond earlier as equal. Preserve the integers with [`"quote_wide"`](#reading-integers-forwarded-by-a-host), check every record, then send only the requested columns.
+
+```sh
+printf '%s\n' '{"build":42,"at":"1700000000000000001","start":"1700000000000000001","end":"1700000000000000010"}' |
+  ./target/release/mica run -e 'jsonl.read("quote_wide")
+jsonl.require_range(.at, .start, .end)
+jsonl.select(.build:int, .at:int, "quote_wide")'
+```
+
+The result is `{"build":42,"at":"1700000000000000001"}`. Subtract one from `at` alone and the command fails with `.start exceeds .at` on row 1. It delivers no rows. Use this check only when a single violation should stop delivery.
+
+* Every row must satisfy `start ≤ at ≤ end`. Each bound can be a constant, an integer parameter or another column. Column names are fixed at compile time. A field cannot bound itself. Using the same other column for both bounds requires equality. Every referenced field must appear exactly once as an integer, even on filtered rows. Bounds on a finished `.sum` still require constants or parameters.
+* `check`, `mica_check` and full reports include `{"field":"at","min":{"field":"start"},"max":{"field":"end"}}` in `require_ranges`. Literal bounds retain their JSON format. When upgrading a Rust host, match each of `InputRange.bounds.min` and `max` against `InputBound::Integer` or `InputBound::Field`. Approve the name and direction of each bound.
+* With [`--preserve-matches`](#keep-the-rows-the-consumer-needs), a producer that can drop rows must enforce each required column bound before filtering. Another column with the same values on a sample cannot substitute for the specified one.
+
+### Match an exact integer
+
+Which tool used the most units in November? A lower bound of `202611` also admits a December refund. That brings `build` down to 4 and leaves `lint` ahead with 9. Match the billing cycle exactly to keep November's 12 units for `build`.
+
+```sh
+printf '%s\n' '{"cycle":202611,"tool":"build","units":12}' \
+  '{"cycle":202612,"tool":"build","units":-8}' \
+  '{"cycle":202611,"tool":"lint","units":9}' |
+  ./target/release/mica run --top-only --arg period=202611 \
+  -e 'jsonl.equals(.cycle, $period: int)
+jsonl.sum_by(.tool, .units, 1)'
+```
+
+This returns `[{"key":"build","sum":12}]`. With a fixed cycle, write `jsonl.equals(.cycle, 202611)`. For a text code like `"007"`, keep the quotes. Integer 7 and text `"7"` require different column types. Mica checks the type on every row.
+
+* In `jsonl.equals` and `==`, a bare `$name` still expects text. Write `$name: int` at each integer equality. The host passes the value once as decimal text. The compiler fixes the type before binding. Changing `--fields` or passing digits by themselves cannot switch the comparison. Other scalar positions keep their expected types. An explicit `: int` or `: text` must agree.
+* To require a specific build before counting its failures, use the same ID in the [input requirement](#require-a-matching-input-row) and the row filter. The following receiver expects a producer using [`--quote-wide-ints`](#reading-integers-forwarded-by-a-host). Pass `--arg id=9007199254740992`. If only build `9007199254740993` reported, the scan fails. Converting that later ID to a JavaScript `Number` first would lose the distinction. A record establishes presence. The host must separately decide which statuses qualify for release.
+
+```text
+jsonl.read("quote_wide")
+jsonl.require_row(.signature == "publish", .build_id == $id: int)
+jsonl.equals(.build_id, $id: int)
+jsonl.equals(.status, "failed")
+jsonl.count_value(.signature, "publish")
+```
+
+* `count_if(.attempt == 1)` counts first attempts while the sum includes every matching attempt. Use `jsonl.equals(.attempt, 1)` before grouping to restrict both measures.
+* Plans and full reports distinguish `equals_int` from `equals` even when a wide integer travels as a string. Rust hosts check `MatchConditions.equals_int`, `RowRequirement.equals_int` and `CountIf::EqualsInt` for the respective comparisons.
+
+### Which groups qualify for review?
+
+Every file type totaling at least 5 KiB needs review, but there is only one slot in the first round. Group by extension and apply the minimum to the sum.
+
+```text
+jsonl.sum_by(.extension, .bytes, 1)
+jsonl.at_least(.sum, 5120)
+```
+
+In the [inventory](examples/files.jsonl), `map` takes 8,192 bytes and the two `js` files total 6,144 bytes. Filtering individual files by size would miss `js`. The full report tells the host that it needs one more slot.
+
+```json
+{"rows":6,"matched":6,"groups":2,"top":[{"key":"map","sum":8192}],"sum_by":"extension","value":"bytes","min_total":5120,"input_bytes":303}
+```
+
+Reduce `app.js` from 4,096 to 2,048 bytes. First place stays the same, but `groups` drops to 1. One slot now suffices.
+
+* After grouping, you can [apply a common minimum and a group reference to the same measure](#apply-a-common-minimum-and-a-group-reference-to-the-same-measure). `at_least` includes equality and [`above` requires a strictly greater result](#review-only-groups-above-a-threshold). A sum alone exposes `.sum` and a count alone exposes `.count`. You can also [compare each group with the overall total](#compare-each-group-with-the-overall-total). The preceding step supplies these fields, so omit them from `--fields`. Count and sum thresholds are signed 64-bit integers. The [mean can also use a fraction](#use-a-previous-mean-as-a-threshold). When counting individual rows, the condition must allow a match within 500,000 rows. [Partial reports](#combine-partial-reports) supply their own observation counts.
+* `matched` counts rows passing the row filters and any named key. `groups` counts all groups meeting all group conditions before limiting `top`. Rust's `Program::counts` returns both counts in one scan. Both this method and `matched` check the full 8 KiB report budget, including escapes and quotes on wide integers, without keeping an output buffer. The `--top-only` array cannot tell you how many qualifying groups remain.
+* All groups must pass the group limit and final sum checks. For a single measure, plans and reports store the group minimum in `min_total` and row minima in `at_least`. Without a group minimum, `min_total` is absent.
+
+In the [tool log](examples/usage.jsonl), three entries for `test` have amounts 0, 5 and −5. The [net usage review](examples/net-review.mica) applies `paid = jsonl.at_least(totals, .sum, 1)` after summing and before waiting. A net of zero gives `matched` 3 and `groups` 0, so the job finishes locally. Change −5 to −4 and the net reaches 1, triggering the wait.
+
+### Set an upper bound on groups
+
+An 8 KiB cache has room for one entire file type. To fill as much space as possible, total the bytes per extension, exclude groups over budget and take first place.
+
+```sh
+./target/release/mica run --top-only -e '
+jsonl.sum_by(.extension, .bytes, 1)
+jsonl.at_most(.sum, 8192)' < examples/files-grown.jsonl
+```
+
+The result is `[{"key":"map","sum":8192}]`. Increase `map` by one byte or change `at_most` (≤) to `below` (<) and you get `css` at 1,984 bytes. Taking the largest group first would give you `js` both times. If any oversized group should stop delivery, use `jsonl.require_range(.sum, 0, 8192)` before all group filters.
+
+To pick the busiest route within a failure rate limit, bound the exact mean and rank by calls. Even when both operands arrive intact, dividing them in binary64 makes these rates look equal.
+
+```sh
+./target/release/mica run --top-only -e '
+jsonl.require_range(.failed, 0, .calls)
+jsonl.group_by(.route, totals(.failed, .calls), .count, 1)
+jsonl.at_most(.mean, ratio($loss, $calls))' --arg loss=20000000 --arg calls=2000000001 <<'DATA'
+{"route":"a","failed":20000001,"calls":2000000101}
+{"route":"z","failed":20000000,"calls":2000000001}
+DATA
+```
+
+Route `z` meets the limit exactly. Route `a` handles more calls but exceeds the limit by one in the cross products. With `below` neither qualifies, so `groups` is zero, `top` is empty and a job with a wait finishes locally. To select the [lowest rate](#rank-by-the-lowest-value), rank by `asc(.mean)`.
+
+* Each computed `.count`, `.sum` or `.mean` accepts one common upper bound alongside lower bounds. Use a signed 64-bit integer or parameter. Means also accept `ratio`. A `count_if` cannot supply a mean's denominator. You can [cap each group’s share of the total](#pick-a-canary-with-a-traffic-cap). For the original measures you can also [set a different cap for each group](#set-a-different-cap-for-each-group). When [combining partial reports](#combine-partial-reports), set the bound only after the merge so a later refund counts.
+* Check `max_count`, `max_sum` and `max_mean` in `check`, `mica_check` or the full report. For example, `"max_sum":8192` includes equality and `"max_sum":{"below":8192}` excludes it. The script automatically uses [`quote_wide`](#passing-large-integers-between-languages). Rust callers read `GroupUpperBound::AtMost` or `Below` through the three fields of the same names on `ReportSpec`. Add three `None` values to older struct literals.
+
+### Group by multiple fields
+
+Which tools appear at least twice in the same stage? In the [tool log](examples/usage.jsonl), `build` and `test` each have a separate adjustment. Grouping by stage and tool keeps those adjustments in their own groups.
+
+```sh
+./target/release/mica run --top-only -e 'jsonl.count_by([.stage, .tool], all)
+jsonl.at_least(.count, 2)' < examples/usage.jsonl
+```
+
+```json
+[{"key":["check","test"],"count":2},{"key":["compile","build"],"count":2}]
+```
+
+For net usage across stages, group by `.tool` alone so that adjustments offset the original charges. For a separate allowance per project and tool, use `jsonl.sum_by([.project, .tool], .units, all)`. Two ledgers can agree on every project total and every tool total yet disagree on which pairs exceed their allowances.
+
+* `count_by`, `sum_by` and `group_by` accept a list of two or more distinct fields. Each component can be text or an [integer](#group-by-integer-keys). Ties sort by the first component, then the second and so on, by ascending UTF-8 bytes for text and numeric value for integers.
+* Plans and reports list the grouping fields in script order. Each `key` is a JSON array in that same order. Compare the components individually. Joining with commas would confuse `["a,b","c"]` with `["a","b,c"]`. See [JavaScript lookups](#looking-up-pairs-in-javascript). A single text field still uses `.tool` and keeps the JSON string format.
+* For one known combination, filter each field with `jsonl.equals` before grouping. `count_value` and `sum_value` still take a single text key.
+
+### Group by integer keys
+
+Two accounts used 6 and 4 units. Does either account reach the 9-unit review threshold for a tool? Passing the raw JSON through JavaScript's `JSON.parse` and converting the account IDs to strings can merge these adjacent integers. The combined total of 10 triggers an unnecessary review.
+
+```sh
+printf '%s\n' '{"account":9007199254740992,"tool":"build","units":6}' \
+  '{"account":9007199254740993,"tool":"build","units":4}' |
+  ./target/release/mica --quote-wide-ints run -e 'jsonl.sum_by([.account: int, .tool], .units, all)
+jsonl.at_least(.sum, 9)'
+```
+
+The report has 2 matching rows, 0 qualifying groups and an empty `top`. Omit the last line to see both accounts. Mica reads signed 64-bit integers from the original data. If a host parses the rows before forwarding them, agree on [how to transfer wide integers](#reading-integers-forwarded-by-a-host) first. Rounding before transfer loses information.
+
+* **Choose the type.** With `jsonl.count_by(.build: int, 1)`, build 2 wins a tie against build 10. For text labels, use `.build` or `.build: text`. Then `"10"` sorts before `"2"`, and `"02"` and `"2"` remain distinct. A host schema checks the script without changing its types.
+* **Check the plan.** If any key component is an integer, the plan and report describe every position. Here `sum_by` is `[{"field":"account","kind":"int"},{"field":"tool","kind":"text"}]`. A single integer key uses one object. Rust hosts check both `ReportSpec.group_by` and `group_types`. Use [`check --from-select`](#check-two-scripts-that-exchange-rows) for a handoff.
+* **Read by position.** `--quote-wide-ints` also protects wide integers in keys. With the threshold removed, use [`micaInt(key[0])`](#passing-large-integers-between-languages) for the account and keep `key[1]` as text. Use `--top-only` only when you know the key schema, since it omits the types. For a specific integer, use `jsonl.equals(.build, 2)` followed by `jsonl.count_by(.build: int, 1)`.
+
+### Keep ties at the cutoff
+
+Which extensions appear most often in the [build inventory](examples/files.jsonl)? Both `css` and `js` have two files. With one slot, use `1` to pick `css` by key. To review every extension tied for first place, use `with_ties(1)`.
+
+```sh
+./target/release/mica run --top-only -e 'jsonl.count_by(.extension, with_ties(1))' < examples/files.jsonl
+```
+
+```json
+[{"key":"css","count":2},{"key":"js","count":2}]
+```
+
+Use `with_ties(k)` with `count_by`, `sum_by` or `group_by`. After filtering groups, Mica takes the first K positions and includes every group tied with the Kth group. If two groups share first place and every other score is lower, `with_ties(2)` returns just those two. If fewer than K qualify, Mica returns them all.
+
+* When ranking by sum alone, equal sums tie. With [`[.sum, .count]`](#rank-by-two-measures), both measures must match. With [`separate`](#rank-count-and-sum-separately) or [`changes`](#rank-increases-and-decreases-together), each list has its own cutoff. Tied groups appear in ascending key order.
+* K is an integer from 1 to 20. You can also write `with_ties($k)`. The host must allow more than K results. For the example above, verify `"limit":{"with_ties":1}` using `check` or `mica_check` before submission. The full report includes this field too. Binding `$k` changes only the number. For a hard limit, use a plain number to break ties by key or [stop if a tie crosses the cutoff](#stop-if-a-tie-crosses-the-cutoff).
+* `groups` still counts all qualifying groups before truncation. If the entire summary exceeds 8 KiB, Mica withholds the result even with `--top-only`. Use `all` to request every qualifying group.
+
+### Stop if a tie crosses the cutoff
+
+A reviewer has one slot and requires a sole leader in net usage. Use `reject_split_ties(1)` to check the scores before returning a report or waiting for a reply.
+
+```sh
+./target/release/mica run --top-only -e 'jsonl.sum_by(.tool, .units, reject_split_ties(1))' < examples/usage.jsonl
+```
+
+In the [log](examples/usage.jsonl), `lint` leads 9 to 8. The command returns `[{"key":"lint","sum":9}]`. Change the zero for `test` to 9 and both tools score 9. A plain limit of `1` still produces the same full report byte for byte. The guarded query reports `reject_split_ties(1): limit splits a tie on .sum` and withholds the list.
+
+| Host policy | Limit | Result when the two tools tie |
+| --- | --- | --- |
+| Break ties by key | `1` | `lint` |
+| Review everyone tied for first | `with_ties(1)` | `lint` and `test` |
+| Keep the hard limit and never split a tie | `reject_split_ties(1)` | Stop for a host decision |
+
+* `count_by`, `sum_by` and `group_by` accept `reject_split_ties($k)` with K from 1 to 20. After combining all inputs and applying group filters, only a tie between positions K and K+1 causes this error. Ties inside the list are fine. If fewer than K groups qualify, all are returned. Zero qualifying groups still complete normally.
+* A two-measure order requires equality on both measures. Mica compares [means](#rank-by-mean) and [shares](#rank-by-share) as exact fractions. With `separate` or `changes` each list gets K slots. If either list splits a tie, the entire report fails. The two lists together can contain more than K distinct groups.
+* Check `"limit":{"reject_split_ties":1}` in `check` or `mica_check`. Rust hosts check `GroupLimit::RejectSplitTies(1)`. A split tie fails `run`, `counts` and `matched`. Read the limit and ranking fields through `err.downcast_ref::<mica::SplitTie>()`.
+* On failure a single `run` without `--session` writes nothing to stdout, `submit` creates no new job and `batch` reports each affected item as an error. Leave the decision open. Treating failure as zero qualifiers would clear the review incorrectly. Obtain host approval for any change to the limit or ranking criteria.
+
+### Return every qualifying group
+
+To review every tool with positive net usage, replace the numeric limit with `all`. Sum charges and refunds first, then apply the minimum.
+
+```sh
+./target/release/mica run --top-only -e 'jsonl.sum_by(.tool, .units, all)
+jsonl.at_least(.sum, 1)' < examples/usage.jsonl
+```
+
+```json
+[{"key":"lint","sum":9},{"key":"build","sum":8},{"key":"format, lint","sum":2}]
+```
+
+The top two omit the tool named `format, lint`. Even a top 20 can miss a 21st group. Use the unquoted literal `all` in the limit position of `count_by`, `sum_by` or `group_by`. Ordering and tie breaks stay the same. A numeric parameter `$k` still takes only integers from 1 to 20. The host must approve a complete list separately.
+
+* Look for `"limit":"all"` in `check` or `mica_check`. The summary includes this field. A single list has length `groups`. For [`changes`](#rank-increases-and-decreases-together), the two lengths add up to `groups`. An empty ranking skips the wait unless [the pooled mean changed](#compare-all-eligible-groups). Empty input still fails.
+* The scan still allows at most 2,048 distinct matching keys. A summary over 8 KiB makes `run` fail without printing any part of the list, even with `--top-only`. Stored jobs measure this budget using the [declared output format](#keep-large-integers-exact-after-a-restart), with JSON numbers by default. An oversized summary creates no job or pending request. Quoting wide integers only when reading a saved job can add bytes on the wire. Check each batch receipt separately.
+* The list covers groups passing both row and group filters on the input received. Check separately that the upstream source sent every expected row. For one known key use `count_value` or `sum_value`. For just the number of qualifying groups, take one and read `groups`.
+
+### Count and sum for the same group
+
+Review tools with at least two entries and net usage of at least 8. Send the one with the highest net usage first. In the [tool log](examples/usage.jsonl), `lint` has one entry of 9 and `build` has three entries of 6, 4 and −2. Intersecting the two first-place lists would miss `build`.
+
+```text
+jsonl.group_by(.tool, .units, .sum, 1)
+jsonl.at_least(.count, 2)
+jsonl.at_least(.sum, 8)
+```
+
+```json
+{"rows":8,"matched":8,"groups":1,"top":[{"key":"build","count":3,"sum":8}],"group_by":"tool","value":"units","rank_by":"sum","min_count":2,"min_sum":8,"input_bytes":490}
+```
+
+* `jsonl.group_by(stream, .key, .value, .sum, k)` reads the input once and keeps the matching row count and integer sum for each key. Zero and negative entries count as rows too. To include only positive usage, put `jsonl.at_least(.units, 1)` before grouping. This also excludes refunds from the sum.
+* Minima and [upper bounds](#set-an-upper-bound-on-groups) are optional and can appear in any order. Mica checks the range of every final sum before keeping groups that meet all conditions. A single `.sum`, `.count` or [`.mean`](#rank-by-mean) ranks descending by default, then by ascending key. You can also [rank by the lowest value](#rank-by-the-lowest-value). Other options let you [rank by the amount over a threshold](#rank-by-the-amount-over-a-threshold) or [rank by growth rate](#rank-by-growth-rate). Pick 1–20 groups, keep ties with `with_ties(k)`, stop on a split tie with `reject_split_ties(k)` or use `all`. `groups` includes all qualifying groups beyond the cutoff.
+* Check the [waiting script](examples/repeat-review.mica) with `--arg records=2 --arg floor=8`. Change the adjustment for `build` from −2 to −3 and `groups` drops to 0. The job finishes locally. For JavaScript callers, `--quote-wide-ints` covers large values in `min_sum` and the sums in `top`.
+
+### Rank by mean
+
+In the [tool log](examples/usage.jsonl), `check` takes the most time overall at 282 ms across four calls. To investigate slow individual calls, consider stages with at least two calls averaging 80 ms or more. Pick the highest mean.
+
+```sh
+./target/release/mica run --top-only -e 'jsonl.group_by(.stage, .duration_ms, .mean, 1)
+jsonl.at_least(.count, 2)
+jsonl.at_least(.mean, 80)' < examples/usage.jsonl
+```
+
+```json
+[{"key":"compile","count":2,"sum":200}]
+```
+
+`compile` averages 100 ms and `check` averages 70.5 ms. In the [updated inventory](examples/files-grown.jsonl), `jsonl.group_by(.extension, .bytes, .mean, 1)` finds the largest average file size for `map`. The largest total belongs to `js`.
+
+* For individual observations, `.mean` uses the sum and count of all matching rows in the group, combining both across files first. Filter rows before grouping to restrict both measures. Since `count_if` changes only the denominator and can make it zero, the compiler rejects it with a mean ranking or a mean minimum. If records already contain sums and counts, [combine the partial reports](#combine-partial-reports).
+* Mica compares fractions by integer cross multiplication without division. Use `with_ties(1)` to keep every group tied for the highest mean. Use `[.mean, .count]` to prefer more observations when means tie. A pair accepts any two distinct measures. `separate` still ranks by count and sum independently.
+* `jsonl.at_least(.mean, 80)` requires `sum >= 80 × count`. The minimum can be a signed 64-bit integer parameter. Verify `"rank_by":"mean"` and `"min_mean":80` in `check`, `mica_check` or the full report. In Rust, inspect `rank_by` and `min_mean` on `Metric::CountAndSum`. Ranking by mean alone uses `GroupOrder::One(GroupField::Mean)`.
+* Each entry keeps `sum` and `count`. Even when JavaScript receives both integers exactly, division can turn distinct means into a tie. Use the approved ranking directly. To verify it independently, preserve large integers with `--quote-wide-ints` and cross multiply with `BigInt`. Round only for display.
+
+### Use a previous mean as a threshold
+
+The last review used a baseline of 282 ms over four calls. Find stages averaging at least that much, then pick the one with the most calls. Pass the original sum and count directly.
+
+```sh
+./target/release/mica run --top-only -e 'jsonl.group_by(.stage, .duration_ms, .count, 1)
+jsonl.at_least(.mean, ratio($old_sum, $old_count))' \
+  --arg old_sum=282 --arg old_count=4 < examples/usage.jsonl
+```
+
+In the [log](examples/usage.jsonl), `check` meets the threshold exactly and wins with four calls. Set `old_sum=283` and `check` drops out. Mica returns `compile` with two calls totaling 200 ms. Filtering a single winner in the host would miss it.
+
+* `ratio(282, 4)` represents the exact fraction 282/4. Mica tests `sum × 4 >= 282 × count` after reading all parts. The numerator is a signed 64-bit integer. The denominator is an integer from 1 to 4,294,967,295. Bind each operand separately. In this example all groups share the threshold. Write 1.5 as `ratio(3, 2)`.
+* When taking a baseline from an earlier report, check the units, filters and grouping key. Use the `sum` and `count` from **the same group**. A count restricted by `count_if` cannot serve as the denominator for a whole-group mean. Investigate a missing group before proceeding. Use [`--quote-wide-ints`](#passing-large-integers-between-languages) and pass exact decimal text. Floating-point division or multiplication can lose precision.
+* `check`, `mica_check` and full reports preserve `"min_mean":{"numerator":282,"denominator":4}` for approval. An integer threshold with `at_least` still appears as a single number such as `"min_mean":80`.
+
+### Review only groups above a threshold
+
+A stage matching the previous mean of 282/4 ms needs no review. Give the one available slot to the most frequently called stage whose mean exceeds that threshold.
+
+```sh
+./target/release/mica run --top-only -e 'jsonl.group_by(.stage, .duration_ms, .count, 1)
+jsonl.above(.mean, ratio($sum, $count))' \
+  --arg sum=282 --arg count=4 < examples/usage.jsonl
+```
+
+The result is `[{"key":"compile","count":2,"sum":200}]`. The four `check` calls total exactly 282. Taking one winner with `at_least` and then discarding the equal result in the host would miss `compile`. After reading all parts, `above` compares `sum × 4 > 282 × count` before ranking. If no group qualifies, a report with a wait finishes locally.
+
+* Before grouping, `jsonl.above` can [compare integers within a row](#compare-each-call-with-its-own-budget). After grouping it applies to `.count`, `.sum` or `.mean`. The full form can read `over = jsonl.above(totals, .sum, $quota)`. Mix `at_least` and `above` on different measures. A mean still requires a count without `count_if`.
+* On the [inventory](examples/files.jsonl), follow `jsonl.group_by(.extension, indicator(.bytes >= 4096), .count, 1)` with `jsonl.above(.mean, ratio(1, 2))`. Only `map` has more than half its files at or above 4 KiB. Exactly half of `js` qualifies. A share cannot exceed 1, so asking for a share strictly above 1 fails before reading.
+* Verify both the comparison and the original operand in the plan and report. The latency rule uses `"min_mean":{"above":{"numerator":282,"denominator":4}}`. A strict count or sum threshold of 8 appears as `{"above":8}` in `min_count`, `min_sum` or `min_total`. [Preserve wide integers](#passing-large-integers-between-languages) and pass the original threshold. Floating-point division or adding one in the host can lose precision.
+* In Rust, `ReportSpec.min_total` and the `min_count` and `min_sum` fields on `Metric` now use `Option<GroupBound<i64>>`. The `min_mean` type is `Option<GroupBound<MeanBound>>`. Check `GroupBound::AtLeast` or `GroupBound::Above`, then use `MeanBound::parts()` for the numerator and denominator.
+
+### Compare each group with its own threshold
+
+One review slot goes to the highest net usage among tools over their own budgets. `lint` used exactly its allowance of 9. Two charges and a refund leave `build` at 8 against a budget of 7. Taking the overall leader first would miss `build`. So would checking individual charges, since each is below 7.
+
+```sh
+./target/release/mica run --top-only -e 'jsonl.sum_by(.tool, .units, 1)
+jsonl.above(.sum, per_group(.budget))' <<'DATA'
+{"tool":"build","units":6,"budget":7}
+{"tool":"lint","units":9,"budget":9}
+{"tool":"build","units":4,"budget":7}
+{"tool":"build","units":-2,"budget":7}
+DATA
+```
+
+The result is `[{"key":"build","sum":8,"thresholds":{"sum":7}}]`. Mica includes refunds, checks each final sum and ranks the qualifying groups by net usage. The full report has `matched` of 4 and `groups` of 1. Switching to `at_least` selects `lint`.
+
+* **Input.** Attach an independently approved budget by full group key and billing period. Each row must supply the integer field exactly once, even when filtered out. All matching rows in a group must agree across files, even if the group fails another bound or falls outside the ranking. Changing the last budget to 8 stops delivery of the entire report. Adding the budget to the key would split the tool into two groups.
+* **Means and shares.** For a different prior sum and count per group use `jsonl.above(.mean, per_group(ratio(.old_sum, .old_count)))`. Mica compares exact fractions. Both reference operands must agree separately within the group. The denominator can be another column, a literal or a parameter from 1 to 4,294,967,295. An `indicator` share ranges from 0 to 1. For targets given as percentages use `per_group(ratio(.target, 100))`.
+* **Approval and delivery.** Each of `.count`, `.sum` and `.mean` accepts one common minimum, one common maximum and one group reference. In `check`, `mica_check` and full reports, `per_group` lists each measure, comparison, column and optional denominator. In Rust inspect `ReportSpec.per_group` and use `&[]` when absent. Each ranked item includes the actual `thresholds` within the 8 KiB summary budget. An `await` runs only if a group qualifies.
+* **Forwarding.** [Keep wide integers exact](#keep-large-integers-exact-after-a-restart), including incoming budgets and prior sums. Agreement cannot verify their source or restore precision lost upstream. Prefer `--parts` for original rows. With saved complete reports, [compare by original key after merging](#compare-by-original-key-after-merging). For forwarded JSONL the host can check and attach bounds to each row before combining with `totals`. If a host function already compares all candidates exactly, use it directly.
+
+### Set a different cap for each group
+
+To choose the highest net usage within budget, replace the last statement of the [previous example](#compare-each-group-with-its-own-threshold) with `jsonl.at_most(.sum, per_group(.budget))`. Set `build` to 8 on all three rows and `lint` to 7. The 9 units used by `lint` exceed its cap, while `build` fits exactly after the refund. Switch to `below` to require room to spare and neither qualifies.
+
+The same comparison picks the **busiest route this period** among routes whose mean duration did not increase. Each row carries a route's total nanoseconds and call count for both periods.
+
+```sh
+./target/release/mica run --top-only -e '
+jsonl.group_by(.route, totals(.ns, .calls), .count, 1)
+jsonl.at_most(.mean, per_group(ratio(.old_ns, .old_calls)))' <<'DATA'
+{"route":"a","ns":109951162777601,"calls":100,"old_ns":111050674405377,"old_calls":101}
+{"route":"z","ns":98956046544841,"calls":90,"old_ns":98956046544841,"old_calls":90}
+{"route":"g","ns":87960930222080,"calls":80,"old_ns":142936511611010,"old_calls":130}
+DATA
+```
+
+Route `z` holds steady and wins with 90 calls against 80 for `g`. Route `a` has 100 calls but its mean increased by one unit in the cross products. Binary64 division would incorrectly show equality. With `below` only `g` improved. For individual observations, [compare two periods in one scan](#compare-two-periods-in-one-scan) using `jsonl.at_most(.mean, same_metric(.period == "old"))`. Swapping the periods and using `at_least` ranks by the previous call counts and picks `g`.
+
+With a complete previous build report, [check the metric and row filters](#check-the-same-metric-across-reports), then select the largest file type whose total size did not grow.
+
+```sh
+prior=$(./target/release/mica run -e '
+jsonl.sum_by(.extension, .bytes, all)
+jsonl.report("quote_wide")' < examples/files.jsonl)
+./target/release/mica run --top-only --arg "prior=$prior" -e '
+jsonl.sum_by(.extension, .bytes, 1)
+jsonl.at_most(.sum, same_metric($prior))' < examples/files-grown.jsonl
+```
+
+The result is `[{"key":"map","sum":8192,"thresholds":{"sum":8192}}]`. A missing prior group stops delivery. With partial reports, compare [after merging](#compare-by-original-key-after-merging).
+
+* Use at most one `per_group` or `same_metric` reference per measure. Common upper and lower bounds can also apply. A measure ranked by excess or growth rate needs a lower reference. Paired periods have equal row counts, but conditional counts from `count_if` can decrease.
+* Check `bound` under `per_group` in `check`, `mica_check` and full reports. The scripts use `{"at_most":"old_ns"}` and `{"at_most":"$prior"}` respectively. Strict caps use `below`. Also verify the denominator or approved report. Upper bounds automatically use `quote_wide`. In Rust, `GroupThreshold.bound` now uses `ReferenceBound` with `AtMost`, `Below`, `AtLeast` and `Above`. For older group references, replace `GroupBound` with `ReferenceBound` on that field.
+
+### Rank by remaining capacity
+
+A new job needs 5 units. Pick the tool with the most room among those that can take it. The lowest net usage belongs to `test`, which has only 1 unit left. The busiest by usage, `lint`, has 4 left. First include refunds in [net usage](examples/usage.jsonl), then rank by each tool's budget minus that total.
+
+```sh
+budget=$(./target/release/mica run -e '
+jsonl.require_unique(.tool: text)
+jsonl.sum_by(.tool, .budget, all)
+jsonl.report("quote_wide")' <<'DATA'
+{"tool":"build","budget":14}
+{"tool":"lint","budget":13}
+{"tool":"format, lint","budget":5}
+{"tool":"test","budget":1}
+DATA
+)
+./target/release/mica run --top-only --arg "caps=$budget" --arg need=5 -e '
+jsonl.group_by(.tool, .units, headroom(.sum), 1)
+jsonl.at_most(.sum, per_group($caps))
+jsonl.at_least(.headroom, $need)' < examples/usage.jsonl
+```
+
+The result is `[{"key":"build","count":3,"sum":8,"thresholds":{"sum":14}}]`. That leaves 6 units on `build`. Reduce its budget to 11 and no tool has room, so the result becomes `[]`. Change `need` to 4 and `lint` wins. With a wait, an empty list finishes locally. The result reflects the supplied data. The host still checks availability and authorizes the allocation.
+
+The same difference measures a drop in mean duration. Both routes below improved by more than 1 millisecond. Every integer arrives intact in JavaScript, but subtracting two means computed with `Number` would give `z` exactly 1 millisecond of improvement.
+
+```sh
+./target/release/mica run --top-only -e '
+jsonl.group_by(.route, totals(.ns, .calls), headroom(.mean), reject_split_ties(1))
+jsonl.below(.mean, per_group(ratio(.old_ns, .old_calls)))
+jsonl.above(.headroom, 1000000)' <<'DATA'
+{"route":"a","ns":112150186033153,"calls":102,"old_ns":111050775405377,"old_calls":101}
+{"route":"z","ns":111050674405377,"calls":101,"old_ns":109951262777601,"old_calls":100}
+DATA
+```
+
+Both improvements exceed 1,000,000 nanoseconds. Route `z` wins with an extra 1/10,100 nanoseconds against 1/10,302 for `a`. Equal improvements trigger `reject_split_ties(1)` before delivery.
+
+* `headroom` ranks by each upper bound minus the current measure, largest first. Supply a [`per_group` or `same_metric` reference](#set-a-different-cap-for-each-group) with `at_most` or `below` on the same `.count`, `.sum` or `.mean`. With one common limit, [rank by the lowest value](#rank-by-the-lowest-value). For the largest overrun, use [`excess`](#rank-by-the-amount-over-a-threshold).
+* Optionally set a nonnegative minimum on `.headroom` with `at_least` or `above`. Use integers in the original units for counts and sums. Means also accept `ratio`. Mica finishes each group and tests its limit and remaining capacity before checking ties and limiting the list. A `count_if` cannot supply a mean's denominator.
+* Verify `rank_by`, `per_group` and `min_headroom` in `check`, `mica_check` or the full report. The original reference appears in `thresholds`. Wide integers automatically use `quote_wide`. Rust exposes `GroupOrder::Headroom`, `ReportSpec.min_headroom` and `SplitTie.by_headroom`. Add `None` and `false` respectively to older struct literals.
+
+### Match a prior report by full key
+
+The budget report starts with `lint`. The [current ledger](examples/usage.jsonl) starts with `build`. Pairing them by position would send the wrong tool for review. Pass the small report once so Mica can look up each budget by key.
+
+```sh
+budget=$(./target/release/mica run -e 'jsonl.require_unique(.tool:text)
+jsonl.sum_by(.tool, .budget, all)
+jsonl.report("quote_wide")' <<'DATA'
+{"tool":"build","budget":7}
+{"tool":"lint","budget":9}
+{"tool":"test","budget":0}
+{"tool":"format, lint","budget":2}
+DATA
+)
+./target/release/mica run --top-only --arg "budget=$budget" -e '
+jsonl.sum_by(.tool, .units, 1)
+jsonl.above(.sum, per_group($budget))' < examples/usage.jsonl
+```
+
+The result is `[{"key":"build","sum":8,"thresholds":{"sum":7}}]`. Use `require_unique` when each tool should have exactly one budget row. For account IDs, use `.id:int` in both scripts. Preserve the original bytes or forward the `quote_wide` values. JavaScript’s `Number(key)` collapses `9007199254740992` and `9007199254740993` into one key.
+
+* **Reference.** Pass the complete `summary` via `--arg` or MCP `args`. You can spell `per_group($budget)` as `per_group($budget: report)`. All argument strings together must fit in 4,096 UTF-8 bytes. You can [bind a saved reference by receipt](#bind-a-saved-reference-by-receipt). Use one `all` ranking from `count_by`, `sum_by` or `group_by` with `quote_wide` and the required measure. Row filters are allowed. Omit group filters, single-key selection, `count_if` and `totals` from the reference. A current conditional count cannot be compared to a plain count. For larger references use [columns on each row](#compare-each-group-with-its-own-threshold) or an existing exact host function.
+* **Checks.** Names, order, types and the entire set of matched keys must agree. A missing, extra or duplicate key or an incomplete report stops delivery before group filters and ranking. The host decides how to handle new or retired accounts and approves the source, periods, filters and units.
+* **Comparison.** `jsonl.above(.mean, per_group($previous))` compares exact fractions using the previous sum and count for the same key. An `indicator` must use the same test. A previous share of 100% cannot grow. Other groups can still qualify. Several measures can share one reference.
+* **Delivery.** A report reference keeps output in `quote_wide` automatically. In `check --pin`, `mica_check` or Rust’s `ReportSpec.per_group` inspect `reference.groups` and `reference.sha256`. For an inline reference compare the digest of the exact argument bytes after the equals sign, including whitespace, with an independently approved copy. The summary carries the digest, group count, optional source receipt and actual thresholds for ranked items. In Rust set `reference: None` and `prior: None` when constructing a column threshold.
+
+#### Forward the original fields and values
+
+Keep each `top` item as an object with named fields. Both `[key, sum, count]` and `[key, count, sum]` can pass a count check while giving different means. A composite key itself can still be an array. Keep zeroes in row filters too. In the [usage log](examples/usage.jsonl), `.units > 0` keeps 5 of 8 rows and changes the `build` total from 8 to 10. Losing that filter can hide an increase to 9. At binding time, `same_metric` and `per_group` reject positional items and references with `matched != rows` but no row filters. Leave the decision pending on error.
+
+Applying JavaScript `String(Number(sum))` to the budgets alone changes which account needs review. Here the rule is strictly greater than the budget.
+
+| Account | Usage | Budget | Converted budget | Review with original | Review after conversion |
+| --- | ---: | ---: | ---: | --- | --- |
+| `9007199254740992` | 9007199254741001 | 9007199254741001 | 9007199254741000 | No | Yes |
+| `9007199254740993` | 9007199254741000 | 9007199254740999 | 9007199254741000 | Yes | No |
+
+Both reports are well formed. Before forwarding, save the digest of the independently approved argument bytes. At the receiving end check `reference.sha256` for the corresponding measure in `per_group` and verify the entire plan before [running the approved program](#run-the-exact-program-the-host-checked). Approval after conversion alone cannot recover the original budgets.
+
+#### Verify argument bytes before binding
+
+A host can approve a budget before choosing whether to rank by usage or by excess. Record the SHA-256 of the approved value before forwarding it. This digest covers the 288 UTF-8 bytes of `budget` in the [example above](#match-a-prior-report-by-full-key), after shell command substitution removed the final newline. At the receiving end pass the forwarded `budget` and the saved digest.
+
+```sh
+approved=7c9fac2f5028f8ca0215d7c2f45856b9cfba913ecd9b76064b1816a98b3d49a9
+./target/release/mica run --top-only --arg "budget@$approved=$budget" -e '
+jsonl.sum_by(.tool, .units, 1)
+jsonl.above(.sum, per_group($budget))' < examples/usage.jsonl
+```
+
+The original selects `build` with usage 8 and budget 7. Changing the budget to 8 fails before reading usage and leaves stdout empty. Reformatting, reordering fields or adding a newline also fails. Keep the original bytes. Computing the digest from the received copy cannot detect changes in transit.
+
+* **Syntax.** Pass `name@sha256=value` in `--arg`, `--from-arg`, MCP `args` or Rust `bind`. Replace `sha256` with 64 hexadecimal digits in either case. Mica checks all UTF-8 bytes after the first equals sign. Each checked argument adds 65 bytes toward the existing 4,096-byte limit.
+* **Scope.** The host chooses which values to check and supplies the trusted names and digests. This works for reports, integers and text. One mismatch rejects the whole binding, so `batch` creates no jobs. The same names and original values produce the same program digest and request IDs. The job does not record the optional check. A receipt alone cannot prove that it ran. Approve the operations, units, period and current input separately. If the host already holds the trusted value, pass it directly.
+
+#### Bind a saved reference by receipt
+
+If a budget or prior report is already in the same home, pass `name@report=ID:REQUEST`. This avoids a round trip through the host’s JSON encoder. Converting budgets to floating point can collapse distinct limits. Reordering fields can break a byte check even when all values survive. If you already have the trusted bytes of a small report, passing them directly is fine.
+
+Save the budget above in a temporary home and use the [request ID approved before submission](#record-request-ids-before-submission). This example uses jq to extract two strings. The manifest digest covers all four budget lines including the final newline.
+
+```sh
+REF_HOME=$(mktemp -d)
+MICA=./target/release/mica
+"$MICA" --home "$REF_HOME" init >/dev/null
+cat >"$REF_HOME/inputs/budget.jsonl" <<'DATA'
+{"tool":"build","budget":7}
+{"tool":"lint","budget":9}
+{"tool":"test","budget":0}
+{"tool":"format, lint","budget":2}
+DATA
+cat >"$REF_HOME/budget.mica" <<'MICA'
+jsonl.require_unique(.tool:text)
+jsonl.sum_by(.tool, .budget, all)
+jsonl.report("quote_wide")
+MICA
+cat >"$REF_HOME/jobs.json" <<'DATA'
+[{"id":"caps","input":"budget.jsonl","input_sha256":"d6113b2ddca6c20a6f26209b9e6ac37443b852be5ff315905cb5a03eb8b5f215"}]
+DATA
+pin=$("$MICA" --home "$REF_HOME" check --pin "$REF_HOME/budget.mica" \
+  --requests "$REF_HOME/jobs.json")
+request=$(printf '%s' "$pin" | jq -er '.requests[0].request')
+program=$(printf '%s' "$pin" | jq -er '.program_sha256')
+"$MICA" --home "$REF_HOME" submit caps budget.jsonl --script "$REF_HOME/budget.mica" \
+  --program-sha256 "$program" --request "$request" >/dev/null
+"$MICA" --home "$REF_HOME" run --top-only --arg "budget@report=caps:$request" -e '
+jsonl.sum_by(.tool, .units, 1)
+jsonl.above(.sum, per_group($budget))' < examples/usage.jsonl
+```
+
+Expect `build` with 8 units against a budget of 7. Omit `--top-only` to inspect `receipt`, `groups` and `sha256` under `per_group[0].reference`. The digest covers the stored `summary` bytes without a trailing CLI newline. Choosing a different source job changes the consumer’s program digest and request ID even for identical numbers. The host still approves the producer rule, period, units and input independently.
+
+* Use `@report` only for report parameters in `per_group($budget)` or `same_metric($prior)`. At check time Mica looks up the [complete reference](#match-a-prior-report-by-full-key) by job and request ID. The job must be done without a reply. Each parameter loads once per binding, without reopening the original input. Argument strings share the 4,096-byte limit. The 8 KiB limit applies separately to each saved summary and the final report.
+* Pass the same string in the top-level `args` of `mica_check` with `pin: true`. Review the plan and reference receipt, then submit with `program_sha256` in the same session. Omit the arguments on submission. For [merged segments](#compare-by-original-key-after-merging) pass the reference to the consumer.
+* In Rust use `Template::bind_with_reports` or `ReportTemplate::bind_with_reports`. To predict requests for a job that waits use `RequestPlan::compile_with_reports`. The host provides a loader that checks both fields of `ExpectedRequest`, verifies completion without a reply and returns the exact summary JSON. The program retains no callback.
+
+### Check the same metric across reports
+
+Summing `units` and `duration_ms` by tool in the [usage log](examples/usage.jsonl) gives the same four keys. Choosing the wrong report compares 200 milliseconds for `build` with 8 usage units, incorrectly flagging a slowdown. Use `same_metric($prior)` for a like-for-like comparison. It keeps the [complete report checks](#match-a-prior-report-by-full-key) and checks the sum column and row filters before reading the current input.
+
+This example compares two file lists and picks the fastest growing group above 50%.
+
+```sh
+prior=$(./target/release/mica run -e '
+jsonl.sum_by(.extension, .bytes, all)
+jsonl.report("quote_wide")' < examples/files.jsonl)
+./target/release/mica run --top-only --arg "prior=$prior" -e '
+jsonl.group_by(.extension, .bytes, growth_rate(.sum), 1)
+jsonl.above(.sum, same_metric($prior))
+jsonl.above(.growth_rate, ratio(1, 2))' < examples/files-grown.jsonl
+```
+
+The result is `[{"key":"js","count":2,"sum":10240,"thresholds":{"sum":6144}}]`.
+
+* **Measures.** For `.sum` and `.mean` the sum column must match. An `indicator` must have the same test. A plain `.count` can reuse a report with another sum column when the row filters agree. Plain `totals` inputs lack the original row conditions. For `same_metric($prior)` on merged results, supply [the approved producer and its receipts](#compare-by-original-key-after-merging).
+* **Filters.** Columns, operators, types and bound values must agree. Independent filters can appear in a different order in the scripts. Mica treats `> 12` and `>= 13` as distinct rules. To compare usage with a budget, or to use different date filters for two periods, use `per_group($prior)` and approve the differences explicitly. With both sets of original rows, [compare two periods in one scan](#compare-two-periods-in-one-scan).
+* **Delivery.** Check for `reference.same_metric` set to `true` on the relevant `per_group` entry in `check --pin`, `mica_check` or the full report. Rust exposes `GroupReference.same_metric`. Preserve exact `quote_wide` IDs. Both sides can still select the same wrong project. Independently approve the project, sources, periods, units, input requirements and [expected request](#record-request-ids-before-submission).
+
+### Compare two periods in one scan
+
+When both builds appear in a log or [a set of files](#one-report-across-files), use `jsonl.equals` for the current build and `same_metric(.build == $old: int)` for the reference. The IDs below differ by one, yet JavaScript's `Number` maps them to the same value. Keep the decimal strings. Compare total size by extension and review only the fastest growing group above 50%.
+
+```sh
+./target/release/mica run --top-only \
+  --arg now=9007199254740993 --arg old=9007199254740992 -e '
+jsonl.read("quote_wide")
+jsonl.equals(.build, $now: int)
+jsonl.group_by(.extension, .bytes, growth_rate(.sum), 1)
+jsonl.above(.sum, same_metric(.build == $old: int))
+jsonl.above(.growth_rate, ratio(1, 2))' <<'DATA'
+{"build":"9007199254740992","extension":"js","bytes":4096}
+{"build":"9007199254740993","extension":"js","bytes":8192}
+{"build":"9007199254740992","extension":"map","bytes":8192}
+{"build":"9007199254740992","extension":"js","bytes":2048}
+{"build":"9007199254740993","extension":"map","bytes":8192}
+{"build":"9007199254740993","extension":"js","bytes":2048}
+DATA
+```
+
+The result is `[{"key":"js","count":2,"sum":10240,"thresholds":{"sum":6144}}]`. In the full report, `matched` counts the three current rows, `prior_matched` counts the three comparison rows and `rows` includes every input row. The host can skip transferring an entire prior ranking.
+
+* **Scope.** Use two distinct values of the same type on one equality field. Annotate both integer parameters with `: int`. For text, pair `jsonl.equals(.cycle, "dec")` with `same_metric(.cycle == "nov")`. The host picks the periods and verifies their order. Keep that field out of the grouping key. The other row filters, keys, sum column and counting rule apply to both periods. Checking a selection with [`--preserve-matches`](#keep-the-rows-the-consumer-needs) covers both periods.
+* **Decision.** Both periods must have matching rows and identical key sets, with at most 2,048 distinct keys in total. Missing groups or invalid sums on either side stop delivery. A zero sum still counts as present. For `growth_rate` the reference must be positive. The `.sum`, `.count` and `.mean` bounds can share a comparison period. `.count` applies to the current period. Add [`.prior_count`](#require-enough-observations-in-both-periods) to require a minimum sample in both. `require_range(.sum, ...)` checks both periods. `require_unique` checks all rows before filtering. Include the period field for IDs unique only within a period.
+* **Approval.** Output automatically uses `quote_wide`. Check the current `equals_int` or `equals` and the corresponding `per_group` entry's `bound` and `prior` in `check`, `mica_check` or the full report. Here `prior` is `{"int":"9007199254740992"}`. In Rust inspect `ReportSpec.conditions` and `GroupThreshold.prior` with `PriorValue::Int` or `PriorValue::Text`. Supply `prior: None` for other thresholds. Independently verify both periods and the completeness of the inputs. If only the earlier report is available, use [`same_metric($prior)`](#check-the-same-metric-across-reports).
+
+### Require enough observations in both periods
+
+Review the largest increase in total duration among tools called at least twice in each period. The increase for `build` is 190 ms, but it had just one call in the prior period. Dropping it after taking the first result would miss the 62 ms increase for `test`. Set separate bounds on the current `.count` and the earlier `.prior_count` before ranking.
+
+```sh
+./target/release/mica run --top-only -e '
+jsonl.equals(.period, "b")
+jsonl.group_by(.tool, .ms, excess(.sum), 1)
+jsonl.at_least(.count, 2)
+jsonl.at_least(.prior_count, 2)
+jsonl.above(.sum, same_metric(.period == "a"))' <<'DATA'
+{"period":"a","tool":"build","ms":10}
+{"period":"a","tool":"test","ms":20}
+{"period":"a","tool":"test","ms":20}
+{"period":"b","tool":"build","ms":130}
+{"period":"b","tool":"build","ms":70}
+{"period":"b","tool":"test","ms":62}
+{"period":"b","tool":"test","ms":40}
+DATA
+```
+
+The result is `[{"key":"test","count":2,"sum":102,"thresholds":{"sum":40},"prior_count":2}]`. Replacing the two earlier 20 ms calls with one 40 ms call preserves the total but returns `[]`. With `await` only the first case waits.
+
+A JavaScript host can use the approved ranking directly. To verify an increase, convert both totals with [`micaInt`](#passing-large-integers-between-languages) and compute `micaInt(item.sum) - micaInt(item.thresholds.sum)`. In the [handoff test](tests/acceptance.py), every row holds a safe integer but the totals exceed that range. The two groups gained 2 and 3. Converting each total to `Number` before subtraction gives 4 and 2, reversing the ranking.
+
+* **Source.** `.prior_count` uses the comparison group's `.count` for the same key. For a combined scan use `group_by` or `count_by`. For a [separate report](#match-a-prior-report-by-full-key) use `same_metric($prior)` or `per_group($prior)` and retain counts. Several measures can share the report. A sum alone, a threshold column, a ratio denominator or multiple distinct sources cannot establish a single prior count.
+* **What counts.** With `indicator`, counts include misses, which is useful for comparing timeout rates. With `count_if` in a combined scan, only qualifying rows count in each period, possibly zero. A conditional count cannot use a separate report's plain count. Both periods share the 500,000-row limit in a single scan. Separate reports have independent limits. Missing groups, overflow and invalid growth rate bases still stop delivery even for small samples.
+* **Approval.** `at_least` includes equality and `above` is strict. The prior count bound takes a nonnegative integer or a parameter. Check `min_prior_count` in the plan and report, and `prior_count` and `count` on each ranked item. In a combined scan `prior_matched` covers all matched rows in the prior period. In Rust inspect `ReportSpec.min_prior_count` and use `None` when absent. Equal counts alone cannot establish object identity.
+
+### Check that both periods cover the same objects
+
+A stage can have the same number of tests in two runs even after one test replaces another. To compare the same tests, pair on the case ID and rank by stage. For a fixed set of files, use `jsonl.require_pairs(.path: text)` and rank by extension. Omit this check to measure total delivery size including new files.
+
+```sh
+./target/release/mica run --top-only -e '
+jsonl.read("quote_wide")
+jsonl.require_pairs(.case_id: int)
+jsonl.equals(.cycle, "dec")
+jsonl.group_by(.stage, .ms, excess(.mean), 1)
+jsonl.above(.mean, same_metric(.cycle == "nov"))' <<'DATA'
+{"cycle":"nov","case_id":"9007199254740992","stage":"compile","ms":10}
+{"cycle":"nov","case_id":"9007199254740993","stage":"verify","ms":40}
+{"cycle":"dec","case_id":"9007199254740992","stage":"compile","ms":40}
+{"cycle":"dec","case_id":"9007199254740993","stage":"verify","ms":44}
+DATA
+```
+
+The mean for `compile` rose by 30 ms, ahead of `verify` at 4 ms. Swap just the December IDs. The groups, counts and sums stay the same, but the check reports a group change at rows 2 and 3 before delivery. JavaScript's `Number` maps both IDs to one value. Pass the original bytes or use the [`quote_wide` convention](#reading-integers-forwarded-by-a-host). Quoting an already rounded ID can make two different objects look like a pair. For byte-preserving transfers, record the digest before forwarding and check it with [`--input-sha256`](#check-the-input-approved-by-the-host) on receipt.
+
+* **Declaration.** Place this once before row filters. The full form is `checked = jsonl.require_pairs(rows, .suite: text, .case_id: int)`. The columns together identify one object. Every row must meet the [identity field rules](#reject-duplicate-identities). This check requires `same_metric(.field == value)` over the same input. Exclude the period field from the identity.
+* **Scope.** Pair only rows passing the row filters in the two periods. Each identity must occur exactly once per period across all groups, with the same full group key both times. Order and input parts can differ. Missing, repeated or moved objects stop delivery even outside the qualifying groups or top list. `count_if` only changes the conditional count. Observations that miss the condition still need partners. To check per-period uniqueness for all input rows as well, add `jsonl.require_unique(.cycle: text, .case_id: int)`.
+* **Approval.** Inspect `require_pairs` in `check`, `mica_check` or the full report for the fields and types sorted by name. In Rust check `ReportSpec.require_pairs` and supply `BTreeMap::new()` when disabled. The index grows with distinct identities during the scan. Only the report survives a wait. Values used solely for this check stay out of the report. Use an independent inventory to detect objects missing from both periods.
+
+### Rank increases and decreases together
+
+Which tools gained the most net usage, and which dropped the most? Compare the same observations in both periods. The host needs to review increases strictly above 2⁵³ units. Each input below fits exactly in a JavaScript `Number`. Subtracting in JavaScript rounds the first increase down by one and skips a review.
+
+```sh
+./target/release/mica run --top-only -e '
+jsonl.require_pairs(.seq: int)
+jsonl.equals(.period, "new")
+jsonl.group_by(.tool, .units, changes(.sum, same_metric(.period == "old")), 2)' <<'DATA'
+{"seq":1,"period":"old","tool":"build","units":-4503599627370496}
+{"seq":1,"period":"new","tool":"build","units":4503599627370497}
+{"seq":2,"period":"old","tool":"test","units":-4503599627370496}
+{"seq":2,"period":"new","tool":"test","units":4503599627370496}
+{"seq":3,"period":"old","tool":"review","units":9}
+{"seq":3,"period":"new","tool":"review","units":4}
+DATA
+```
+
+`increases` contains `build` with `delta: "9007199254740993"`, then `test` with `delta: "9007199254740992"`. `decreases` contains `review` with `delta: -5`. Given this top object as `top`, `top.increases.filter(r => BigInt(r.delta) > 2n ** 53n)` selects only `build`. Both lists use the same orientation. `sum` is current, `thresholds.sum` holds the reference and `delta` is current minus reference.
+
+* **Measure.** Use `changes(.count, reference)`, `changes(.sum, reference)` or `changes(.mean, reference)` in `group_by`. For a mean, `delta` gives the exact signed `numerator` and positive `denominator` before reduction. This also works for a change in hit share with `indicator`. Compare fractions by cross multiplication using exact integers. Wide integers are [quoted](#passing-large-integers-between-languages) automatically, including differences outside signed 64-bit range. Use a host type such as `BigInt` for those values. A Mica `int` input still requires signed 64-bit range.
+* **Reference.** Use [two periods](#compare-two-periods-in-one-scan), a [complete prior report](#check-the-same-metric-across-reports) with `same_metric($prior)` or a [group reference](#compare-each-group-with-its-own-threshold) such as `per_group(.budget)`. A missing group stops a two-period comparison. [`require_pairs`](#check-that-both-periods-cover-the-same-objects) additionally checks identities. Paired row counts are equal, so a count comparison with pairs needs `count_if`.
+* **Cutoff.** Fixed group bounds apply to current values. Equal results drop out. `groups` counts changed groups before truncation. Use the full report to check `limit` and the counts on each side. If `change_counts.increases` exceeds `top.increases.length`, the list omits some increases. Check `decreases` independently. Each direction gets its own limit. Rank by largest magnitude, then key. A [split tie](#stop-if-a-tie-crosses-the-cutoff) under `reject_split_ties` in either direction or a combined report over 8 KiB stops both lists. For a single list or a minimum change use [`excess`](#rank-by-the-amount-over-a-threshold) or [`headroom`](#rank-by-remaining-capacity).
+* **Approval.** The example's full report and checked plan include `rank_by: {"changes":"sum"}` and `per_group` with `bound: {"different":"period"}` and `prior: {"text":"old"}`. Rust exposes `GroupOrder::Changes` and `ReferenceBound::Different`. A text review can wait on both lists. Positions and whole-list bounds need one list.
+
+### Compare all eligible groups
+
+Each pool still takes 10 or 100 ms per call. More calls went to the slower pool. Did the mean across all calls change?
+
+```sh
+./target/release/mica run -e '
+jsonl.equals(.period, "new")
+jsonl.group_by(.pool, .ms, changes(.mean, same_metric(.period == "old"), "overall"), 1)' <<'DATA'
+{"period":"old","pool":"a","ms":10}
+{"period":"old","pool":"a","ms":10}
+{"period":"old","pool":"b","ms":100}
+{"period":"new","pool":"a","ms":10}
+{"period":"new","pool":"b","ms":100}
+{"period":"new","pool":"b","ms":100}
+DATA
+```
+
+Both lists are empty and `groups` is 0. Read `overall` in the full report. The two pools (`overall.groups`) went from 120/3 to 210/3 ms per call. The exact `delta` is `{"numerator":270,"denominator":9}`, or +30 ms. A job with `await llm.analyze()` waits for text review if **any group changes or the overall value changes**. Check the job state even with empty lists.
+
+* Add `"overall"` to `changes` to include both periods of each key that passes the current group filters. This includes unchanged groups before either list is cut. `--top-only` omits `overall`. The complete report still has to fit in 8 KiB.
+* For `.sum` and `.count`, `current` and `reference` are totals. `delta` equals `current − reference` and also equals `increases + decreases`. These signed amounts include omitted entries. For example, the largest changes +10 and −9 suggest +1. A second −9 leaves −8 overall. With no eligible groups the totals are zero.
+* For `.mean`, each side divides the pooled sum by its own observation count. `current`, `reference` and `delta` are exact fractions. This also covers hit rates with `indicator`. Use `same_metric` or `per_group($prior)` with a complete report. Row thresholds and arbitrary ratios cannot establish observation counts. An empty population fails. The report omits directional sums for means.
+* The checked plan above has `rank_by: {"changes_with_overall":"mean"}`. Rust exposes `GroupOrder::ChangesWithOverall`. Approve this plan separately. Preserve [wide integers](#passing-large-integers-between-languages) even in fractions.
+
+### Rank by the amount over a threshold
+
+One review slot can go to the tool with the highest usage or the largest overrun. `lint` used 9 against a budget of 7, an overrun of 2. After refunds, `build` used 8 against a budget of 5, an overrun of 3. Ranking by `.sum` picks `lint`. Ranking by `excess(.sum)` picks `build`.
+
+```sh
+./target/release/mica run --top-only -e '
+jsonl.group_by(.tool, .units, excess(.sum), 1)
+jsonl.above(.sum, per_group(.budget))' <<'DATA'
+{"tool":"build","units":6,"budget":5}
+{"tool":"lint","units":9,"budget":7}
+{"tool":"build","units":4,"budget":5}
+{"tool":"build","units":-2,"budget":5}
+DATA
+```
+
+The result is `[{"key":"build","count":3,"sum":8,"thresholds":{"sum":5}}]`. The actual total stays in `sum` and the budget stays in `thresholds.sum`. Change all three `build` budgets to 6 and the overruns tie. Use `with_ties(1)` to deliver both groups or `reject_split_ties(1)` to stop before delivery or a wait.
+
+* **Syntax.** Rank a `group_by` by `excess(.sum)`, `excess(.count)` or `excess(.mean)`. Follow it with `above` or `at_least` and a `per_group` or [`same_metric`](#check-the-same-metric-across-reports) bound on that measure. `at_least` includes zero excess. For a shared threshold use the original measure directly.
+* **Growth.** To find the service with the largest increase in mean latency since the [prior report](#match-a-prior-report-by-full-key), use `jsonl.group_by(.service, .ns, excess(.mean), 1)` followed by `jsonl.above(.mean, same_metric($previous))`. The score is the current mean minus the prior mean, in nanoseconds. An `indicator` compares differences in shares. A previous share of 100% cannot grow. Other groups remain eligible, including when prior values come from columns.
+* **Precision and delivery.** Mica combines all parts and applies all minima before ranking by the exact difference descending. Only equal differences tie, ordered by the full key ascending. A difference can exceed signed 64-bit range. Results retain the original operands and use `quote_wide` automatically. Use the delivered order. Floating-point subtraction can turn different increases into a tie.
+* **Approval.** In `check` or `mica_check` inspect `"rank_by":{"excess":"sum"}`, `per_group`, the optional [absolute cutoff](#require-both-an-absolute-and-a-relative-increase) and the limit. In Rust check `GroupOrder::Excess(GroupField::Sum)`. When constructing `SplitTie`, set `by_excess: true` for tied differences and `false` for ties on raw measures.
+
+### Apply a common minimum and a group reference to the same measure
+
+Review only file types that exceed both 8 KiB and their own budgets. Give the one available slot to the type with the most bytes over budget. Ranking by excess alone returns `map`. It totals exactly 8 KiB. Dropping it at the host would leave the host with no way to see `js`.
+
+```sh
+./target/release/mica run --top-only -e '
+jsonl.group_by(.extension, .bytes, excess(.sum), 1)
+jsonl.above(.sum, per_group(.budget))
+jsonl.above(.sum, 8192)' <<'DATA'
+{"extension":"map","bytes":8192,"budget":4096}
+{"extension":"js","bytes":8192,"budget":7800}
+{"extension":"js","bytes":2048,"budget":7800}
+DATA
+```
+
+The result is `[{"key":"js","count":2,"sum":10240,"thresholds":{"sum":7800}}]`. The excess for `js` is still 2440 bytes above its own budget. Change 2048 to 0 in the last row and the result is empty. A script with `await` then finishes without waiting.
+
+* **Filter before ranking.** On a given `.sum`, `.count` or `.mean`, common bounds and the reference can appear in any order. Common bounds can be parameters. Use `per_group` or `same_metric` for the reference. Mica validates all group references, then ranks and checks ties among groups that pass every condition. The measure ranked by `excess` or `growth_rate` needs a group reference supplied with `above` or `at_least`.
+* **Compare two periods.** To find the biggest rise in slow request share among groups now above one half, follow `jsonl.above(.mean, same_metric(.period == "old"))` with `jsonl.above(.mean, ratio(1, 2))`. Use `.prior_count` for the previous sample size. When both periods share an input, each needs at least one row within the same row limit.
+* **Review the plan.** In `check`, `mica_check` or Rust’s `ReportSpec`, verify `per_group` alongside `min_sum`, `min_count` or `min_mean`. For a single sum or count look for `min_total`. The full report above includes `"min_sum":{"above":8192}` and each ranked item carries its budget in `thresholds.sum`. Keep the approved plan separately when using `--top-only`.
+
+### Rank by growth rate
+
+Review the fastest growing group only if its size grew by more than 100%. The `map` files added the most bytes, going from 4096 to 8192, exactly double. The two `js` files total 6144 bytes, up 104.8% from 3000. Only `js` qualifies.
+
+```sh
+./target/release/mica run --top-only -e '
+jsonl.group_by(.extension, .bytes, growth_rate(.sum), 1)
+jsonl.above(.sum, per_group(.previous))
+jsonl.above(.growth_rate, ratio(1, 1))' <<'DATA'
+{"extension":"map","bytes":8192,"previous":4096}
+{"extension":"js","bytes":4096,"previous":3000}
+{"extension":"js","bytes":2048,"previous":3000}
+DATA
+```
+
+The result is `[{"key":"js","count":2,"sum":6144,"thresholds":{"sum":3000}}]`.
+
+* **Reference.** Rank a `group_by` by `growth_rate(.sum)`, `growth_rate(.count)` or `growth_rate(.mean)`. Supply a `per_group` column or a [complete prior report](#match-a-prior-report-by-full-key) for the same measure. Use [`same_metric($prior)`](#check-the-same-metric-across-reports) to check the source column and filters. Growth is the difference divided by the reference. Every matched group needs a positive reference, even with a sample minimum or a limit. To compare absolute increases from a zero baseline, use [`excess`](#rank-by-the-amount-over-a-threshold).
+* **Cutoff.** Use `above` for a strict comparison and `at_least` to include equality. Both the reference condition and the optional `.growth_rate` minimum must hold. This minimum requires a growth ranking. Write `ratio(1, 2)` for 50% or `ratio(1, 1)` for 100%, with a nonnegative `i64` numerator and a positive `u32` denominator. A hit rate rising from 10% to 15% grows by 50%, a change of 5 percentage points.
+* **Handoff.** Mica compares exact rates before taking the top groups or deciding to wait, including tie checks with `reject_split_ties`. The report uses `quote_wide` automatically and preserves the sum, count and `thresholds`. Use the returned list for decisions and percentages for display. Even with safe integer inputs, double-precision division or multiplication can hide a small increase above 50%.
+* **Approval.** In `check` or `mica_check` inspect `"rank_by":{"growth_rate":"sum"}`, `per_group`, the optional `min_growth_rate` and `min_excess` bounds, and the limit. In Rust check `GroupOrder::GrowthRate(GroupField::Sum)` and `ReportSpec.min_growth_rate`. Use `None` without a rate minimum. When constructing `SplitTie`, set `by_growth_rate: true` only for tied growth rates, with `by_excess: false`.
+
+### Require both an absolute and a relative increase
+
+Review the fastest growing file type only if it added more than 2 KiB and grew by more than 20%. The `svg` group rose from 380 to 1000 bytes. It grew fastest but added only 620 bytes. Taking the first group and then excluding it would miss `js`.
+
+```sh
+./target/release/mica run --top-only -e '
+jsonl.group_by(.extension, .bytes, growth_rate(.sum), 1)
+jsonl.above(.sum, per_group(.previous))
+jsonl.above(.excess, 2048)
+jsonl.above(.growth_rate, ratio(1, 5))' <<'DATA'
+{"extension":"svg","bytes":1000,"previous":380}
+{"extension":"js","bytes":8192,"previous":6144}
+{"extension":"js","bytes":2048,"previous":6144}
+DATA
+```
+
+The result is `[{"key":"js","count":2,"sum":10240,"thresholds":{"sum":6144}}]`. Change both occurrences of 6144 to 8192 and `js` adds exactly 2048 bytes. The result becomes `[]`. Use `jsonl.at_least(.excess, 2048)` to include equality.
+
+* `.excess` is the current value minus the reference in the ranked measure's own units. Rank by `excess(measure)` or `growth_rate(measure)` and supply a `per_group` or `same_metric` reference. All bounds apply before checking ties, taking the top groups or deciding to wait. For `.count` or `.sum` supply a nonnegative `i64`. For `.mean` you can also use `ratio(numerator, denominator)` with a nonnegative `i64` numerator and a positive `u32` denominator. Parameters work too, as in `jsonl.above(.excess, $bytes)`.
+* For the mean of an `indicator`, `jsonl.above(.excess, ratio(5, 100))` requires an increase of more than **5 percentage points**. Slow calls rising from 10/20 to 11/20 add exactly 5 percentage points and should be excluded. JavaScript evaluates `11/20 - 10/20 > 0.05` to `true`. The relative increase measured by `.growth_rate` is 10%.
+* Check `min_excess` and `min_growth_rate` separately in `check`, `mica_check` or the full report. Here `min_excess` is `{"above":2048}`. Rust hosts inspect `ReportSpec.min_excess` and use `None` when absent. With [`require_pairs`](#check-that-both-periods-cover-the-same-objects), matching row counts are equal across periods. Requiring a positive increase in those counts or a positive growth rate fails before reading input. The number of `count_if` hits can still change.
+
+### Compare each group with the overall total
+
+Review a tool only if it accounts for more than half of net usage. JavaScript `Number` can represent each of the following amounts exactly. Adding them rounds 9007199254740995 up to 9007199254740996. The host then sees an exact half for `build` and misses its one-unit lead.
+
+```sh
+./target/release/mica run --top-only -e '
+jsonl.sum_by(.tool, .units, 1)
+jsonl.above(share(.sum), ratio(1, 2))' <<'DATA'
+{"tool":"build","units":4503599627370498}
+{"tool":"lint","units":4503599627370497}
+DATA
+```
+
+The result is `[{"key":"build","sum":4503599627370498}]`. The full report includes `"total_sum":"9007199254740995"`. Mica converts each share threshold to an exact integer bound using the total. Give both tools the same positive amount and the list is empty. A script with `await` then finishes without waiting.
+
+Use `at_least` to include a signature that accounts for exactly half of all failures. Of the four failures, two have the signature `cache-timeout`. It qualifies here. Changing `at_least` to `above` gives an empty list.
+
+```sh
+./target/release/mica run --top-only -e '
+jsonl.equals(.status, "failed")
+jsonl.count_by(.signature, 1)
+jsonl.at_least(share(.count), ratio(1, 2))' < examples/ci.jsonl
+```
+
+* **Denominator.** Apply row filters first, then total all matching groups in the current period. Group bounds, references, limits and tie rules leave the denominator unchanged. Previous rows serve only as a reference. Combine inputs before computing shares. For [partial reports](#combine-partial-reports), apply `share` in the consumer. With `count_if`, only hits contribute to `total_count`.
+* **Measure.** Set up to one lower and one upper bound each on `share(.sum)` and `share(.count)` when the corresponding measure is available. With an `indicator` for slow calls, `share(.sum)` measures the group’s contribution to all slow calls. `.mean` measures the [fraction of calls that are slow within that group](#rank-by-share). To rank by contribution, order by the underlying `.sum` or `.count`.
+* **Bounds.** Use `above` and `below` for strict comparisons or `at_least` and `at_most` to include equality. In `ratio(numerator, denominator)` either operand can be a parameter. Use a denominator from 1 to 4294967295 and a numerator from zero through the denominator. A share cannot exceed 1 or fall below 0. Refunds are allowed for `share(.sum)` if every group finishes with a nonnegative net amount. A required total outside the positive signed 64-bit range stops delivery. With no matching groups the result is empty and totals are omitted.
+* **Approval and delivery.** Check `min_sum_share`, `min_count_share`, `max_sum_share` and `max_count_share` in `check`, `mica_check` or Rust’s `ReportSpec`. Set unused fields to `None` in struct literals. The full report includes `total_sum` or `total_count` as needed and automatically uses [`quote_wide`](#passing-large-integers-between-languages). `--top-only` omits denominators. A host that has every matching group or the full denominator can compare exact integers directly.
+
+### Pick a canary with a traffic cap
+
+To try a release on one edge node, pick the busiest node that accounted for at most 10% of all bytes in the previous period.
+
+```sh
+./target/release/mica run --top-only -e '
+jsonl.sum_by(.edge, .bytes, 1)
+jsonl.at_most(share(.sum), ratio(1, 10))' <<'DATA'
+{"edge":"a","bytes":900719925474099}
+{"edge":"b","bytes":900719925474098}
+{"edge":"z","bytes":7205759403792792}
+DATA
+```
+
+The result is `[{"key":"b","sum":900719925474098}]`. All three sums and the total of 9007199254740989 are safe JavaScript integers. Yet division rounds the share for `a` to `0.1`. Ten times its sum is one greater than the total. Use the approved ranking. For an independent check use `10n * BigInt(item.sum) <= BigInt(report.total_sum)`. The cap applies to each group individually. To deploy on several nodes, [check totals for the final list](#check-totals-for-the-final-list). Historical traffic cannot guarantee future traffic shares.
+
+In the [tool log](examples/usage.jsonl), choose one stage for a trial. Require positive total duration and at most a third of all charge entries. Pick the stage with the longest total duration.
+
+```sh
+./target/release/mica run --top-only -e '
+jsonl.group_by(.stage, .duration_ms, .sum, 1, count_if(.units > 0))
+jsonl.at_least(.sum, 1)
+jsonl.at_most(share(.count), ratio(1, 3))' < examples/usage.jsonl
+```
+
+Initially `compile` has 2/5 of the charges and `check` has 3/5, so neither qualifies. Change the `build` adjustment from −2 to 10. The adjustment group still has zero duration, but the total rises to six charges. Now `compile` qualifies with 2/6 and 200 ms. Change `at_most` to `below` and it drops out. A zero upper bound on `share(.count)` requires `count_if` and at least one hit in another group.
+
+### Check totals for the final list
+
+A 12 KiB cache needs the two largest file types, including ties for second place. First exclude groups that would fill more than the entire cache on their own. Then check the combined size of the final list.
+
+```sh
+./target/release/mica run --top-only -e '
+jsonl.sum_by(.extension, .bytes, with_ties(2))
+jsonl.at_most(.sum, $capacity)
+jsonl.require_range(top(.sum), 0, $capacity)' --arg capacity=12288 <<'DATA'
+{"extension":"js","bytes":10240}
+{"extension":"css","bytes":1984}
+{"extension":"map","bytes":1983}
+{"extension":"svg","bytes":380}
+DATA
+```
+
+`js` and `css` use 12,224 bytes together. Increase `map` to 1,984 bytes and the tie brings the total to 14,208. Each group fits individually. The list exceeds the cap, so Mica returns an error without delivering a partial list or creating a wait. It preserves the ranking and tie policy and never substitutes smaller groups.
+
+For a rollout on two nodes at once, check their combined share of traffic.
+
+```sh
+./target/release/mica run --top-only -e '
+jsonl.sum_by(.edge, .bytes, 2)
+jsonl.at_most(share(.sum), ratio(1, 10))
+jsonl.require_range(share(top(.sum)), 0, ratio(1, 10))' <<'DATA'
+{"edge":"a","bytes":450359962737050}
+{"edge":"b","bytes":450359962737049}
+{"edge":"z","bytes":8106479329266891}
+DATA
+```
+
+Together `a` and `b` account for 900719925474099 of 9007199254740990 bytes, exactly 10%. Reduce the unselected node `z` by one byte and the same pair exceeds the cap. JavaScript `Number` division returns `0.1` in both cases. A host with the full report can verify `10n * BigInt(report.top_sum) <= BigInt(report.total_sum)` independently.
+
+* **Timing.** Check the list after all group filters and before waiting or returning a report. If the reviewer picks a subset, you can also [limit the selected entries](#limit-the-selected-entries). For rates or averages use the [combined mean](#check-the-combined-mean). `top(.sum)` adds the selected net amounts. `top(.count)` adds counts, or hits with `count_if`. `groups` still counts qualifying groups before truncation. `with_ties` includes all cutoff peers. [`merged`](#share-review-slots-across-two-rankings) counts each key once. A list check needs a single ranking. Use `excess` or `headroom` for one direction of `changes`.
+* **Shares and empty lists.** `share(top(.sum))` and `share(top(.count))` use all matching current groups as the [denominator](#compare-each-group-with-the-overall-total). An empty list has zero sum and zero count. A requested share requires a positive denominator even when no rows match. Apply these checks after [combining partials](#combine-partial-reports).
+* **Bounds.** Each check can appear once. Both endpoints are inclusive and accept parameters. Use signed 64-bit integers for sums, nonnegative integers for counts and `0`, `1` or a `ratio` in that interval for shares. Ordinary sums allow refunds to offset charges. To require nonnegative net amounts for every group, add `jsonl.require_range(.sum, 0, 9223372036854775807)` before group filters.
+* **Approval.** Check the order and bounds in `require_top`. The traffic example uses `[{"sum_share":{"min":0,"max":{"numerator":1,"denominator":10}}}]`. Rust exposes `ReportSpec.require_top` as `&[TopRange]`. Add `&[]` to older struct literals. Full reports include `top_sum`, `top_count` and denominators as requested and automatically use `quote_wide`. `--top-only` applies the same checks before returning the list alone.
+
+### Rank by share
+
+Which stage has the highest share of slow calls? Count calls taking at least 50 ms as slow and require two or more calls per stage. Put the test in the sum position. Each hit contributes 1 and each miss contributes 0.
+
+```sh
+./target/release/mica run --top-only -e 'jsonl.group_by(.stage, indicator(.duration_ms >= 50), .mean, 1)
+jsonl.at_least(.count, 2)' < examples/usage.jsonl
+```
+
+```json
+[{"key":"compile","count":2,"sum":2}]
+```
+
+In the [log](examples/usage.jsonl), `compile` has 2/2 slow calls and `check` has 3/4. Ranking by the number of slow calls would pick `check`. Filtering out faster calls first would make both shares 100%. Across scripts, use [`--preserve-matches`](#keep-the-rows-the-consumer-needs) to check that the producer keeps the rows needed for the denominator.
+
+| Question | In `group_by` | `sum` | `count` |
+| --- | --- | --- | --- |
+| Share of slow calls | Sum `indicator(.duration_ms >= 50)` and rank by `.mean` | Slow calls | All matching calls |
+| Slow calls and total time | Sum `.duration_ms` and append [`count_if(.duration_ms >= 50)`](#count-charges-and-keep-refunds) | Time across all matching calls | Slow calls |
+
+* `indicator` takes one comparison, such as `.status == "failed"`, `.attempt == $n: int` or `.bytes >= $size`. Row filters define the population first. Each group tests its own rows. Combining this with `count_if` is an error. A group with no hits still has a denominator. Add `jsonl.at_least(.sum, 1)` to require a hit before review. Mica combines both counts across files before ranking.
+* On the [build manifest](examples/files.jsonl), `jsonl.group_by(.extension, indicator(.bytes >= 4096), .mean, 1)` picks `map` at 1/1. Add `jsonl.at_least(.count, 2)` and `js` wins at 1/2.
+* Share thresholds range from 0 to 1 inclusive. Write 67% as `jsonl.at_least(.mean, ratio(67, 100))`. A share of 2/3 displays as 67% when rounded to a whole percent but falls below that threshold. Compare [the original numerator and denominator](#use-a-previous-mean-as-a-threshold) before rounding.
+* Check `"indicator":{"at_least":{"field":"duration_ms","value":50}}`, `"rank_by":"mean"` and `"min_count":2` in `check`, `mica_check` or the full report. Rust hosts can inspect the condition and minima through `Metric::Indicator` in `report_spec()`.
+
+### Compare each call with its own budget
+
+Review services where **more than half of calls exceeded their budgets**. Give each of the [six log entries](examples/latency.jsonl) a budget. A call that uses exactly its budget is on time. Using a fixed `.duration_ms >= 80` picks `cart`. With individual budgets, 2/3 of `auth` calls ran over and only 1/3 of `cart` calls did.
+
+```sh
+printf '%s\n' \
+  '{"signature":"auth","duration_ms":90,"budget_ms":90}' \
+  '{"signature":"auth","duration_ms":45,"budget_ms":40}' \
+  '{"signature":"auth","duration_ms":45,"budget_ms":40}' \
+  '{"signature":"cart","duration_ms":90,"budget_ms":80}' \
+  '{"signature":"cart","duration_ms":80,"budget_ms":80}' \
+  '{"signature":"cart","duration_ms":10,"budget_ms":80}' |
+  ./target/release/mica run --top-only -e 'jsonl.group_by(.signature, indicator(.duration_ms > .budget_ms), .mean, all)
+jsonl.above(.mean, ratio(1, 2))'
+```
+
+```json
+[{"key":"auth","count":3,"sum":2}]
+```
+
+| What the host needs | Where the test goes | Result on these six rows |
+| --- | --- | --- |
+| Share over budget | Use `indicator` and compare `.mean` as above | Only `auth` exceeds half |
+| Overruns and total time | `jsonl.group_by(.signature, .duration_ms, .sum, all, count_if(.duration_ms > .budget_ms))` | Both total 180 ms, with 2 and 1 overruns respectively |
+| Time spent on calls that ran over | Filter with `jsonl.above(.duration_ms, .budget_ms)` before `jsonl.sum_by(.signature, .duration_ms, all)` | Both total 90 ms |
+
+Dropping on-time calls first gives shares of 2/2 and 1/1. With two scripts, use [`--preserve-matches`](#keep-the-rows-the-consumer-needs) to check that the sender keeps the denominator intact. If any overrun must stop delivery, check every row with [`jsonl.require_range(.duration_ms, 0, .budget_ms)`](#use-bounds-from-the-same-row).
+
+The same test finds files that grew. Have the host pair the [old](examples/files.jsonl) and [new](examples/files-grown.jsonl) inventories by unique `path`, verify equal path sets and copy each old size into `previous` on the new row. Filter with `jsonl.above(.bytes, .previous)` and sum by extension to get just `js` at 8,192 bytes. To keep all current sizes, use `count_if(.bytes > .previous)` instead. Now `js` totals 10,240 bytes with one file that grew. Handle added and deleted paths separately in the host.
+
+* Before grouping, `jsonl.above`, `jsonl.at_least` and `jsonl.equals` correspond to `>`, `>=` and `==`. Column pairs must name distinct signed 64-bit integers from the same row. The right operand can also be a constant or parameter, as in `jsonl.above(.units, $quota)`. Column names are fixed at compile time. Mica validates both columns on every row, including discarded rows.
+* [Preserve both integers](#reading-integers-forwarded-by-a-host) before forwarding. JavaScript may already have read an unquoted `9007199254740993` as `9007199254740992`. Converting that value to `BigInt` still misses the overrun.
+* Check `"indicator":{"compare_int":{"field":"duration_ms","op":"above","other":"budget_ms"}}` in the plan and report. For a conditional count, look inside `count_if`. For a row filter, look at the top level. Rust hosts inspect `above` and `compare_int` on `MatchConditions` and `RowRequirement` and use `CountIf::Above` or `CountIf::CompareInt` for a measure. Verify operand order, operator, units and the source of the budget.
+
+### Rank by two measures
+
+Which extension has the most files in the [inventory](examples/files.jsonl)? When counts tie, review the larger total first. Both `css` and `js` have two files. With `.count` alone, `css` wins by key. With `.sum` alone, `map` wins with just one file. To put the 6,144 bytes of `js` ahead of the 1,984 bytes of `css`, list both measures in priority order.
+
+```sh
+./target/release/mica run --top-only -e 'jsonl.group_by(.extension, .bytes, [.count, .sum], 1)' < examples/files.jsonl
+```
+
+```json
+[{"key":"js","count":2,"sum":6144}]
+```
+
+For the reverse priority, use `jsonl.group_by(.tool, .units, [.sum, .count], 1, count_if(.units >= 1))` to put the highest net usage first and prefer more charges on a tie. Both measures here sort descending. The key sorts ascending if both measures tie. Mica applies the comparison after filtering groups and before taking the top K. Two separate top-20 lists can both miss the winner, as the [submission and restart test](tests/acceptance.py) shows.
+
+Plans from `check` and `mica_check` and full summaries use `"rank_by":["count","sum"]` for count first. Reverse the array for sum first. A single descending measure still uses a string. In Rust, check `Metric::CountAndSum.rank_by` against `GroupOrder::Pair([GroupField::Count, GroupField::Sum])` for this priority or `GroupOrder::One(GroupField::Count)` for count alone. Check the full order before relying on `--top-only`.
+
+### Rank by the lowest value
+
+Which route has the lowest failure rate? Both fractions below become `0.009999999995` in a JavaScript `Number`. Treating them as a tie and choosing by name picks `a`. Put `asc(.mean)` in the ranking position of `group_by` to compare the exact fractions before applying the limit.
+
+```sh
+./target/release/mica run --top-only -e '
+jsonl.require_range(.failed, 0, .calls)
+jsonl.group_by(.route, totals(.failed, .calls), asc(.mean), reject_split_ties(1))' <<'DATA'
+{"route":"a","failed":20000001,"calls":2000000101}
+{"route":"z","failed":20000000,"calls":2000000001}
+DATA
+```
+
+The result is `[{"key":"z","count":2000000001,"sum":20000000}]`. The cross products differ by one. Route `z` has the lower failure rate. Give both routes identical counts and failure totals and `reject_split_ties(1)` will [stop at the tie](#stop-if-a-tie-crosses-the-cutoff). To include every route tied for the lowest rate, use `with_ties(1)`.
+
+You can change just the [second measure](#rank-by-two-measures). Among the most frequently called tools, pick the one with the shortest mean duration.
+
+```sh
+./target/release/mica run --top-only -e '
+jsonl.group_by(.tool, .duration_ms, [.count, asc(.mean)], 1)' < examples/usage.jsonl
+```
+
+`build` and `test` each ran three times, taking 200 and 102 ms in total. This puts `test` first. Taking the count leader before comparing means would have selected `build` by key.
+
+* **Direction.** In a single or paired `group_by` ranking, `.count`, `.sum` and `.mean` default to descending. Wrap a measure in `asc` to put lower values first. A pair must use two distinct measures. The full key always sorts ascending on tied scores. Row filters, group bounds and denominators stay the same. For a sample minimum, add `jsonl.at_least(.count, 100)` after grouping. To exclude candidates over budget, [set an upper bound on groups](#set-an-upper-bound-on-groups). The host still authorizes the action.
+* **Approval.** In `check`, `mica_check` and full reports, the examples have `rank_by` values `{"asc":"mean"}` and `["count",{"asc":"mean"}]`. Using `asc` selects [`quote_wide`](#passing-large-integers-between-languages) automatically. In Rust use `GroupOrder::sort_fields()` to read each measure in priority order with `SortField::Asc` or `SortField::Desc`. If the host already has all candidates, it can also compare cross products using exact integers.
+
+### Rank count and sum separately
+
+To investigate retries, start with the tool charged most often. To review a quota, start with the highest net usage. Use `separate` in the ranking position of `group_by` to get both answers in one scan of the [tool log](examples/usage.jsonl). Here refunds affect only net usage.
+
+```sh
+./target/release/mica run --top-only -e 'jsonl.group_by(.tool, .units, separate, 1, count_if(.units >= 1))' < examples/usage.jsonl
+```
+
+```json
+{"count":[{"key":"build","count":2,"sum":8}],"sum":[{"key":"lint","count":1,"sum":9}]}
+```
+
+Verify `"rank_by":"separate"` and `limit` with `check` or `mica_check`. In Rust look for `GroupOrder::Separate`. Read `top.count` and `top.sum` in the full report. Both lists share the row filters, grouping key, group minima and limit. Each ranks by its own measure descending and breaks ties by ascending key. The priority order `[.count, .sum]` returns a single list and uses the sum only to break count ties.
+
+* A group can appear on both lists. `groups` counts each qualifying group once. A numeric limit applies to each list. With `all`, both complete lists must fit the same 8 KiB summary. If no groups qualify, `top` is `{"count":[],"sum":[]}`. Both rankings pass through one `await` together or skip the wait together.
+* For the [build inventory](examples/files.jsonl), use `jsonl.at_least(.bytes, 1024)` followed by `jsonl.group_by(.extension, .bytes, separate, 1)`. The most frequent extension is `js` with two files. The largest total belongs to `map` with 8,192 bytes.
+* Hosts can use the order of each list directly. Even when every input and final sum fits in a JavaScript safe integer, the subtotal before a refund can exceed that range. In the [regression test](tests/acceptance.py), floating-point addition undercounts `build` by one and gives `lint` the lead in a tie. Use [`--quote-wide-ints`](#passing-large-integers-between-languages) to read larger totals exactly.
+
+### Share review slots across two rankings
+
+Take the most frequently charged tool and the one with the highest net usage. Review each tool once. Use `merged(2)` to allow up to two distinct tools. Verify the rule with `check` before requesting just the list.
+
+```sh
+./target/release/mica run --top-only -e 'jsonl.group_by(.tool, .units, merged(2), 1, count_if(.units >= 1))' < examples/usage.jsonl
+```
+
+```json
+[{"key":"build","count":2,"sum":8,"count_position":1},{"key":"lint","count":1,"sum":9,"sum_position":1}]
+```
+
+With only one review slot, use `merged(1)`. The two tools above exceed that limit. Mica returns an error without a partial list, and submission creates no waiting job. Change the `build` refund from −2 to −1 and both tools have a net usage of 9. The numeric limit `1` breaks the tie by key. Now `build` leads both lists and appears once. If the key must never break a tie, use [`reject_split_ties(1)`](#stop-if-a-tie-crosses-the-cutoff) instead.
+
+* Each ranking follows the same rules as [`separate`](#rank-count-and-sum-separately). Apply the numeric limit, `with_ties(k)`, `reject_split_ties(k)` or `all` to each ranking first. Combine the results by the full key, then check the shared limit. `merged($slots)` accepts an integer from 0 to 2,048. Zero permits only an empty list. The full summary must still fit in 8 KiB.
+* `top` lists the count winners followed by the remaining sum winners in sum order. `count_position` and `sum_position` are one-based display positions. Tied groups have distinct positions. An absent position means the group missed that list. Sort by the corresponding position to recover either list. The array length gives the number of reviews. `groups` counts all qualifying groups before truncation. The array order carries no overall priority.
+* Check both `"rank_by":{"merged":{"max_groups":2}}` and `"limit":1` in `check`, `mica_check` and full summaries. In Rust check `GroupOrder::Merged { max_groups: 2 }` and `GroupLimit::Top(1)`. `MergedLimitExceeded` reports the approved and required numbers of slots.
+* Mica compares complete keys before encoding. JavaScript hosts dispatching by key still need [`--quote-wide-ints`](#passing-large-integers-between-languages) for large integers and must preserve [every component](#looking-up-pairs-in-javascript). On retries, deduplicate external actions by request ID and grouping key together.
+
+### Count charges and keep refunds
+
+Review tools with at least two positive charges and net usage of at least 8. Add `count_if` at the end of `group_by` so only positive entries increment the count.
+
+```text
+jsonl.group_by(.tool, .units, .sum, 1, count_if(.units >= 1))
+jsonl.at_least(.count, 2)
+jsonl.at_least(.sum, 8)
+```
+
+| Entries for `build` | Charges | Net usage | Review |
+| --- | ---: | ---: | --- |
+| 6, 4, −2 | 2 | 8 | Yes |
+| 9, 0, −1 | 1 | 8 | No |
+| 6, 4, −3 | 2 | 7 | No |
+
+On the [original log](examples/usage.jsonl), `matched` stays at 8 and the only entry in `top` is `{"key":"build","count":2,"sum":8}`. Counting every row would also send the second case for review. Filtering rows with `jsonl.at_least(.units, 1)` would report 10 in the third case.
+
+* For a proportion, [use `indicator`](#rank-by-share). `count_if` affects only `.count`. The same rows contribute to `matched` and `.sum`. Groups with a zero count still have a sum. To wait only for groups with a positive count, add `jsonl.at_least(.count, 1)`.
+* Supply at most one comparison. Use `>` and `>=` for signed 64-bit integers and `==` for text or integers. The right operand may be a parameter or, for integers, [another column](#compare-each-call-with-its-own-budget). All operands that refer to input fields are subject to `--fields` and validation on every row. For example, `jsonl.group_by(.signature, .duration_ms, .sum, 3, count_if(.status == "failed"))` counts failures and includes successful attempts in total duration.
+* A positive count minimum fails checking if the row filter and `count_if` cannot both hold on the same field. Allow zero counts to keep the group sum.
+
+### Pass values to the same script
+
+Only individual files of at least 1 KiB count toward a total. To vary the review threshold for a group, mark that value with `$floor`. Single quotes keep the shell from expanding `$` in the source.
+
+```sh
+rule='jsonl.at_least(.bytes, 1024)
+jsonl.sum_by(.extension, .bytes, 3)
+jsonl.at_least(.sum, $floor)'
+./target/release/mica check -e "$rule" --arg floor=5120
+./target/release/mica --home "$FILES_HOME" run -e "$rule" --arg floor=5120 < examples/files.jsonl
+```
+
+Four [inventory](examples/files.jsonl) rows match and two groups qualify, `map` and `js`. Run again with `--arg floor=1024` to include `css`. Replacing both occurrences of 1024 with 5120 would lose `js`. In the plan, the row minimum `at_least.value` stays at 1024 and only the group minimum `min_total` changes.
+
+* `check`, `run`, `submit` and `batch` accept `--arg name=value`. Supply each name once, even if it occurs several times. Missing, unused, duplicate or inconsistently typed parameters fail. All jobs in one call share the arguments.
+* Names follow the input field identifier rules. A parameter can supply an integer bound, ranking limit, text or integer comparison, named key or [complete reference report](#match-a-prior-report-by-full-key). Columns and operations stay fixed. Each parameter occupies a whole value position. In source, `"$tool"` is literal text. Everything after the first equals sign is data, including commas, quotes and further equals signs. For example, pass `--arg 'tool=format, lint'`.
+* All argument strings together can use up to 4,096 UTF-8 bytes, separate from the source. If the value was approved before forwarding, [verify the original bytes with `name@sha256=value`](#verify-argument-bytes-before-binding). Each use retains its type and range checks. Plans and stored summaries show the actual conditions. Command arguments can also appear in shell history. Keep secrets out of arguments.
+
+MCP tools `mica_check`, `mica_submit` and `mica_batch` take a string array called `args`. This check keeps the ranking limit at one. Form large integer arguments from exact integers or the original decimal text. For precise results see [passing large integers between languages](#passing-large-integers-between-languages).
+
+```json
+{"script":"jsonl.sum_by(.tool, .units, 1)\njsonl.at_least(.sum, $floor)","args":["floor=8"]}
+```
+
+A Rust host can compile once and bind repeatedly. Use `Template::compile_for` to check input selectors during compilation. Each `bind` produces an independent `Program`. A rejected binding leaves the earlier program intact.
+
+```rust
+let template = mica::Template::compile(
+    "jsonl.sum_by(.tool, .units, 1)\njsonl.at_least(.sum, $floor)"
+)?;
+let first = template.bind(&["floor=8"])?;
+let second = template.bind(&["floor=9"])?;
+assert_eq!(first.counts(log)?.groups, 2);
+assert_eq!(second.counts(log)?.groups, 1);
+```
+
+Here `log` is a byte slice of the [tool log](examples/usage.jsonl). If the host already has a function taking a threshold, pass the number directly.
 
 ### Which tools took at least 50 ms during checks?
 
@@ -180,9 +1267,11 @@ The [first script](examples/paths.mica) prints four rows. Reverse the input and 
 
 The [second script](examples/slow-tools.mica) keeps tool calls lasting at least 50 ms. The receiver gets two separate `build` events at 130 and 70 ms. Both scripts emit one JSON object per match in input order, keeping only the fields listed.
 
-**When can the next step use the result?** End a short query with `jsonl.select` and at least one distinct column. Each projected or filtered field must occur exactly once on every row, even on rows that will be skipped. Use `text` for strings and `int` for signed 64-bit integers. Paths can exceed the 128-byte grouping key limit within the 16 KiB input line limit. Empty input fails. A valid input with no matches succeeds with zero bytes.
+**When can the next step use the result?** End a short query with `jsonl.select` and at least one distinct column. Each projected or filtered field must occur exactly once on every row, even on rows that will be skipped. Use `text` for strings and `int` for signed 64-bit integers. Paths can exceed the 128-byte grouping key limit within the 16 KiB input line limit. Empty input fails. By default a valid input with no matches succeeds with zero bytes. You can also [send a final row count](#check-the-final-row-count).
 
-The [reader](src/stream/select.rs) makes one pass and stages encoded output in memory, delivering at most 32 MiB. Even the first row waits for validation to finish. A bad row leaves stdout empty. A write can still fail, so check the exit status before consuming the result. Use `check` or `run` with stdin. Selections are unavailable with `--top-only`, manifests, stored jobs or MCP.
+The [reader](src/stream/select.rs) makes one pass and stages encoded output in memory, delivering at most 32 MiB. When the filters, identity and output use up to four distinct fields in total, the temporary list for a row fits inline. It grows on the heap for wider selections. Escaped text, the identity index and output may still allocate memory.
+
+Even the first row waits for validation to finish. A bad row leaves stdout empty. A write can still fail, so check the exit status before consuming the result. Use local `check`, `run` with stdin or [`--parts`](#one-report-across-files), or Rust's `Program::run` or `Program::run_parts`. Selections are unavailable with `--top-only`, `--manifest`, stored jobs or MCP.
 
 **Which tool fits?** For trusted input the short jq command suffices. In an existing Python process, call the [function](examples/project_rows.py) directly. For a new process that needs field checks, compare Mica with a jq expression that collects the selected rows first.
 
@@ -206,6 +1295,175 @@ The last three commands use local jq. In the [original comparison](evidence/hand
 | Events · 2,048 | 9.398 | 13.784 | 15.605 | 34.484 | 7.370 |
 
 The [driver](examples/select_rows.py) and [individual measurements](evidence/select-cost.json) use macOS arm64, Mica 0.22.0, jq 1.7.1 and Python 3.14.4. Larger inputs repeat each file 256 times. The largest output is just 45,056 bytes. A warm Python function won all four comparisons. On the original tiny files staged jq was also slightly faster than Mica. Four rounds cannot establish agent authoring time, correction costs, model savings or real tool performance. Peak RSS covers only the child.
+
+### Check the final row count
+
+The largest file in the [inventory](examples/files.jsonl) has 8,192 bytes. If the sender forwards only files of at least 8,193 bytes, how can the receiver tell zero matches from a missing delivery? Add `"counted"` to both `select` and `read`.
+
+```sh
+./target/release/mica run -e 'jsonl.at_least(.bytes, 8193)
+jsonl.select(.extension: text, .bytes: int, "counted")' < examples/files.jsonl |
+./target/release/mica run --top-only -e 'jsonl.read("counted")
+jsonl.at_least(.bytes, 8193)
+jsonl.count_by(.extension, 2)'
+```
+
+The sender emits one line, `["rows",0]`. The receiver returns `[]`. Change both thresholds to 8,192 and the sender emits one object followed by `["rows",1]`. The receiver returns `[{"key":"map","count":1}]`. The pipe illustrates the exchange. Check both exit statuses before acting.
+
+* **Format.** Each data line is an object. The final line is `["rows",N]` where N is the actual number of objects sent as a nonnegative JSON integer. Keep that line when forwarding. Zero bytes, a missing or repeated count, an incorrect count or any further data fail the read. The receiver publishes no partial result and creates no job for this input. Zero rows still fail a [required row](#require-a-matching-input-row) check.
+* **Multiple files.** [`--parts`](#one-report-across-files) checks each file's final line independently before delivering a combined result. A combined `select` output ends with one total count. The final line contributes to `input_bytes` and the 32 MiB budget. Row numbers, `rows`, `matched` and the 500,000-row limit count only data objects. Each line including its terminator must fit in 16 KiB.
+* **Check both ends.** [`check --from-select`](#check-two-scripts-that-exchange-rows) and `mica_check` compare the sender's `output_counted` and receiver's `input_counted`. Rust hosts inspect `SelectionSpec.output_counted` and `MatchConditions.input_counted`. Plans omit each flag when disabled. For large integers, send with `--quote-wide-ints` and read with `jsonl.read("quote_wide", "counted")` or `rows = jsonl.read(run, "quote_wide", "counted")` in a full script.
+* **Limits.** Lose a final refund and the remaining rows are still valid JSON objects. Checking the count can catch missing rows or a missing ending. It cannot detect replacements that preserve the count, reordered rows or a missing file. [Verify the bytes](#check-the-input-approved-by-the-host) or [the whole list](#check-the-whole-file-list) as needed. Use [`--preserve-matches`](#keep-the-rows-the-consumer-needs) to check for premature filtering. Keep plain JSONL for tools that accept only objects.
+
+### Passing large integers between languages
+
+**Will the host notice one byte over an 8 PiB quota?** JavaScript can represent both individual sizes below exactly as `Number` values. Their sum is 9,007,199,254,740,993 bytes. By default, `JSON.parse` rounds it to 9,007,199,254,740,992, exactly the quota. The same rounding can merge two adjacent large event IDs.
+
+```sh
+printf '%s\n' '{"extension":"map","bytes":4503599627370496}' \
+  '{"extension":"map","bytes":4503599627370497}' |
+  ./target/release/mica --quote-wide-ints run examples/size-short.mica
+```
+
+Here `top[0].sum` is `"9007199254740993"`. With `--quote-wide-ints`, integers of magnitude 2⁵³ or greater arrive as decimal strings. Smaller integers remain JSON numbers. Convert only fields declared as integers and leave text keys alone. The JavaScript below throws on a missing value or an unsafe number. Put the decision on hold if that happens.
+
+```js
+function micaInt(value) {
+  if (Number.isSafeInteger(value)) return BigInt(value);
+  if (typeof value === "string" && /^-?(0|[1-9][0-9]*)$/.test(value)) {
+    return BigInt(value);
+  }
+  throw new TypeError("expected an exact Mica integer");
+}
+const overQuota = micaInt(report.top[0]?.sum) > 9007199254740992n;
+```
+
+**Check that totals really tie before comparing counts.** Two independent jobs each nominate one candidate for a single slot. Every charge in the [handoff test](tests/acceptance.py) fits in a safe integer. Two charges for `lint` total 9,007,199,254,740,993. Three for `build` total 9,007,199,254,740,992. With ordinary JSON numbers, `JSON.parse` turns that lead into a tie. Comparing counts now picks `build`. Converting to `BigInt` at this point cannot restore the difference.
+
+For one input, let Mica [rank by two measures](#rank-by-two-measures) and return the winner. To compare independent candidates, request `--quote-wide-ints` on both results. Compare totals with `micaInt(a.sum) > micaInt(b.sum)` and use the counts only when `micaInt(a.sum) === micaInt(b.sum)`. Comparing strings also fails for values such as `"9999999999999999"` and `"10000000000000000"`. If one tool's charges span inputs, [combine its records before ranking](#one-report-across-files). The overall winner may lead neither input.
+
+Use the same option for `check`, `run` and task reads. It covers strict and inclusive bounds, integer equality values, integer grouping keys, rankings, `--top-only`, manifests and integer columns in `jsonl.select`. Start MCP with `mica --quote-wide-ints serve`. Parse the tool result's `content[0].text` as JSON and use the job's `summary` as `report` above. Page sizes count actual output bytes. Follow `next_after` to the last page. For programs built with `Program::compile` or plain `Template::bind`, Rust hosts can call `program.run_with_integers(input, mica::JsonIntegers::QuoteWide)` per request.
+
+Each quoted integer costs two extra bytes. Default output, input types, sum limits, stored summaries and request keys stay unchanged. Existing jobs can be read directly. Parsers that preserve 64-bit integers, such as Python's default `json.loads`, can keep using the default format.
+
+Preserve input precision too. The net of 9,007,199,254,740,993 and −9,007,199,254,740,992 is 1. A host that first reads these values as binary64 and forwards them can turn the net into 0 and skip a review. Pass the original JSONL or generate the input from exact integers. Output formatting cannot recover lost digits. If a relay must re-encode the rows, [check the selected values](#check-values-after-reformatting).
+
+### Keep large integers exact after a restart
+
+One process may submit a report, another may list pending work and a third may dispatch by ID. `--quote-wide-ints` applies to the current invocation. If a later reader omits the flag, JavaScript can mistake adjacent IDs for the same ID. To preserve wide integers on every read, declare `"quote_wide"` on the result.
+
+```text
+rows = jsonl.read(run)
+sizes = jsonl.sum_by(rows, .extension, .bytes, 3)
+reply = await llm.analyze(sizes)
+return report(run, sizes, reply, "quote_wide")
+```
+
+The [8 PiB example](#passing-large-integers-between-languages) exceeds its quota by one byte. Even without the flag, `show`, `pending --details` and their MCP counterparts now return `"9007199254740993"` in `summary.top[0].sum`. Use `micaInt` to compare integers. The request ID alone cannot tell you the encoding.
+
+* **Local reports.** Use `return report(run, sizes, "quote_wide")`. In a short script put `jsonl.report("quote_wide")` last, after aggregation and any group filters.
+* **Forwarded rows.** Use `jsonl.select(.id: int, .tool: text, "quote_wide", "counted")`. Omit `"counted"` if you do not need a final count. Declare the input separately with `jsonl.read("quote_wide", "counted")`. The [handoff check](#check-two-scripts-that-exchange-rows) infers the selection's output format. Output declarations leave input requirements unchanged.
+* **Approval.** The format must be a literal. In `check --pin` and `mica_check` with `pin`, `plan.output_integers` gives the script's requirement. The outer `output_integers` gives the effective mode. Both read `"quote_wide"` for the script above. Adding the flag again leaves the program digest unchanged. Removing the declaration changes the digest. Rust `ReportSpec` and `SelectionSpec` literals need the new `output_integers` field. Call `program.output_integers(requested)` for the effective mode.
+* **Storage and retrieval.** The marker `"output_integers":"quote_wide"` and the quotes count toward the 8 KiB summary limit. Scripts without a declaration still store JSON numbers. For mixed pages, read with `--quote-wide-ints` or verify each summary's declaration before use. Digits lost upstream cannot be recovered.
+
+### Looking up pairs in JavaScript
+
+Suppose `["a","b,c"]` is one unit over quota and `["a,b","c"]` is exactly at quota. Storing `obj[key] = sum` writes both totals to `"a,b,c"`. The second entry overwrites the first. A `Map` keyed directly by arrays also misses a lookup with a fresh array containing the same strings.
+
+The host has approved `jsonl.sum_by([.project, .tool], .units, all)` and its input, and requested the full report with `--quote-wide-ints`. For repeated lookups, keep the field order and encode each string pair with `JSON.stringify`. This example uses `micaInt` above. The review requires a particular pair, so stop if it is missing.
+
+```js
+function usageByPair(report) {
+  if (JSON.stringify(report.sum_by) !== '["project","tool"]' ||
+      report.value !== "units" || report.limit !== "all" ||
+      report.top.length !== report.groups) throw new Error("unexpected grouping");
+  const totals = new Map();
+  for (const {key, sum} of report.top) {
+    if (!Array.isArray(key) || key.length !== 2 ||
+        !key.every(x => typeof x === "string")) throw new Error("invalid pair");
+    const id = JSON.stringify(key);
+    if (totals.has(id)) throw new Error("duplicate pair");
+    totals.set(id, micaInt(sum));
+  }
+  return totals;
+}
+const totals = usageByPair(report);
+const units = totals.get(JSON.stringify(["a", "b,c"]));
+if (units === undefined) throw new Error("missing pair");
+const needsReview = units > 9007199254740992n;
+```
+
+If the quota is fixed and only overages matter, append `jsonl.above(.sum, 9007199254740992)` to the script and iterate over the result directly. Adding one to this quota in a JavaScript `Number` leaves it unchanged. Using that value with `at_least` would also admit groups exactly at quota.
+
+### Combine two review lists
+
+If the shared limit is known before submission, use [`merged`](#share-review-slots-across-two-rankings) to check it before delivery. Hosts can still combine existing `separate` reports.
+
+When each group needs a single review, keep every reason it qualified. Suppose the host approved `jsonl.group_by([.team, .tool], .units, separate, with_ties(1))`. The entries for `["a","b,c"]` are 3 and 3. Those for `["a,b","c"]` are 4 and 1. Both pairs lead by count and the first also leads by sum. The three entries call for two reviews.
+
+```js
+function reviewGroups(report) {
+  if (report.rank_by !== "separate" || report.limit?.with_ties !== 1 ||
+      JSON.stringify(report.group_by) !== '["team","tool"]') {
+    throw new Error("unexpected ranking");
+  }
+  const reviews = new Map();
+  for (const reason of ["count", "sum"]) {
+    for (const {key} of report.top[reason]) {
+      if (!Array.isArray(key) || key.length !== 2 ||
+          !key.every(x => typeof x === "string")) throw new Error("invalid pair");
+      const id = JSON.stringify(key);
+      const review = reviews.get(id) ?? {key, reasons: []};
+      review.reasons.push(reason);
+      reviews.set(id, review);
+    }
+  }
+  return [...reviews.values()];
+}
+```
+
+Pass the full summary to `reviewGroups`. It combines repeated keys within one report. On a retry, the host still needs to deduplicate external actions using the request ID and grouping key together.
+
+### Reading integers forwarded by a host
+
+If JavaScript must parse and forward each row, have the sender project the fields with `--quote-wide-ints`. Preserve numbers and strings as they arrive. Declare the input format in the first instruction of the receiving script.
+
+```sh
+printf '%s\n' '{"tool":"build","units":9007199254740993}' \
+  '{"tool":"build","units":-9007199254740992}' |
+  ./target/release/mica --quote-wide-ints run -e 'jsonl.select(.tool: text, .units: int)' |
+  ./target/release/mica run -e 'jsonl.read("quote_wide")
+jsonl.sum_by(.tool, .units, 1)
+jsonl.at_least(.sum, 1)'
+```
+
+The pipe shows the two endpoints. Both amounts travel as strings. Even with `JSON.stringify(JSON.parse(line))` between the commands, the receiving program gets `{"key":"build","sum":1}`. If the host can pass the original JSONL bytes through unchanged, read them directly.
+
+**Will the host see a tool that exceeds quota by one unit in 21st place?** In the [handoff test](tests/acceptance.py), `build` uses 9,007,199,254,740,993 units and 20 tools use more. A JavaScript round trip with ordinary JSON numbers brings `build` back within quota. Both `groups` and the list length are then 20. Preserving the integers gives 21 qualifying groups. To deliver every one of them, use [`all`](#return-every-qualifying-group) in the receiving script too.
+
+```text
+jsonl.read("quote_wide")
+jsonl.sum_by(.tool, .units, all)
+jsonl.at_least(.sum, 9007199254740993)
+```
+
+* Start a named script with `rows = jsonl.read(run, "quote_wide")`. The format is fixed in the source. Parameters cannot change it. Keep `.units: int` in `--fields`. The output flag alone leaves input unchanged.
+* For every integer column the script uses, send a JSON integer when its magnitude is below 2⁵³ and a decimal string otherwise. The string allows digits and an optional leading minus sign. Leading zeros, plus signs and spaces are invalid. All values must fit signed 64-bit integers. Text stays text. Each forwarded row must still fit 16 KiB including the newline.
+* `check`, `mica_check` and full reports include `"input_integers":"quote_wide"`. When absent, integer fields require JSON numbers. Rust hosts can inspect `Program::input_integers()` and `MatchConditions::input_integers`. Use a fresh job ID when changing the input format.
+
+**Can a pass one nanosecond before release count?** Suppose the release window starts at `1700000000000000000` nanoseconds. The host requires at least one passing `publish` check and no failed `publish` checks in the window. The receiver can require a pass and count failures.
+
+```text
+jsonl.read("quote_wide")
+jsonl.require_row(.signature == "publish", .status == "passed", .time_ns >= $since)
+jsonl.at_least(.time_ns, $since)
+jsonl.equals(.status, "failed")
+jsonl.count_value(.signature, "publish")
+```
+
+Use `--quote-wide-ints` when sending `.signature: text, .status: text, .time_ns: int`. JavaScript rounds the ordinary number `1699999999999999999` up to the start of the window, letting an earlier pass qualify. With the original value preserved, an earlier pass alone gives an error. A pass exactly at the boundary with no failures gives a successful report with zero matches. Check the exit status before using the result.
+
+Plan approval has the same risk. Pass `--arg since=1700000000000000000` as decimal text. Use `mica check --quote-wide-ints` and verify both lower bounds, in `require_rows` and in the row filter. Compare the original strings or use `BigInt` in JavaScript. Converting to `Number` makes plans using these two timestamps look identical.
 
 ### Run inside a Rust process
 
@@ -232,7 +1490,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Each call has its own input reader, counters and output. A failed call returns an error and leaves the program reusable. A report includes its trailing newline. A selection returns JSONL, including zero bytes for no matches. Supply finite input and bound concurrency in the host. The library keeps the scanner limits and uses no CLI home, shared scan slots or job database. Scripts with `await` need a stored job. The current interface is for Rust. It has no Python binding.
+Each call has its own input reader, counters and output. A failed call returns an error and leaves the program reusable. A report includes its trailing newline. A selection returns JSONL. By default it emits zero bytes for no matches. Supply finite input and bound concurrency in the host. The library keeps the scanner limits and uses no CLI home, shared scan slots or job database. Scripts with `await` need a stored job. The current interface is for Rust. It has no Python binding.
 
 **How much time goes into the work itself?** Start with JSONL bytes in memory. Stop when the encoded rows are ready. The [Rust host](examples/embedded.rs) and [Python host](examples/embedded.py) each time calls inside their own process. Median microseconds over four rounds on macOS arm64, with Python 3.14.4 and a release build.
 
@@ -270,7 +1528,33 @@ let decision = match rule.matched(&input[..])? {
 
 The [Rust host](examples/decision.rs) clears the [original build](examples/files.jsonl), reuses the rule on a [larger app.js](examples/files-grown.jsonl) and requests review. Lower the limit to 2 KiB on that same build and vendor.js qualifies too. The host suggests a split. It installs a new rule only after a successful run. A bad field returns an error and leaves the last rule available.
 
-`Program::matched` gives the host the report's count before ranking. It saves the host a JSON decode. Mica still validates and encodes the complete report. A top-one report may match many rows. For `jsonl.select` use `run` to get the rows.
+**Can you replace a rule if both versions return zero?** On the first build, changing `.extension` to `.path` also gives zero. Both fields are text. On the second build the changed rule still gives zero, so the host would clear a file that needs review. The host supplied the script above. For a proposed replacement, check which rows contribute to `matched` before running it.
+
+```rust
+use std::collections::BTreeMap;
+let approved = mica::MatchConditions {
+    input_integers: mica::JsonIntegers::Numbers,
+    input_counted: false,
+    require_selection: None,
+    require_unique: BTreeMap::new(),
+    require_rows: &[],
+    require_ranges: &[],
+    equals_int: BTreeMap::new(),
+    equals: BTreeMap::from([("extension", "js")]),
+    at_least: BTreeMap::from([("bytes", 8192)]),
+    above: BTreeMap::new(),
+    compare_int: &[],
+};
+if rule.match_conditions() != Some(approved) {
+    return Err("unexpected match conditions".into());
+}
+```
+
+The host supplies the approved conditions independently. Comparing all conditions in full catches extra constraints as well as omissions. `Program::match_conditions` inspects a compiled JSONL report without reading input. Field names omit the dot. The `equals` map includes the key specified by `count_value` or `sum_value`, with JSON strings decoded. The `equals_int` map holds exact integers. The `at_least` and `above` maps hold inclusive and strict lower bounds respectively. The `compare_int` slice lists row filters comparing two columns. The `require_unique` map holds the types of the [identity fields](#reject-duplicate-identities). The `require_rows` slice holds [row requirements](#require-a-matching-input-row) in declaration order. A ranking without these constraints yields empty maps and empty slices for `compare_int`, `require_rows` and [`require_ranges`](#check-integer-ranges-before-delivery). Selections and CI programs return `None`. Before submitting, hosts can also inspect `require_unique`, `require_rows`, `require_ranges`, `equals`, `equals_int`, `at_least`, `above`, `compare_int` and the grouping field for any `only_key` in the plan from [`mica check` or `mica_check`](#check-fields-before-submission).
+
+These conditions describe which rows count on a successful run. They cannot verify the intended grouping, sum or ranking. `Program::matched` gives the host the count before ranking. Mica still validates and encodes the complete report. A top-one report may match many rows. For `jsonl.select` use `run` to get the rows.
+
+The following measurements predate the host's condition checks.
 
 | Starting input | Rust function | Python function | Mica + decode report | Mica matched |
 | --- | ---: | ---: | ---: | ---: |
@@ -284,6 +1568,65 @@ cargo build --release --locked --bin mica
 cargo build --release --locked --example decision
 python3 examples/decision.py
 ```
+
+### How can five matching calls lead to a different review list?
+
+Keep calls with positive units, total those units by tool and review the top three. Five calls in the [log](examples/usage.jsonl) qualify across four tools. Summing `.units` picks `build`, `lint` and `test`. Summing `.duration_ms` instead passes the same filter and type checks, but `format, lint` takes the place of `test` on the list.
+
+The [review host](examples/field_check.rs) specifies the required report independently. It checks a proposed script with `Program::report_spec` before opening the input and runs the same compiled program on acceptance.
+
+```rust
+use mica::{GroupLimit, MatchConditions, Metric, ReportSpec};
+use std::collections::BTreeMap;
+
+let approved = ReportSpec {
+    output_integers: mica::JsonIntegers::Numbers,
+    conditions: MatchConditions {
+        input_integers: mica::JsonIntegers::Numbers,
+        input_counted: false,
+        require_selection: None,
+        require_unique: BTreeMap::new(),
+        require_rows: &[],
+        require_ranges: &[],
+        equals_int: BTreeMap::new(),
+        equals: BTreeMap::new(),
+        at_least: BTreeMap::from([("units", 1)]),
+        above: BTreeMap::new(),
+        compare_int: &[],
+    },
+    group_by: vec!["tool"],
+    group_types: vec![mica::FieldType::Text],
+    metric: Metric::Sum("units"),
+    require_sum: None,
+    require_top: &[],
+    require_pairs: BTreeMap::new(),
+    per_group: &[],
+    min_growth_rate: None,
+    min_prior_count: None,
+    min_excess: None,
+    min_headroom: None,
+    min_count_share: None,
+    min_sum_share: None,
+    max_count_share: None,
+    max_sum_share: None,
+    max_count: None,
+    max_sum: None,
+    max_mean: None,
+    min_total: None,
+    limit: GroupLimit::Top(3),
+};
+if candidate.report_spec() != Some(approved) {
+    return Err("unexpected tool ranking".into());
+}
+```
+
+Rust's `ReportSpec.group_by` and `group_types` list field names and types in script order, even for one field. Check both lists. Reordering [grouping fields](#group-by-multiple-fields) changes both the delivered key and the tie order.
+
+`Metric::Count` counts rows. The compiled `limit` is `GroupLimit::Top(k)` for a numeric limit and `Top(1)` for a named key. `GroupLimit::WithTies(k)` [keeps ties at the cutoff](#keep-ties-at-the-cutoff). `GroupLimit::RejectSplitTies(k)` [stops if a tie crosses it](#stop-if-a-tie-crosses-the-cutoff). `GroupLimit::All` requires [every qualifying group](#return-every-qualifying-group). Selections and CI scripts return `None`. On the [original inventory](examples/files.jsonl), ranking extensions by total bytes produces byte-for-byte identical reports for limits of three and four. Only when a fourth extension qualifies does the second rule hand off an extra item.
+
+Before submitting through the CLI or MCP, use `mica check` or `mica_check` on the same script and verify its row filters, grouping key, sum field `value` or [`indicator` test](#rank-by-share), group minima, `limit` and `wait`. For a single measure check `count_by` or `sum_by` and `min_total`. For both measures check `group_by`, `rank_by` and the optional `count_if`, `min_count`, `min_sum`, `min_mean`, `min_growth_rate` and `require_sum`. Rust's `Metric::CountAndSum` holds the sum field, [ranking priorities](#rank-by-two-measures), count condition and group minima, with `min_total` set to `None`. Check the sum range in `ReportSpec.require_sum` and [group-specific thresholds](#compare-each-group-with-its-own-threshold) in `ReportSpec.per_group`. Use `report_spec()` to inspect `count_if` or the test in `Metric::Indicator`. The `match_conditions()` method covers input constraints and the rows contributing to `matched`.
+
+With a numeric limit, check whether `groups` equals the length of each list in the full report. Check `top` or, for [separate rankings](#rank-count-and-sum-separately), both `top.count` and `top.sum`. The `--top-only` option omits the group count. If the task always filters and sums the same column for a top three, the [existing function](examples/sum_three.py) already does it.
 
 ### Does a shorter script mean less text overall?
 
@@ -431,9 +1774,174 @@ Check the [inventory](examples/files.jsonl) and change `.byte` to `.bytes` on th
 
 Run `python3 tests/readme.py Walkthrough.test_missing_fields` to [check](tests/readme.py) all 67 selector positions in the 30 short queries. Appending `_x` to one position at a time produced 67 errors naming the missing selector and its role. Whether an agent can use that information to correct the script remains unmeasured.
 
-**Does the host know the field names?** In Rust, `Program::compile_for(source, lookup)` checks each JSONL selector before input is opened. The lookup maps a name without the dot to `Some(FieldType::Int)`, `Some(FieldType::Text)` or `None`. A [FieldError](src/plan.rs) identifies the line, argument, name and types. The lookup runs only during compilation. Use `Program::compile` for unknown input layouts or CI scripts.
+### Check fields before submission
 
-Run `cargo run --locked --example field_check` for a [host that checks a proposed rule](examples/field_check.rs). It catches a misspelled field before reading the log. A small public example catches a 51 ms cutoff where 50 ms should count. If the log itself lacks a required field, the host holds the decision and keeps the data error local. These examples cannot establish that a rule works on every input.
+When the host knows the input fields and types, it can check a script before providing data. If you change `.bytes` to `.byte` on the second line, this command identifies the error at line 2, argument 2.
+
+```sh
+./target/release/mica check --fields '.extension: text, .bytes: int' examples/size-short.mica
+```
+
+Declare the JSONL fields the script may use in `jsonl.select` column syntax, up to 4,096 UTF-8 bytes. Declare each field once. The input can have other columns. Omit the declaration to check the script alone. CI scripts use a fixed schema and reject field declarations.
+
+An MCP host can pass these arguments to `mica_check` without supplying an input name or job ID.
+
+```json
+{"script":"jsonl.at_least(.bytes, 1024)\njsonl.sum_by(.extension, .bytes, 3)","fields":".extension: text, .bytes: int"}
+```
+
+The tool returns a report plan. Define the expected plan independently and compare the decoded objects. This plan sums bytes by extension, keeps the top three and runs without waiting for a reply.
+
+```json
+{"at_least":{"field":"bytes","value":1024},"limit":3,"sum_by":"extension","value":"bytes","wait":false}
+```
+
+Declare only the columns the rule may use. If you also allow `.path: text`, grouping by `.path` passes the type check. Both scripts match four rows in the [sample inventory](examples/files.jsonl), but grouping by path splits 6,144 bytes of `js` into 4,096 and 2,048. A host reviewing groups of at least 5 KiB would miss that group. Stop before submission if `sum_by` changes to `path`. Checking grants no permission and submits no job. For individual rows use the [local commands or Rust API](#when-the-next-step-needs-individual-rows).
+
+By default, after checking a single report, send the same source with the next `mica_submit` or `mica_batch` in that session to reuse compilation. Supply the complete arguments each time. Checking does not lock their values, so submit the exact source and arguments the host approved. Changed source is compiled again. Each new check validates the declarations again. The session discards any unused template when it closes. Checking adds a round trip, so fixed rules can go straight to submission. Every submission still reads and validates its own input.
+
+In Rust, `Program::compile_for(source, lookup)` checks each JSONL selector before input is opened. The lookup maps a name without the dot to `Some(FieldType::Int)`, `Some(FieldType::Text)` or `None`. A [FieldError](src/plan.rs) identifies the line, argument, name and types. The lookup runs only during compilation. Use `Program::compile` for unknown input layouts or CI scripts.
+
+For example, the [review rule](examples/paid-check.mica) uses `.stage` as text on line 1. If line 3 reads `jsonl.at_least(.stage, 1)`, the host still gets a `FieldError` at line 3, argument 1, even though the script already used that field. Without a declaration, the compiler identifies `.stage` as the field used as both text and an integer.
+
+Run `cargo run --locked --example field_check` for a [host that checks a proposed rule](examples/field_check.rs). A sample at exactly 50 ms catches a cutoff of 51. Lowering the cutoff to 40 or counting any tool with `jsonl.count_by(.tool, 1)` passes both original samples. On the [original log](examples/usage.jsonl) the correct rule matches zero calls. Those changes match one and two calls respectively. The host checks `match_conditions()` and rejects both proposals before opening the log. A missing field in the log suspends the decision.
+
+### Run the exact program the host checked
+
+The [inventory rule](examples/size-short.mica) groups four files by extension. Change `.extension` to `.path` after approval and the same four files still match, but the host loses the 6,144-byte `js` group. Checking the input bytes alone would miss this edit. The following host uses jq to compare the complete plan with its own rule before saving the program digest.
+
+```sh
+exe=./target/release/mica
+rule=examples/size-short.mica
+approved=$("$exe" check --pin "$rule" | jq -er '
+  select(.output_integers == "numbers" and .plan == {
+    at_least:{field:"bytes",value:1024},
+    sum_by:"extension",value:"bytes",limit:3,wait:false
+  }) | .program_sha256') &&
+"$exe" run "$rule" --program-sha256 "$approved" < examples/files.jsonl
+```
+
+* **CLI.** Pass the approved `program_sha256` to `run`, `submit` or `batch` with the original script, arguments and integer output setting. Mica checks them before opening the input. A mismatch gives an error with no report or new job. The digest covers the exact source (including line endings), argument names and original values, bound plan and integer output mode. Argument order can change. Use the digest returned by the checker. A different build may require a new check.
+* **MCP.** Add `"pin":true` to `mica_check`. Verify `plan` and `output_integers`. For a single report, pass its `program_sha256` to `mica_submit` or `mica_batch` and omit both `script` and `args`. Repeated calls in this session use that same compiled program and bound values. Each call still takes its own jobs and reads their inputs. A new check, even a failed one, clears the previous entry. After reconnecting, check again and compare with the approved digest. An unknown digest fails. Omitting it uses ordinary submission rules, including the default script when no source is given.
+* **Two scripts.** With `--from-select` and `--pin` the result has `from_select` and `consumer`, each with its own plan, output mode and digest. Use the corresponding digest at each CLI step. For the sender, match `--quote-wide-ints` to `--from-quote-wide-ints`. A selection or `--from-select` check leaves no reusable MCP report. A pinned [partial report check](#check-a-partial-report-handoff) retains the consumer by default. With `from_partials.requests` the session retains the producer. Add [`merge`](#approve-the-final-merge-with-its-sources) to retain both.
+* **Rust.** `Program::compile_with_digest(source, &args, output)` returns a program and its digest. Programs from this method and `ReportTemplate::bind` retain the integer format covered by the digest. `run(input)` uses it directly. `counts` and `matched` use it to check the report size. An explicit request that would change the encoding fails before any input is read or any listed file is opened. Handoff checks also enforce the producer’s pinned format.
+
+For example, two file sizes can each be safe JavaScript integers and still add up to one byte over `2^53`. After approval with `QuoteWide`, a plain `run` delivers `"9007199254740993"`. Before approval, check `program.output_integers(output)` against the receiver’s needs. The `output_integers` fields on `report_spec()` and `selection_spec()` describe only the script declaration. To retain quotes when other processes read a saved report, [declare the format in the script](#keep-large-integers-exact-after-a-restart).
+
+A [release cutoff](#reading-integers-forwarded-by-a-host) can also be rounded **when resubmitting arguments**. Even if the input is byte-for-byte intact, JavaScript can convert `1700000000000000001` to a `Number` and submit a cutoff one nanosecond too early. The original program digest catches that change before reading the input.
+
+A digest identifies a program. The host still approves its behavior, the input, job ID and any deadline separately. [Check the input bytes](#check-the-input-approved-by-the-host) when needed. Existing jobs retain their request keys. For [wide integers](#passing-large-integers-between-languages), use `--quote-wide-ints` at check and execution and inspect bounds exactly. A digest cannot repair a rounded value the host already accepted.
+
+### Record request IDs before submission
+
+Change two charges from 6 and 4 to 7 and 3. After a refund of 2, `build` still has three entries and a net usage of 8. The reports are identical. If you lose the submission receipt and the file changes, submitting again checks the current file. Predict the request ID at approval time to check the original job later without another scan.
+
+Save this example as `approved.json`. The digest covers every byte of the original [usage log](examples/usage.jsonl). In your own workflow record the digest when you approve the original.
+
+```json
+[{"id":"cost","input":"usage.jsonl","input_sha256":"64c1bdbcdb47b2273caa18003bea98160c18210eb6f390ad02dc49f9369d4f7f","ttl_seconds":600}]
+```
+
+```sh
+./target/release/mica check --pin --requests approved.json \
+  examples/repeat-review.mica --arg records=2 --arg floor=8
+```
+
+This check skips current input files and creates no jobs. An explicit `@report` loads the specified reference summary. After approving the plan, retain `program_sha256` and the `requests` array of `id` and `request` pairs in manifest order. A prediction alone cannot confirm submission.
+
+* **Submit.** Pass both `--program-sha256` and `--request` to `submit` with the original script, arguments, file name and `--ttl-seconds 600`. The first checks the program and output mode before reading. The second checks the scanned bytes, name, job ID, source, arguments and timeout before creation or replay. Reader preferences for integer display leave the request ID unchanged. For `batch` supply `request` per job. `run --manifest` has no stored requests.
+* **Recover.** Set `expected` to the approved request ID and run `mica show cost --request "$expected"`. This works after the file changes. A mismatch returns no summary. If the job is missing, check submission status. Match both fields on pending pages before dispatch. `resolve` and `cancel` still check the same request ID. Use the original home. Identical submissions in two homes have the same request ID.
+* **Manifest.** Supply 1–100 distinct job IDs. Omit `ttl_seconds` for no timeout. Every file needs `input_sha256`. For one job over several files, use an [ordered array](#check-the-whole-file-list) as `input` and optionally supply its whole-list digest. Selections have no request IDs. Paired checks normally predict downstream IDs. For partial reports, you can also [choose the producer](#check-a-partial-report-handoff).
+* **MCP and Rust.** Pass `pin: true` and a `requests` array to `mica_check`. Explicitly supply `request` on submission to enforce a prediction. Pass one `{id, request}` pair to `mica_show` or use the list with the [existing reader](examples/selection.py). In Rust, bind the report with [`RequestPlan::compile_with_digest`](src/request.rs) and use `for_input`, `for_parts` or `requests`.
+
+### Check two scripts that exchange rows
+
+The [first script](examples/slow-tools.mica) keeps calls lasting at least 50 ms and sends two columns. Verify that the next script can use those columns before the host opens a log.
+
+```sh
+./target/release/mica check --from-select examples/slow-tools.mica \
+  --fields '.tool: text, .duration_ms: int' \
+  -e 'jsonl.sum_by(.tool, .duration_ms, 1)'
+```
+
+The response contains the upstream `from_select` plan, its `output_integers` format and the downstream `plan`. The optional `--fields` describes the original input. A field used only for filtering stays private to the first script. Changing the sum column to `.units` above fails even if `.units` exists in the original log.
+
+* For [quoted wide integers](#reading-integers-forwarded-by-a-host), you can declare [`"quote_wide"`](#keep-large-integers-exact-after-a-restart) in `jsonl.select`. When the host chooses the format, declare `--from-quote-wide-ints` here and run the sender with `--quote-wide-ints`. The receiver must use `jsonl.read("quote_wide")` if it reads integer columns. If either script requires quoted wide output, the combined check quotes wide integers throughout both plans. Each program digest still uses its own effective output format.
+* Bind upstream values with `--from-arg` and downstream values with `--arg`. The names are independent. The same check with `mica_check` can use these arguments.
+
+```json
+{"from_select":{"script":"jsonl.at_least(.duration_ms, $n)\njsonl.select(.tool: text, .duration_ms: int)","args":["n=50"],"quote_wide_ints":false},"script":"jsonl.sum_by(.tool, .duration_ms, $n)","args":["n=1"]}
+```
+
+Inspect both plans. A sender that filters out refunds before sending `.tool` and `.units` passes type checking but changes the net for `build` from 8 to 10. The [Rust host example](examples/field_check.rs) uses `Program::selection_spec()` to reject extra predicates and unapproved columns. Use `Program::compile_after(source, &sender, format)` or `Template::compile_after` to check the consumer against a compiled sender.
+
+Checking leaves execution to the host. A selection or a pair of plans creates no reusable submission template. MCP can inspect a selection. Only the CLI and Rust API run it. Check the sender's exit status and handle an empty selection before passing rows on. A downstream reader rejects zero bytes. To deliver zero rows, [send a final row count](#check-the-final-row-count). If no other component needs the intermediate rows, one report can usually do the work directly.
+
+### Keep the rows the consumer needs
+
+The host needs calls lasting at least 80 ms in the original log. An existing [selection](examples/slow-tools.mica) forwards only calls lasting at least 50 ms. Add `--preserve-matches` to check that every possible match survives the upstream filters before opening the log.
+
+```sh
+./target/release/mica check --from-select examples/slow-tools.mica --preserve-matches \
+  -e 'jsonl.at_least(.duration_ms, $ms)
+jsonl.group_by(.tool, .duration_ms, .mean, 1)' --arg ms=80
+```
+
+The response includes `"preserves_matches":true`. Change `ms=80` to `ms=49` and the check flags `.duration_ms` because the selection could drop a 49 ms call, even if this log has none. Use the ordinary `--from-select` check when the host intentionally limits the question to the selected subset.
+
+| Upstream filter | Downstream decision | Why the check rejects it |
+| --- | --- | --- |
+| [Usage](examples/usage.jsonl) of at least 1 | Review at least two charges with net usage of at least 9 | `count_if` only restricts the count. Dropping −2 changes the net for `build` from 8 to 10 |
+| [Individual files](examples/files-grown.jsonl) of at least 4,096 bytes | Review extensions totaling at least 9,000 bytes | Dropping the 2,048-byte `js` file leaves 8,192 bytes and misses a qualifying group |
+
+* The consumer's row filters and any key named by `count_value` or `sum_value` must imply **every** upstream condition. The consumer may be stricter. For example, a specific build number of 42 satisfies an upstream minimum of 40. A consumer filtering on `.used > .cap` satisfies an upstream `.used >= .cap`. Reversing the two could discard equality. Group minima, ranking, `indicator` and `count_if` cannot justify dropping input rows.
+* Mica checks each downstream `require_row` separately. If the consumer uses `require_unique` and upstream filters could drop rows, check the same identity fields before filtering in the producer. [Read all parts together](#one-report-across-files) in the producer. Checking files separately can miss duplicates across files.
+* If the consumer uses an ordinary [`require_range`](#check-integer-ranges-before-delivery) on an input column, a producer that can drop rows must check the same or tighter bounds on that column before filtering. Tighter bounds can reject more inputs and need host approval. The consumer checks bounds on sums after computing them.
+* In `mica_check`, set `"preserve_matches":true` inside `from_select`. In Rust use `Program::compile_preserving_matches(source, &sender, format)` or `Template::compile_preserving_matches`. Each binding checks the actual values. With [`--pin`](#run-the-exact-program-the-host-checked), approve the pair of plans and keep both program digests. Recheck the pair if the scripts, bindings or producer change.
+* This assumes valid original records, execution of the approved programs and an intact transfer. The check cannot enforce undeclared conditions on dropped rows or approve extra output fields. `rows` and `input_bytes` describe what the receiver actually read. Stop if the sender failed and handle an empty plain JSONL selection separately. To verify the transferred bytes, [check the input digest](#check-the-input-approved-by-the-host).
+
+### Check the input approved by the host
+
+Before forwarding a selection, the host can record its SHA-256 and have the receiver check the bytes it actually reads. In the [inventory](examples/files.jsonl), suppose the 4,096-byte js entry arrives twice, replacing the 2,048-byte entry. The receiver still sees 6 rows, 194 bytes, 4 groups and a winning sum of 8,192 bytes. The tie break changes the winner from `map` to `js`.
+
+The expected value below covers the 194 bytes selected from the original inventory, including the final newline.
+
+```sh
+./target/release/mica run -e 'jsonl.select(.extension: text, .bytes: int)' < examples/files.jsonl |
+  ./target/release/mica run --top-only \
+    --input-sha256 ae6f7552e01a00903039dfe33623b2d41d2fb8a64deb3ac56eed64e735ac4c28 \
+    -e 'jsonl.sum_by(.extension, .bytes, 1)'
+```
+
+The result is `[{"key":"map","sum":8192}]`. Supply 64 hexadecimal digits. The check covers row order, whitespace, escapes, line endings and rows that the receiver filters out. Even a formatting change causes `input SHA-256 mismatch`. Computing the expected value from the received copy misses earlier omissions. The check also cannot detect a refund that the sender dropped before approval.
+
+* For a single input, use `--input-sha256` with `run` on stdin or with `submit`. A mismatch returns no result and creates or replays no job. The check happens during the scan, so the program still reads the input.
+* For `mica_submit` with one file use `input_sha256`. For `--parts` or a list in `mica_submit`, [check the whole file list](#check-the-whole-file-list) as well as the individual files. For `run --manifest`, `batch` and `mica_batch` include it alongside `id` and `input` on each job. Omit the field to skip the check. Malformed declarations reject the entire request. Jobs sharing a file share a scan, with separate checks. A failed manifest produces no output. Stored batches commit each job independently.
+* In Rust, use `InputSha256::of(&sent)` before forwarding or parse an approved hex string as `InputSha256`. Call `program.run_verified(input, &expected, JsonIntegers::Numbers)` or `program.counts_verified(input, &expected)`. Reuse a compiled program with a different expected input on each call.
+* The host supplies the expected value for this invocation. Approve the script, arguments and input separately. Adding a matching digest to an otherwise identical submission reuses the original receipt.
+
+### Check values after reformatting
+
+A relay reads `"9007199254740993"` with JavaScript `Number` and writes it back as `"9007199254740992"`. The result is still a valid quoted wide integer. With a refund of 9,007,199,254,740,992 the net charge disappears. If the relay must rewrite JSON, approve the sender's `jsonl.select` output before the relay and check the same fields on receipt.
+
+For this example the sender used `jsonl.select(.tool:text, .units:int, "quote_wide", "counted")`. The digest covers its 100 output bytes, including the count and final newline. The forwarded objects below use different spacing and member order.
+
+```sh
+approved=2397a3c5251f9ffbf6f3f3af8d054d08fbddd737550b248031c0b6e62b1a0db5
+printf '%s\n' '{"units": "9007199254740993", "tool": "build"}' \
+  '{"units": "-9007199254740992", "tool": "build"}' '["rows", 2]' |
+  ./target/release/mica run --top-only --arg "approved=$approved" -e '
+jsonl.read("quote_wide", "counted")
+jsonl.require_selection($approved, .tool:text, .units:int)
+jsonl.sum_by(.tool, .units, 1)
+jsonl.at_least(.sum, 1)'
+```
+
+Expect `[{"key":"build","sum":1}]`. Change the last digit of the positive amount to 2. The check fails with `selection SHA-256 mismatch`, with no output or saved job. Comparing [exact input bytes](#check-the-input-approved-by-the-host) is cheaper when the relay can forward them unchanged.
+
+* **Scope.** Put the check first, after any `jsonl.read`. Use a quoted 64-digit hex digest or a text argument. In a named script use `checked = jsonl.require_selection(rows, $approved, .tool:text, .units:int)`. Check the declared fields, order and types with `check --from-select` or `mica_check`. A wide integer and a text label may have identical bytes. Approve the schema too.
+* **Rows.** Before filtering, Mica encodes the declared columns in order using the input integer format and hashes them during the scan. It accepts alternate JSON escapes, member order and line endings. Extra columns are ignored and cannot be used by the script. Row order matters. With `"counted"` each part must have a valid count. The digest includes one final count for the combined rows, just as a single selection across files would emit.
+* **Approval.** Plans and full reports include `require_selection.fields` and `require_selection.sha256`. Rust exposes `MatchConditions.require_selection`. Use `InputSha256::of(&sent)` before forwarding. A digest computed after rounding cannot recover the original integer. A separate `--input-sha256` still checks the received bytes, including any extra fields. The check adds encoding work and report bytes. No extra copy of the whole input is needed.
 
 ### Can a negative adjustment change the leader?
 
@@ -446,7 +1954,7 @@ totals = jsonl.sum_by(selected, .tool, .units, 2)
 return report(run, totals)
 ```
 
-**lint leads 9 to 8.** The lower bound includes the −2 adjustment to `build`. Change it to `-1` and **build leads 10 to 9**. The last argument of `count_by` or `sum_by` controls how many groups to return. Put `-2` there on line 3 and the checker reports `line 3, argument 4 (limit) must be an integer from 1 to 20`.
+**lint leads 9 to 8.** The lower bound includes the −2 adjustment to `build`. Change it to `-1` and **build leads 10 to 9**. The last argument of `count_by` or `sum_by` controls how many groups to return. Put `-2` there on line 3 and the checker reports `line 3, argument 4 (limit) must be an integer from 1 to 20, with_ties(k), reject_split_ties(k) or all`.
 
 ### Which tests were skipped?
 
@@ -465,13 +1973,13 @@ mica_files run examples/skipped.mica < examples/ci.jsonl
 
 The [sample](examples/ci.jsonl) has one skip, `e2e`. Try the same question on the build inventory. Select `.extension, "js"` and group by `.path` to get `app.js` and `vendor.js`, once each.
 
-`jsonl.equals` takes a JSON string of up to 128 UTF-8 bytes after decoding. It compares the decoded text exactly, including case and spaces. An empty string is valid. The same text field can also serve as a grouping key if every value meets the key rules. The summary keeps the field and the value in `equals` so a later reader knows what matched.
+For text, `jsonl.equals` takes a JSON string of up to 128 UTF-8 bytes after decoding. It compares the decoded text exactly, including case and spaces. An empty string is valid. The same text field can also serve as a grouping key if every value meets the key rules. The summary keeps the field and the value in `equals` so a later reader knows what matched.
 
 ### Was `publish` skipped?
 
 Six [test names](examples/six.jsonl) tie for five places. The list ends with `login`. Swapping the sixth name from `publish` to `preview` leaves the entire summary unchanged. A missing name in a partial ranking can mean **unknown**.
 
-For `jsonl.count_by`, subtract the length of `top` from `groups` to count the missing groups. Subtract the sum of the counts in `top` from `matched` to count the omitted rows. The [client](examples/reuse.py) shows the coverage when the list is partial. The missing names require the input.
+For `jsonl.count_by`, subtract the length of `top` from `groups` to count the missing qualifying groups. Subtract the sum of the counts in `top` from `matched` to count the omitted rows, including rows in groups below the minimum. The [client](examples/reuse.py) shows the coverage when the list is partial. The missing names require the input.
 
 For a known key, [count that value](examples/publish.mica) before ranking can hide it.
 
@@ -488,6 +1996,10 @@ mica_files run examples/publish.mica < examples/six.jsonl
 ```
 
 The second result has `only_key: "publish"`, `matched: 1` and one group. On a miss the summary keeps `only_key`, with zero matches, zero groups and an empty `top`. With `await`, only a match for that key triggers a wait. The key must be a JSON string that meets the grouping rules above. For the build inventory, `jsonl.count_value(large, .extension, "css")` counts the one CSS file that reached 1 KiB.
+
+**One field cannot equal two different values.** Replacing `.signature` with `.status` on line 3 would require the status to be both `skipped` and `publish`. This used to return an empty array and would let a job with `await` finish immediately. The compiler now flags `.status` at line 3, argument 2 before reading input. Submission creates no job. Change the grouping field back to `.signature`.
+
+This check applies when `equals` and either `count_value` or `sum_value` use the same field. Equal values after JSON decoding are allowed. Conditions on different fields still match independently, and a genuine miss still returns an empty array. Use `show` to read an existing job. Resubmission recompiles the script under the current rules.
 
 ### How many units did `test` use during checks?
 
@@ -516,6 +2028,298 @@ A complete ranking also lets the caller look up the key. In two 41-row inventori
 
 Run `python3 examples/named_sum.py` to reproduce [seven examples](evidence/named-sum.json) with a [Python loop](examples/named_sum.py) as the reference. These cases are separate from the 30 exercises. Their shared syntax guide stays fixed for comparison.
 
+### One report across files
+
+**Will a tool reach review if its two charges land in different files?** Split the [usage log](examples/usage.jsonl) after row two. Require at least two charges per tool and keep refunds in its net total. Running this script separately on each file returns two empty lists.
+
+```sh
+PARTS_HOME=$(mktemp -d)
+mkdir "$PARTS_HOME/inputs"
+head -n 2 examples/usage.jsonl > "$PARTS_HOME/inputs/first.jsonl"
+tail -n +3 examples/usage.jsonl > "$PARTS_HOME/inputs/next.jsonl"
+printf '%s\n' '[{"input":"first.jsonl"},{"input":"next.jsonl"}]' > "$PARTS_HOME/parts.json"
+./target/release/mica --home "$PARTS_HOME" run --parts "$PARTS_HOME/parts.json" --top-only -e 'jsonl.group_by(.tool, .units, [.sum, .count], 1,
+    count_if(.units >= 1))
+jsonl.at_least(.count, 2)'
+```
+
+The result is `[{"key":"build","count":2,"sum":8}]`. The first file charges `build` 6 units. The second charges 4 and refunds 2. Only the combined input meets the two-charge threshold. Even with exact integers, taking the leader from each file can [miss the overall winner](tests/acceptance.py).
+
+* **The host chooses the files.** `--parts` reads a JSON array of 1–100 distinct, nonempty regular JSONL files under the home's `inputs/` directory. Mica opens one at a time in list order. Each item has an `input` name and an optional [`input_sha256`](#check-the-input-approved-by-the-host) for that file's original bytes. You can also [check the whole file list](#check-the-whole-file-list). Different files with identical contents can represent separate events.
+* **One scan covers every file.** A final newline is optional on each file. A JSON value must fit on one line within one file. Row numbers continue across files. `input_bytes` counts the original bytes. All parts share one slot and the same limits of 32 MiB, 500,000 rows, 2,048 groups and 30 seconds. [Identity checks](#reject-duplicate-identities) and [row requirements](#require-a-matching-input-row) cover the full list before row filters. Sum range checks, group filters and ranking use the combined totals. An error in any part withholds the entire result. `jsonl.select` also accepts parts and preserves their order.
+* **Save a single decision.** `mica submit ID --parts PARTS.json --script SCRIPT` can produce one wait. For `mica_submit` pass the same array as `input`, with file digests inside individual items and an optional list digest at the top level. `show` and `pending --details` retain the ordered file names. Retries require the original names, order and bytes. Use `run --manifest` or `batch` for separate decisions.
+* **Rust hosts.** Use `program.run_parts([InputPart::new(a), InputPart::new(b)], JsonIntegers::Numbers)` or `program.counts_parts(parts)` for counts. Supply `Read` sources, optionally setting `InputPart.expected` to each source's `InputSha256`. Check the readers and their order in the host. For an existing continuous stream of records, use `program.run(reader)`.
+
+**Storage compatibility.** `run --parts` never creates or migrates a database. The first successful `submit --parts` or `mica_submit` with a list upgrades the store to at least format 4 in the same transaction, even for a list of one. Reclamation checks every file for waiting jobs and matching digests. Older clients cannot open format 4. Use a separate home if older clients must keep running. Stop old processes and back up the home before upgrading an existing store.
+
+### Combine partial reports
+
+Suppose two logs can share only the total duration and call count for each tool. Review tools with at least two calls averaging at least 60 ms. Split the [usage log](examples/usage.jsonl) after row three. For `build` the first part has two calls totaling 200 ms and the second has one call taking 0 ms. Averaging the two means gives 50 ms and misses `build`. The overall mean is 200/3 ms.
+
+```sh
+printf '%s\n' '{"key":"build","sum":200,"count":2}' \
+  '{"key":"build","sum":0,"count":1}' |
+  ./target/release/mica run --top-only -e 'jsonl.group_by(.key, totals(.sum, .count), .mean, all)
+jsonl.at_least(.count, 2)
+jsonl.at_least(.mean, 60)'
+```
+
+The result is `[{"key":"build","count":3,"sum":200}]`. In the full report `rows` and `matched` are both 2 for the two input summaries. The `count` in `top` represents all three calls.
+
+**Combining shares of slow calls.** Split the [failure log](examples/latency.jsonl) after row 4. For `cart`, the shares of calls taking at least 80 ms are 1/1 and 1/2. The combined 2/3 does not exceed 70%. If the host pairs the cumulative slow count of 2 with the first part's single call, the combined 3/3 still looks plausible. [Check each row](#use-bounds-from-the-same-row) to reject 2/1 before merging.
+
+```text
+jsonl.require_range(.slow, 0, .calls)
+jsonl.group_by(.key, totals(.slow, .calls), .mean, all)
+jsonl.above(.mean, ratio(7, 10))
+```
+
+Pairing that same cumulative count with the second part's two calls would still pass as 2/2. The host needs to verify the source of each part and make sure the numerator and denominator cover the same records.
+
+* **Source.** Prefer [`--parts`](#one-report-across-files) when you have the original records. For partials, verify that the parts are disjoint, use the same units and selection rules, and include every relevant key with its full sum and count. Recover the complete data if a producer filtered groups, sent only a prefix, used `count_if` for the denominator or supplied only rounded means. `totals` cannot recover missing groups or detect overlapping source records.
+* **Script.** Pass two distinct integer fields to `totals`, first the existing sum and then its observation count. Every input count must be in 1–4,294,967,295, even on skipped rows. The same range applies to each combined count. Sums may be negative and must finish within signed 64-bit range. Mica reads all inputs before validating the combined totals, filtering groups, ranking and deciding whether to wait. Adding `count_if` is an error. Check `"totals":{"sum":"sum","count":"count"}` with `check` or `mica_check`. Rust hosts can inspect both field roles, order and thresholds through `Metric::Totals`.
+* **Upstream filters.** With `check --from-select` and `--preserve-matches`, an upstream filter could hide an invalid count. Check the original count column before filtering with `jsonl.require_range(.count, 1, 4294967295)` or tighter bounds. Keep both sides' [integer formats](#reading-integers-forwarded-by-a-host) consistent.
+
+**Forwarding from Node.js.** For each part, use the same approved `jsonl.group_by(.tool, .duration_ms, .count, all)` script followed by `jsonl.report("quote_wide")` on its own line. Keep the result of [`check --pin --requests`](#record-request-ids-before-submission) as `approval`. Use the full jobs returned by `submit` as `jobs`. After a batch or restart, use `show` with each approved `id` and `request` to recover them. From the repository root, use the [example function](examples/partials.mjs).
+
+```js
+import { partialInput } from "./examples/partials.mjs";
+const jsonl = partialInput(approval, jobs);
+```
+
+The function accepts synchronous reports grouped by a text, integer or [composite key](#check-a-partial-report-handoff). It requires a single ranking, `all`, no group filters, full observation counts and a declared `"quote_wide"` output. It checks receipts, criteria, group counts and matched rows. It returns JSONL in approval order with a single final row count. Forward `jsonl` unchanged to the example above and **prepend `jsonl.read("quote_wide", "counted")` to the script**. Verify source inputs and the job home independently. Different jobs can cover the same records.
+
+### Check a partial report handoff
+
+Split the [inventory](examples/files.jsonl) in half and run the [same script](examples/size-partials.mica) on each part. Which extension has the largest mean file size? Every size is positive, so a reader that reverses the columns as `totals(.count, .sum)` runs successfully. It picks `svg` at 380 bytes. Use `--from-partials` to catch this reversal before reading the files. Combining the totals correctly picks `map` at 8,192 bytes.
+
+```sh
+./target/release/mica check --from-partials examples/size-partials.mica \
+  --from-arg min=0 --fields '.extension:text, .bytes:int' --pin \
+  -e 'jsonl.read("quote_wide", "counted")
+jsonl.group_by(.key, totals(.sum, .count), .mean, 1)
+jsonl.report("quote_wide")'
+```
+
+* `--fields` and `--from-arg` apply to the producer. `--arg` applies to the consumer. With `--pin`, `from_partials` and `consumer` each contain a plan and digest. To [predict request IDs](#record-request-ids-before-submission), add `--from-requests parts.json` for the original jobs or `--requests merged.json` for the consumer. Supply only one list. The original jobs can also [determine the final request](#approve-the-final-merge-with-its-sources). A check skips segment inputs and creates no jobs.
+* The producer uses `group_by` with `all`, one ranking, original observation counts, no group filters or wait, and an explicit `jsonl.report("quote_wide")`. Sum an integer column or an `indicator`. Read the [host's JSONL](#combine-partial-reports) with `jsonl.read("quote_wide", "counted")` and combine `totals(.sum, .count)` before filtering groups. Dropping small parts first changes the denominator. A producer using `indicator` keeps the consumer's share thresholds in the range 0 to 1.
+* For positional names use `.key` or `.key:int` for a single key. Numeric IDs break ties numerically even when all are quoted. For a producer grouping on `[.team, .tool, .id:int]`, group on `[.key1, .key2, .key3:int]` in the consumer. Keep every component in order with its original type. You can also [keep the original names](#keep-the-original-grouping-fields). Separate fields distinguish `["a,b","c"]` from `["a","b,c"]`.
+* In `mica_check` use `pin: true` and pass the upstream `script` and optional `args` in `from_partials`. For approved original inputs, put the job array in `from_partials.requests`. Verify both plans and keep the result as `pair`. Without `merge` the session keeps only the producer in this case. Submit with `pair.from_partials.program_sha256` and each job's `request`. Use `pair.from_partials` as `approval` below. A separate producer approval also works with a pair checked without an upstream request list.
+
+```js
+import { partialInput } from "./examples/partials.mjs";
+const jsonl = partialInput(approval, jobs, pair);
+const program = pair.consumer.program_sha256;
+```
+
+The third argument lets the example check that `approval` and `pair.from_partials` identify the same producer. Verify the original inputs, units, coverage and disjointness in the host. Per-part uniqueness checks can miss duplicates across parts. Prefer [`--parts`](#one-report-across-files) for checks that must cover all original rows.
+
+Use `run --program-sha256` for each CLI step. With MCP, omitting `from_partials.requests` from the pinned pair retains only the consumer. Top-level `requests` belong to the consumer. Supplying both lists fails.
+
+After the original jobs finish, write `jsonl` unchanged to the consumer input and approve its bytes. If you already checked the pair, you can now call `mica_check` with just the same consumer script, arguments and output setting, `pin: true` and top-level `requests`. Compare the returned `program_sha256` with the saved `program` before submitting with `program` and the new request ID. Stop and check both programs again on any mismatch. Another check or a reconnect clears the previous entry.
+
+**Embedding in Rust.** For local computation use `Program::compile_from_partials` or `Template::compile_from_partials`. To bind and submit synchronous reports repeatedly, [`ReportTemplate`](src/request.rs) borrows the source. Compile once with `ReportTemplate::compile(writer)?` or `compile_for`. Each `template.bind(&args, output)?` returns `(producer, requests, digest)` together. Inspect `producer` and compute request IDs with `requests.for_input` or `for_parts`. Use `ReportTemplate::compile_from_partials(reader, &producer)?` for the consumer. Local `producer.run(input)` uses the format approved at binding. Use `RequestPlan::compile_with_digest` for jobs with a wait.
+
+### Keep the original grouping fields
+
+A reviewer wants usage from the east region to the west queue. Two segments report 14 and 7 units in that direction and 35 and 8 in reverse. Both totals pass the allowed range of 1 to 50. Copying values from `{"queue":"west","region":"east"}` into `key1` and `key2` in enumeration order selects the reverse total of 43. A digest of the reviewed list cannot detect that mistake.
+
+Group each segment by source and destination in that order.
+
+```text
+jsonl.group_by([.region, .queue], .units, .sum, all)
+jsonl.report("quote_wide")
+```
+
+Use the same fields in the consumer. Check the pair with `check --from-partials` and [merge by receipt](#combine-saved-reports-by-receipt).
+
+```text
+jsonl.read("quote_wide", "counted")
+jsonl.group_by([.region, .queue], totals(.sum, .count), .sum, all)
+jsonl.require_range(selected(.sum), 1, 50)
+await llm.analyze("positions")
+```
+
+The final report declares `"group_by":["region","queue"]`. Pass the object above to the [named key helper](#choose-entries-by-named-keys) to select the second entry, totaling 21 units. Property order does not affect selection. For transfers, both scripts can use `[.payer:int, .payee:int]`. Use `BigInt` for wide IDs in Node.
+
+* Keep all original names, positions and types. The paired check rejects swapped columns. A separate `--partials` merge checks the first report even if it has no matches. Later reports must use the same grouping.
+* You can also use positional names for the entire key. Do this when a field conflicts with `sum`, `count` or a position such as `key2` in the first slot. Approve the consumer and requests again after changing names.
+* In [Node](examples/partials.mjs), `partialInput(approval, jobs, pair)` uses the checked consumer fields. Omitting `pair` gives positional names. Longer names cost bytes on every row. When reading forwarded JSONL directly, the script sees only the input columns. The host must verify the source and mapping.
+
+### Combine saved reports by receipt
+
+Prefer [one scan](#one-report-across-files) when the original rows are available. If the jobs already finished in one home, pass their IDs and request IDs. Consider two segments with totals of `9007199254740993` and `-9007199254740992`. Converting those totals to JavaScript `Number` before adding them turns a net charge of 1 into 0 and skips review. `--partials` reads the keys, sums and counts from the saved reports without reopening the source files.
+
+Try the file inventory from the previous example. These commands submit two local jobs in a temporary home and use jq to pick out the IDs from their receipts. In a real handoff, use the [requests approved before submission](#record-request-ids-before-submission).
+
+```sh
+PARTIAL_HOME=$(mktemp -d)
+MICA=./target/release/mica
+"$MICA" --home "$PARTIAL_HOME" init >/dev/null
+head -n 3 examples/files.jsonl >"$PARTIAL_HOME/inputs/a.jsonl"
+tail -n +4 examples/files.jsonl >"$PARTIAL_HOME/inputs/b.jsonl"
+for part in a b; do
+  "$MICA" --home "$PARTIAL_HOME" submit "$part" "$part.jsonl" \
+    --script examples/size-partials.mica --arg min=0 >"$PARTIAL_HOME/$part.json"
+done
+jq -s '{partials:map({id,request})}' "$PARTIAL_HOME/a.json" "$PARTIAL_HOME/b.json" \
+  >"$PARTIAL_HOME/approved.json"
+"$MICA" --home "$PARTIAL_HOME" run --partials "$PARTIAL_HOME/approved.json" --top-only -e '
+jsonl.read("quote_wide","counted")
+jsonl.group_by(.key,totals(.sum,.count),.mean,1)
+jsonl.report("quote_wide")'
+```
+
+The result is `[{"key":"map","count":1,"sum":8192}]`. Each report supplies one counted stream of partial rows. `rows` and `matched` count these rows. `input_bytes` includes the trailer for each segment. Each group’s `count` still measures original observations. Use `submit ID --partials FILE --script SCRIPT` to save the final decision, including a possible wait. Declare `"quote_wide"` on the consumer as well when JavaScript reads its result.
+
+* **Sources.** Use the [paired check](#check-a-partial-report-handoff). List 1 to 100 distinct jobs in approval order as `{"partials":[{"id":"…","request":"…"}]}`. Each must be done without a reply. Grouping, measures, filters and input requirements must agree. Repeating a file with the same name and digest fails, including a shared member of two file lists. Different files may still overlap. The host approves the producer, units, sources and coverage.
+* **Approval.** For MCP, set `const input = {partials: pair.from_partials.requests}`. Pass `{id, input}` in the consumer’s `mica_check` requests with `pin: true`. Include `from_partials: {script: writer, args}` to check every saved rule against the producer at execution. Verify both digests against the original approval. Call `mica_submit` with the same `input`, target `id`, expected `request` and consumer digest. Preflight skips the segment reports. Execution checks each receipt. `show` lists only source IDs in `input.partials`. Keep the approved list for retries. Without an expected request or list digest, an omitted or reordered valid receipt can go undetected.
+* **Coverage.** For [complete source intervals](#check-intervals-across-parts), put `"coverage":{"field":"offset","first":9007199254740989,"last":"9007199254740994"}` alongside `partials`. Obtain both endpoints independently and use `quote_wide`. Only this field’s endpoints may vary by segment. The original rows, including segments with no matches, must cover the interval exactly once. Segments can arrive out of sequence. Once approved, submit them in the approved order.
+* **Digest and Rust.** `--input-sha256` checks compact UTF-8 JSON with `partials` first, each `id` before `request`, then optional `coverage` in `field`, `first`, `last` order, without a final newline. Use `PartialList::new` or `from_json`, `with_coverage`, `sha256` and `RequestPlan::for_partials`. The loader for `Program::run_partials` must verify both IDs, state and source against trusted storage and return the original summary JSON.
+
+### Approve the final merge with its sources
+
+In the [usage records](examples/usage.jsonl), `lint` has the highest net usage strictly above 8, with 9 units. If both segments sum elapsed time, `build` wins with 200. The receipts are valid and the reports agree with each other. On its own, `--partials` cannot tell which column the host wanted. Add `--from-partials` and the original `--from-arg` values to `run` or `submit`. Every segment must match the bound producer’s keys, measure, filters and input requirements, even with zero matches.
+
+Converting billing cycle `9007199254740993` to a JavaScript `Number` selects the adjacent cycle `9007199254740992`. A merge checked against the original cycle catches the wrong batch. If forwarding happens before approval, keep a digest of the original value before sending it and use [`--from-arg cycle@digest=value`](#verify-argument-bytes-before-binding).
+
+When all segments share one producer and binding, approve the final job along with the originals. Reuse the temporary home above. Save the original [request list](#record-request-ids-before-submission) as `$PARTIAL_HOME/parts.json`, with `id`, `input` and `input_sha256` for `a` and `b` in that order. Each job may also use an approved list of files. This example checks the scripts and manifest. Files and segment reports can arrive later. A separate `@report` reference must be available at check time.
+
+```sh
+jq -n --arg a "$(shasum -a 256 "$PARTIAL_HOME/inputs/a.jsonl" | cut -c1-64)" \
+      --arg b "$(shasum -a 256 "$PARTIAL_HOME/inputs/b.jsonl" | cut -c1-64)" \
+  '[{id:"a",input:"a.jsonl",input_sha256:$a},{id:"b",input:"b.jsonl",input_sha256:$b}]' \
+  >"$PARTIAL_HOME/parts.json"
+cat >"$PARTIAL_HOME/top.mica" <<'MICA'
+jsonl.read("quote_wide","counted")
+jsonl.group_by(.key,totals(.sum,.count),.mean,1)
+jsonl.report("quote_wide")
+MICA
+"$MICA" check --pin "$PARTIAL_HOME/top.mica" \
+  --from-partials examples/size-partials.mica --from-arg min=0 \
+  --from-requests "$PARTIAL_HOME/parts.json" --merge-id top \
+  >"$PARTIAL_HOME/pair.json"
+```
+
+Review both plans and the original inputs. Keep both digests and all request IDs. `from_partials.requests` predicts the source receipts. `consumer.requests[0]` binds the target ID, ordered receipts, consumer and optional timeout. Predicted IDs give no proof of completion. After checking that the original jobs finished under those IDs, run the following commands. Expect `map` again with 8,192 bytes.
+
+```sh
+pair="$PARTIAL_HOME/pair.json"
+jq '{partials:.from_partials.requests}' "$pair" >"$PARTIAL_HOME/refs.json"
+"$MICA" --home "$PARTIAL_HOME" submit top --script "$PARTIAL_HOME/top.mica" \
+  --partials "$PARTIAL_HOME/refs.json" \
+  --from-partials examples/size-partials.mica --from-arg min=0 \
+  --from-program-sha256 "$(jq -er .from_partials.program_sha256 "$pair")" \
+  --program-sha256 "$(jq -er .consumer.program_sha256 "$pair")" \
+  --request "$(jq -er '.consumer.requests[0].request' "$pair")"
+```
+
+**In one MCP session** the handoff takes three calls.
+
+1. Pass `{script: reader, pin: true, from_partials: {script: writer, args: ["min=0"], requests: jobs, merge: {id: "top"}}}` to `mica_check`. Review the returned `pair`.
+2. Pass `pair.from_partials.program_sha256` to `mica_batch` and add the corresponding `request` to each entry in `jobs` by `id`. This producer pin accepts only approved source IDs and requests. For an individual job spanning several files, use `mica_submit`. Check the IDs and completion state of every receipt. Stop on any error.
+3. Pass `{...pair.consumer.requests[0], program_sha256: pair.consumer.program_sha256, input: {partials: "checked"}}` to `mica_submit`. An explicit `{partials: pair.from_partials.requests}` works too. Both forms require the original final `request`. Different batches can share the same programs and target ID but yield different requests. If `merge` included `ttl_seconds`, pass the same value on submission. The CLI takes `--ttl-seconds` at both steps.
+
+A session retains only the latest check. With `merge` it keeps both programs and the ordered receipts. The next check clears them even if it fails. After reconnecting, check again and compare both digests and all request IDs with the originals. In Rust, pass the list from the producer’s `RequestPlan::partial_list` to the consumer’s `for_partials`. After `Program::compile_from_partials`, `run_partials` also checks the original producer rule.
+
+When bindings differ across segments, approve each separately and pass the explicit list. With [`coverage`](#check-intervals-across-parts), the producer’s complete interval in a paired check must match the full range or one of its segments.
+
+### Compare by original key after merging
+
+In the [usage records](examples/usage.jsonl), `lint` used 9 units, exactly its budget. Sending only the largest net total to the host for comparison hides `build`, which used 8 against a budget of 7. If saved segments contain every group, merge them first, compare each group to its budget, then rank by excess.
+
+Run the [budget example](#match-a-prior-report-by-full-key) first and keep `budget` in the same shell. Here we split the original rows to stand in for two previously completed reports. In a real handoff use the [preapproved receipt list](#approve-the-final-merge-with-its-sources) and [original budget digest](#verify-argument-bytes-before-binding).
+
+```sh
+MICA=./target/release/mica
+LEDGER=$(mktemp -d)
+"$MICA" --home "$LEDGER" init >/dev/null
+head -n 3 examples/usage.jsonl >"$LEDGER/inputs/a.jsonl"
+tail -n +4 examples/usage.jsonl >"$LEDGER/inputs/b.jsonl"
+cat >"$LEDGER/source.mica" <<'MICA'
+jsonl.group_by(.tool, .units, .sum, all)
+jsonl.report("quote_wide")
+MICA
+for part in a b; do
+  "$MICA" --home "$LEDGER" submit "$part" "$part.jsonl" \
+    --script "$LEDGER/source.mica" >"$LEDGER/$part.json"
+done
+jq -s '{partials:map({id,request})}' "$LEDGER/a.json" "$LEDGER/b.json" >"$LEDGER/refs.json"
+approved=7c9fac2f5028f8ca0215d7c2f45856b9cfba913ecd9b76064b1816a98b3d49a9
+"$MICA" --home "$LEDGER" run --top-only --partials "$LEDGER/refs.json" \
+  --from-partials "$LEDGER/source.mica" --arg "budget@$approved=$budget" -e '
+jsonl.read("quote_wide", "counted")
+jsonl.group_by(.key, totals(.sum, .count), excess(.sum), 1)
+jsonl.above(.sum, per_group($budget))'
+```
+
+Expect `[{"key":"build","count":3,"sum":8,"thresholds":{"sum":7}}]`. The refund contributes to the net sum. The count still covers three original transactions. The full report records the original group field `tool` and sum column `units` in `totals.from_partials`. The reference must match the original names, order, types and full key set. The consumer can use [the original grouping fields](#keep-the-original-grouping-fields) or positional names such as `.key`. A missing reference stops delivery even for a group outside the requested ranking.
+
+* For change in the same metric, use a condition such as `jsonl.above(.mean, same_metric($prior))`. This checks the original row filters and the requested measure, including any `indicator` test. Fractions stay exact. `.prior_count` and `.count` bound the original sample sizes in the two periods. For a separate budget use `per_group($budget)`.
+* Supply a [complete reference report](#match-a-prior-report-by-full-key) inline or [by receipt](#bind-a-saved-reference-by-receipt). Keep every group in each segment. Only the consumer can use a report argument here. A segment’s own sum or count cannot supply an independent reference. Forwarded JSONL cannot establish the original metric.
+* With MCP, pass `from_partials`, `pin: true` and the consumer’s `args` in `mica_check`. Review both plans and the reference digest before [submitting by receipt](#approve-the-final-merge-with-its-sources). In Rust, bind the reference after `ReportTemplate::compile_from_partials`. Use `run_partials` when `Program::requires_partial_receipts()` returns true. For a consumer that waits, predict the request with `RequestPlan::compile_from_partials` and `for_partials`.
+
+### Check intervals across parts
+
+In the [latency log](examples/latency.jsonl), two of three `cart` calls take at least 80 ms. That share stays below 70%. Reporting only the first two would trigger review. Counting the first slow call twice and losing the fast one also triggers review with the correct row count. If the source supplies stable [consecutive IDs](#check-consecutive-ids) for all six rows, check each interval in its producer.
+
+```text
+jsonl.require_range(.offset, $lo, $hi, "complete")
+jsonl.equals(.signature, "cart")
+jsonl.group_by(.signature, indicator(.duration_ms >= 80), .count, all)
+jsonl.report("quote_wide")
+```
+
+For each part, bind `lo` and `hi` and [check both programs](#check-a-partial-report-handoff) with one original job in `from_partials.requests`. Keep the `pair` and the full `job` returned by `submit`. Use the same consumer for every part. Separately approved jobs can still use `{approval, pair, job}`.
+
+```text
+jsonl.read("quote_wide", "counted")
+jsonl.group_by(.key, totals(.sum, .count), .mean, all)
+jsonl.above(.mean, ratio(7, 10))
+```
+
+```js
+import { coveredPartialInput } from "./examples/partials.mjs";
+// Each entry in segments is { pair, job }. Include parts with zero matches.
+const expected = {field: "offset", first: 9007199254740989n, last: 9007199254740994n};
+const jsonl = coveredPartialInput(expected, segments);
+const program = segments[0].pair.consumer.program_sha256;
+```
+
+Obtain both global endpoints independently from the source as `BigInt` values. The example sorts 1 to 100 parts by exact ID, checks their original row counts and requires continuous coverage without overlaps. All rules except the target interval must agree. Send the returned bytes unchanged to `program`. Here `top` is `[]`. IDs must still belong to one source snapshot. To verify original content, also [check the file list](#check-the-whole-file-list).
+
+### Check the whole file list
+
+**Per-file checks can miss a whole refund file.** In the [review example](tests/acceptance.py), `lint` and `test` each incur 9 units. A second file refunds 2 to `lint`, so `test` leads. Omit that file and the alphabetical tie-break picks `lint`. Substitute a different batch that refunds `test` and the file count, row count, byte count, group count and winning total all agree with the original. The wrong tool still wins.
+
+Before handoff the host approves **the ordered names and each file's original bytes**. Keep the SHA-256 of that list separately. The following Python example uses the two files above at the approval step. A receiver must get the expected digest from the host. Computing it from the newly received list would also accept an omission.
+
+```sh
+PARTS_PIN=$(python3 - "$PARTS_HOME" <<'PY'
+from hashlib import sha256
+from pathlib import Path
+import json, sys
+
+home = Path(sys.argv[1])
+files = ["first.jsonl", "next.jsonl"]
+parts = [{"input": name, "input_sha256": sha256((home / "inputs" / name).read_bytes()).hexdigest()}
+         for name in files]
+approved = json.dumps(parts, separators=(",", ":")).encode("ascii")
+(home / "approved.json").write_bytes(approved)
+print(sha256(approved).hexdigest())
+PY
+)
+./target/release/mica --home "$PARTS_HOME" run --parts "$PARTS_HOME/approved.json" \
+    --input-sha256 "$PARTS_PIN" --top-only -e 'jsonl.sum_value(.tool, .units, "build")'
+```
+
+The result is `[{"key":"build","sum":8}]`. Both `run --parts` and `submit --parts` accept the same `--input-sha256`. For `mica_submit` pass the array as `input` and the list digest as the top-level `input_sha256`.
+
+* With a list digest, every entry needs both `input` and `input_sha256`. Mica checks the list before opening data files. Missing entries, replacements, changed digests and reordering all fail. Mica checks each file's actual bytes as it reads. Only then can it deliver results, save a job or replay one.
+* Hash a compact JSON array in list order. Write `input` first in each object, then `input_sha256` as lowercase hexadecimal. Use UTF-8 without extra whitespace or a final newline. The transmitted list may use different formatting, object field order or hex case. Each JSONL file must still match byte for byte.
+* In Rust the approving host can use `PartList::from_json(source, None)?.sha256()?`. The receiver calls `PartList::from_json(received, Some(&expected))?` and passes that same list and its own opener to `program.run_part_list(&list, open, JsonIntegers::Numbers)` or `program.counts_part_list(&list, open)`.
+* Without the list digest, only entries with individual digests are checked. Compare with the source to find omissions that happened before approval. Hosts that retain the original list can use it directly.
+
 ### One script, several files
 
 To return several results at once, use the same JSON list as `batch`. Here two callers want a count of the same file. Continue in the shell above.
@@ -527,7 +2331,110 @@ mica_files run examples/files.mica --manifest "$FILES_HOME/list.json"
 
 Expect `input_scans: 1` and two entries in `items`, each with its own `id`, `input` and `summary`. Mica takes one scan slot, reads each distinct filename in `inputs/` once and returns results in list order. A failed scan produces no output on stdout. IDs belong to this call only. Reusing a stored ID has no effect on that job.
 
-You can start with just a home and its `inputs/` directory. The command creates lock files and checks the total size of the inputs. It reads the limit from an existing format 3 database in read-only mode or uses 256 MiB when no database exists. It never creates a database. Use `batch` for scripts with `await` or when you need to reopen the results later.
+You can start with just a home and its `inputs/` directory. The command creates lock files and checks the total size of the inputs. It reads the limit from an existing format 3, 4 or 5 database in read-only mode or uses 256 MiB when no database exists. It never creates a database. Use `batch` for scripts with `await` or when you need to reopen the results later.
+
+### Separate reports from memory
+
+To compare two runs, keep the winner of each. A JavaScript host that decodes each line with `JSON.parse` first rounds the larger sum down by one. The tie then puts `test` first in both runs. Send the original UTF-8 text as a string. Continue in the same shell with Node.js.
+
+```sh
+node <<'JS' | mica_files run --inputs -e 'jsonl.sum_by(.tool,.units,1)
+jsonl.report("quote_wide")'
+const last = '{"tool":"test","units":9007199254740992}\n{"tool":"z-build","units":9007199254740993}\n'
+const current = '{"tool":"test","units":2}\n{"tool":"z-build","units":1}\n'
+console.log(JSON.stringify([
+  {id: "last", jsonl: last},
+  {id: "current", jsonl: current},
+  {id: "again", jsonl: last}
+]))
+JS
+```
+
+Expect `input_scans: 2`. The three `items` contain `id` and `summary` in request order. Read `summary.top[0]` for each. The winners are `z-build` with `"9007199254740993"`, `test` with `2` and `z-build` again. Use `BigInt(sum)` for exact comparisons. For different rules or arguments see [independent scripts](#check-and-run-independent-scripts).
+
+* Use 1–100 unique IDs of up to 80 ASCII letters, digits, dots, hyphens or underscores, starting with a letter or digit. The entire encoded array on stdin has a 256 KiB limit. Each `jsonl` string is a complete input with its own checks, groups and 8 KiB report limit. Identical bytes share a scan within this call. A failure leaves stdout empty.
+* To check the source, set `input_sha256` on each object from the original bytes, including line endings. To bind IDs and order, pass `--input-sha256` with the independently approved digest of the exact array bytes, including any trailing newline. A digest computed after rounding cannot recover the lost unit. Use `check --pin` or MCP `mica_check` with `pin: true` to approve the rule for `--program-sha256`.
+* Use a synchronous report. The CLI takes one scan slot and may create lock files. It stores no jobs or input files. In Rust use `program.run_inputs(reader, expected.as_ref(), JsonIntegers::QuoteWide)` with `expected: Option<InputSha256>`. For files use `--manifest` for separate results or [`--parts`](#one-report-across-files) for a single ranking.
+
+### Check and run independent scripts
+
+Which tool uses the most units after refunds? Which takes the most time? Mixing up these two valid scripts sends the reviewer to the wrong tool. Check both plans in one call, then run them in one more call.
+
+```sh
+python3 - <<'PY'
+import hashlib, json, pathlib, subprocess, tempfile
+
+approved = {"net": "units", "time": "duration_ms"}
+rules = [dict(id=name, script=f"jsonl.sum_by(.tool,.{column},1)")
+         for name, column in approved.items()]
+
+def call(args, items):
+    wire = json.dumps(items).encode()
+    return json.loads(subprocess.check_output(cmd + args, input=wire))["items"]
+
+with tempfile.TemporaryDirectory() as home:
+    cmd = ["./target/release/mica", "--home", home, "--quote-wide-ints"]
+    pins = call(["check", "--scripts", "--pin"], rules)
+    raw = pathlib.Path("examples/usage.jsonl").read_bytes()
+    jobs = []
+    for rule, pin in zip(rules, pins, strict=True):
+        want = dict(sum_by="tool", value=approved[rule["id"]], limit=1, wait=False)
+        if pin["id"] != rule["id"] or pin["plan"] != want or pin["output_integers"] != "quote_wide":
+            raise ValueError(rule["id"])
+        jobs.append(dict(rule, program_sha256=pin["program_sha256"],
+                         jsonl=raw.decode(), input_sha256=hashlib.sha256(raw).hexdigest()))
+    reports = call(["run", "--scripts"], jobs)
+    if [item["id"] for item in reports] != list(approved):
+        raise ValueError("unexpected report IDs")
+    for item in reports:
+        print(item["id"], item["summary"]["top"][0])
+PY
+```
+
+The two leaders are `lint` with 9 net units and `build` with 200 ms. Use each complete `summary` for its own decision. These two reports read the same bytes independently.
+
+* **Check.** Give `check --scripts` an array of objects with unique `id` and source text in `script`. Each can include `args` (an array of `name=value` strings) and `fields` (the same text as `--fields`). Pass only these fields. Each `items` entry has an `id` and `plan`. Add `--pin` for the same `program_sha256` and `output_integers` as a single [pinned check](#run-the-exact-program-the-host-checked). Check the plan and IDs against the host's intent before approving. Scripts may include selections or waits at check time.
+* **Run.** For synchronous reports, add the original UTF-8 input as a `jsonl` string per entry. Optional `program_sha256` and `input_sha256` check that entry's binding and raw input. To protect the IDs, order and complete set of entries across a handoff, pass `--input-sha256` with the independently approved digest of the entire encoded array. Use the same integer mode for both calls. Preserve large integers as [original text](#passing-large-integers-between-languages) before forwarding.
+* **Reuse.** `scripts_compiled` counts distinct pairs of script text and field declaration within this call. Mica binds arguments separately, checks all bindings and supplied digests before scanning any rows, then runs in order with one scan slot. `input_scans` counts one scan per entry. For a single bound rule use [`--inputs`](#separate-reports-from-memory) to reuse identical inputs. Neither mode creates stored jobs.
+* **Limits.** Use the same IDs and limits as `--inputs` (1–100 entries, 256 KiB for the whole array). Each script is at most 4,096 bytes and each full report at most 8 KiB. No `@report` lookup, file input, `--top-only` or partial results. Any failure leaves stdout empty. Compilation and row errors include the script ID.
+* **Hosts.** Rust exposes `mica_runtime::check_scripts(reader, integers, pin)` and `mica_runtime::run_scripts(reader, expected.as_ref(), integers)` with `expected: Option<InputSha256>`, both returning JSON bytes. In a live MCP session, check each script with `mica_check`. Keep [batch submission](#submit-a-batch) for stored jobs that share one program.
+
+### Reuse a program between requests
+
+A host checking one build at a time can choose the next input after reading the current result. Start one process. Send a complete JSON object on each line, flush the request and read one newline-terminated reply. Close stdin after the last request and check the exit status.
+
+```sh
+printf '%s\n' \
+  '{"id":"initial","jsonl":"{\"extension\":\"js\",\"bytes\":4096}\n"}' \
+  '{"id":"grown","jsonl":"{\"extension\":\"js\",\"bytes\":8192}\n"}' |
+  ./target/release/mica run --session -e 'jsonl.at_least(.bytes,8192)
+jsonl.count_value(.extension,"js")'
+
+python3 examples/report_session.py
+```
+
+The first command returns `initial` with `summary.matched` equal to 0, then `grown` with 1. The [Python host](examples/report_session.py) checks two limits up front and visits the lower one only after the grown build needs review. Expect `["clear", "review", "split"]`. A host that already has a function for this decision can call it directly.
+
+* **Fixed rule.** Supply a script file or `-e`. The CLI compiles the script and binds the command-line arguments once. Use `--program-sha256` to require the [approved program](#run-the-exact-program-the-host-checked). Each request is one [inline input](#separate-reports-from-memory) with `id`, `jsonl` and optional `input_sha256`. It cannot change the rule.
+* **Changing rules.** With `run --scripts --session`, send one [script entry](#check-and-run-independent-scripts) per line, including `script`, the full set of `args` when needed and the original `jsonl`. The process retains the last compiled template for the exact source and field declaration. It checks each binding, `program_sha256` and `input_sha256` when supplied. No request inherits arguments or approval from a prior one. Keep approved digests with the host and send only reviewed rules.
+* **Forwarding or retrying.** An ID can recur after restart. Add `--receipts` to require `input_sha256` on every request and either `--program-sha256` at startup or `program_sha256` on each script. Each success includes both verified digests in lowercase alongside `id` and the result. Errors still carry only `id` and `error`. Before using any result, compare all three identifiers with a copy kept at approval time. In the example, the original and grown inputs each have six rows and 303 bytes. An old reply under the same ID could clear the grown build. The receipt identifies the program and input. It does not authenticate the reply or check edits to the summary. Keep the complete reply together on a trusted channel.
+* **Delivery.** Check the expected `id` and expect `summary` or `error`. If the host explicitly [allows selections](#forward-selected-rows-in-a-session), a successful selection returns `jsonl` instead of `summary`. A rejected rule, changed digest or bad row produces an error for that ID. Independent requests can continue with new IDs. An error never means zero matches. A normal EOF returns status 0 for all successes or 2 for any rejected requests. A malformed envelope, duplicate ID, missing final newline or I/O failure stops the session with status 1. Earlier complete replies stand. Treat missing or incomplete replies as unresolved. For a single all-or-nothing delivery, keep the array form of `--inputs` or `--scripts`.
+* **Scope.** Use 1–100 unique IDs as for `--inputs`. Each encoded line including its newline can be up to 256 KiB. Send the original UTF-8 text before any number conversion. Use [quoted wide integers](#passing-large-integers-between-languages) where needed. Each synchronous report has its own scan and 8 KiB limit. The CLI releases its scan slot before writing and waiting for another line. It saves no jobs. `--input-sha256` for the whole stream, `--top-only`, waits and input lists are unavailable. In Rust reuse a `Program` or bind a `Template` directly. For stored jobs over MCP use `mica_check` and `mica_submit`.
+
+### Forward selected rows in a session
+
+A JavaScript host can forward a build number even if it cannot represent that number exactly. Start `run --session --allow-select` only when the host is authorized to receive individual rows. This also works with `--scripts` when the next request needs a different rule.
+
+```sh
+printf '%s\n' '{"id":"release","jsonl":"{\"build\":9007199254740993,\"status\":\"failed\"}\n"}' |
+  ./target/release/mica run --session --allow-select \
+    -e 'jsonl.select(.build:int,.status:text,"counted")'
+```
+
+Parse the outer reply once. Pass `reply.jsonl` as the next input string without parsing the rows. It keeps the original selection bytes, including the exact build number, the newline after each row and the final `["rows",1]`. Parsing the inner number as a JavaScript `Number` and writing it back would turn a failure of build 9007199254740993 into one for 9007199254740992. To read the fields in JavaScript, use [quoted wide integers](#passing-large-integers-between-languages) instead.
+
+* The default session accepts reports only. For a selection, require `id` and `jsonl`. With `--receipts` check `program_sha256` and `input_sha256` against the approved selection, then verify `output_sha256` over the UTF-8 bytes of `jsonl`. Keep that digest separately to check the next handoff. The [Python host](examples/report_session.py) takes `allow_select=True` at startup and `select=True` per selection. Check the [two plans](#check-two-scripts-that-exchange-rows) before forwarding.
+* A failed or oversized selection returns a per-request error with no rows. The complete encoded reply including the final newline must fit in 256 KiB. Check the next request's size separately. A successful plain selection may return an empty string. Use [counted output](#check-the-final-row-count) to send zero rows to a counted reader. Selections remain local to Rust or the CLI. No rows enter the job store.
 
 ### When to keep a decision
 
@@ -544,9 +2451,147 @@ The [waiting script](examples/review.mica) checks the same condition. The host o
 
 Run `python3 examples/review.py` to check the outcomes. Add `--measure` for the [four rounds](evidence/review.json). Inputs were prepared in advance. No human delay is included. RSS covers child processes only.
 
+### Request a review from a short query
+
+To wait for a reply when one tool accounts for more than half of net usage, add one line to the [share query](#compare-each-group-with-the-overall-total).
+
+```text
+jsonl.sum_by(.tool, .units, 1)
+jsonl.above(share(.sum), ratio(1, 2))
+await llm.analyze()
+```
+
+`await llm.analyze()` takes the current summary. It must be the final statement after grouping and all group filters. It corresponds to `a = await llm.analyze(g)` followed by `return report(run, g, a, "quote_wide")` in the full form. Only the report and recovery data are saved. The integer format stays with the report, so a reader using default settings after a restart keeps large integers exact. With empty lists the job finishes locally unless [the pooled mean changed](#compare-all-eligible-groups). Mica makes no model call.
+
+* **Approval.** If a short query ends with `jsonl.report("quote_wide")`, replace that line with the wait. Rows from `select` cannot cross a wait. Check `wait: true` and `output_integers: "quote_wide"` with `check` or `mica_check`. Changing the spelling requires fresh program and request approvals. `run` and synchronous Rust programs reject waits. Rust hosts can predict requests with `RequestPlan::compile_with_digest`.
+* **Handoff.** Use `submit --receipt-only` or `receipt_only: true` on `mica_submit` to return just `id`, `request`, `state` and `created`. This works with a single file, an ordered file list or saved partials. The full report and all checks are preserved. Use `batch` for independent files. If reviewing immediately, keep the default full response to avoid an extra read.
+* **Recovery.** A receipt records the state at submission or replay. `created: false` means the job already existed. A `done` job may already have an answer. Before assigning any work, use `show ID --request REQUEST` or `mica_show` with your approved ID and request to check the current state, deadline and report. [Reply against the report you reviewed](#check-the-report-behind-a-reply). Resubmitting still checks the input.
+
+### Reply with list positions
+
+Suppose account `9007199254740993` ranks first by usage. The report preserves its exact digits as a string. Converting it to a JavaScript `Number` and back yields `9007199254740992`, the runner-up. Joining `["a,b","c"]` and `["a","b,c"]` with commas produces `a,b,c` for both. When the reviewer picks entries from a report, send just their positions.
+
+```text
+jsonl.sum_by(.account:int, .units, 2)
+await llm.analyze("positions")
+```
+
+* Verify `wait: true`, `reply: "positions"` and `output_integers: "quote_wide"` with `check`. In a named script use `a = await llm.analyze(t, "positions")` followed by `return report(run, t, a)`. The mode must be literal. Rust's `RequestPlan::reply_mode()` returns `Some(ReplyMode::Positions)` here.
+* Use strictly increasing positions starting at 1 in the delivered `summary.top` array. Ties can add a K+1st entry. For [merged rankings](#share-review-slots-across-two-rankings), count each entry once. The `sum_position` and `count_position` fields refer to different rankings. This mode excludes CI scripts and the two-array results of `separate` and `changes`.
+* The CLI and MCP still take a string for `answer`, such as `"[1,3]"`. **[Check the input, deadline, full summary and reply](#check-the-report-behind-a-reply)** with the same required `job:` digest on first commit and retry. `"[]"` explicitly selects nothing and must still meet any [selection bounds](#limit-the-selected-entries). With no qualifying groups the job finishes automatically with `answer` set to `null`. Use `cancel` to cancel.
+
+Let `approved` contain the independently saved `id` and `request` and let `client` be the [local MCP client](examples/replay.py). Once the reviewer chooses the first entry, use the [Python helpers](examples/reuse.py) to submit and retrieve it.
+
+```python
+from reuse import review_job_reply, selected_items
+
+job = client.tool("show", **approved)
+reply = review_job_reply(job, [1])
+# Save reply independently for use after a restart.
+client.tool("resolve", **reply)
+done = client.tool("show", **approved)
+account = selected_items(reply, done)[0]["key"]
+```
+
+In [Node](examples/review.mjs) use `reviewJobReply(approved, job, [1])` and `selectedItems(reply, done)`. In [Rust](src/request.rs) use `ExpectedRequest::review_job_sha256` and `selected_items(&done, &digest)`. Keep the digest you sent to check the entire list and its order on readback. Never replace it with one computed from the newly read job. The host still checks the intended choice, preserves key types and authorizes external actions separately. Keep a direct function if it already selects the original entries reliably.
+
+**Stop older clients and back up the entire home before upgrading.** The first job that waits for positions upgrades the store to format 5 in the same transaction. Older clients will refuse to reopen it. Text jobs and reports with no qualifying groups do not trigger this upgrade. Use a separate home to keep older clients running.
+
+### Choose entries by named keys
+
+Suppose the reviewer already chose account `9007199254740992`, the runner-up in the [previous example](#reply-with-list-positions). Searching for it with JavaScript `Number` also matches the first account, `9007199254740993`. The resulting `[1]` is a valid position and even a matching receipt cannot catch the wrong choice. Keep the original account ID and look it up using the types in the report.
+
+```python
+from reuse import review_by_keys, confirmed_items
+
+job = client.tool("show", **approved)
+reply = review_by_keys(approved, job, [{"account": 9007199254740992}])
+receipt = client.tool("resolve", **reply, confirm_review=True)
+account = confirmed_items(reply, job, receipt)[0]["key"]
+```
+
+The answer is `"[2]"` and the returned account is `"9007199254740992"`. In [Node](examples/review.mjs) use `reviewByKeys(approved, job, [{account: 9007199254740992n}])`. In [Rust](src/request.rs) use `let (answer, digest) = approved.review_by_keys(&job, &[json!({"account": 9007199254740992_i64})])?;`. Pass `answer` and `digest` unchanged to `resolve` as the answer and `--review-sha256`. All three hosts perform a local lookup and send the usual positions and `job:` review.
+
+* **Fields.** Give exactly the grouping fields in the report's `count_by`, `sum_by` or `group_by`, in any order. For `[.team,.tool]`, `{"tool":"b,c","team":"a"}` matches only `["a","b,c"]` even if `["a,b","c"]` also appears. After merging partials, use the final report's field names. You can [keep the original names](#keep-the-original-grouping-fields) or check the [producer's field order](#check-a-partial-report-handoff) before using `key` or `key1`, `key2` and so on.
+* **Types.** Keep text unchanged. Supply signed 64-bit integers for integer keys. Node accepts safe integers and `BigInt`. Construct a wide `BigInt` directly from the original decimal digits. The helpers decode `quote_wide` strings automatically only in integer columns on the report side. They cannot recover a rounded ID.
+* **Whole selection.** The keys form a set. Positions follow list order. Any missing key, duplicate, wrong field or type stops the lookup. An empty selection must still meet the [selection limits](#limit-the-selected-entries). Keep the originals until you [verify confirmation](#confirm-a-reply-without-a-second-read) or read back the completed job. Use positions directly if you already have them.
+
+### Confirm a reply without a second read
+
+Two independent homes can hold the same account list. One reviewer chooses `[1]` and another chooses `[2]`. The job ID, request ID and default success receipt can all match. How can a host receiving a forwarded receipt tell which answer was confirmed?
+
+Use `approved` and `client` from [replying with list positions](#reply-with-list-positions). If you still have the full waiting job, ask `resolve` for the verified digest and skip the final `show`. Keep the original `job` and `reply` independently before submitting.
+
+```python
+from reuse import review_job_reply, confirmed_items
+
+job = client.tool("show", **approved)
+reply = review_job_reply(job, [1])
+receipt = client.tool("resolve", **reply, confirm_review=True)
+account = confirmed_items(reply, job, receipt)[0]["key"]
+```
+
+In [Node](examples/review.mjs) use `confirmedItems(reply, job, receipt)`. In [Rust](src/request.rs) use `approved.confirmed_items(&job, &answer, &digest, &receipt)`. All three helpers match the receipt against the saved reply and recheck the waiting input, deadline, report, positions and limits before returning entries from the original list. Stop on a mismatch. If you only kept the reply, use `show` and `selected_items` as before.
+
+* **Requesting confirmation.** Add `--confirm-review` alongside `--review-sha256` on CLI `resolve` or pass `confirm_review: true` over MCP. This requires `review_sha256`. Success normally returns `id`, `state` and `committed`. Confirmation adds `review_sha256` with lowercase hex digits. Positions still require `job:`. Text replies can request confirmation too. The [digest format](#check-the-report-behind-a-reply) determines what is checked.
+* **Retrying.** The first commit returns `committed: true`. Replaying the same answer returns `committed: false`. Both can confirm the digest checked on that call. You can request confirmation on a retry even if you skipped it earlier. It cannot establish which checks ran on the first submission. Only accept receipts from the intended runtime. Keep the original answer and digest independent of the receipt. Authorize and deduplicate external actions separately.
+
+### Limit the selected entries
+
+Give a reviewer 12 KiB of cache space and let them choose file types from the [build inventory](examples/files-grown.jsonl). [`top(.sum)`](#check-totals-for-the-final-list) checks the entire shortlist. To constrain the entries the reviewer actually picks, use `selected(.sum)`.
+
+```text
+jsonl.sum_by(.extension, .bytes, all)
+jsonl.require_range(selected(.sum), 0, 12288)
+await llm.analyze("positions")
+```
+
+[Positions](#reply-with-list-positions) `[1,2]` pick `js` and `map`, totaling 18,432 bytes. `resolve` refuses that reply. An unexpired job keeps waiting. Review `[1,3]` against the original report instead. The `js` and `css` files total 12,224 bytes and fit. With refunds, a subset can even cost more than the net total of all candidates. You can check both.
+
+To cap a rollout at 10% of all current traffic, exclude sites that would exceed the cap individually, then apply the same cap to the reviewer's choice.
+
+```text
+jsonl.sum_by(.site, .bytes, all)
+jsonl.at_most(share(.sum), ratio(1, 10))
+jsonl.require_range(share(selected(.sum)), 0, ratio(1, 10))
+await llm.analyze("positions")
+```
+
+Four sites have 450359962737050, 450359962737049, 1 and 8106479329266889 bytes. The last site drops out but still contributes to the denominator of 9007199254740989. The first two total 900719925474099. Floating-point division can yield 0.1. The exact upper bound is 900719925474098, so `[1,2]` exceeds it and `[1,3]` fits.
+
+* **Declare the checks** after all group filters and before `await llm.analyze("positions")`. Use `selected(.sum)`, `selected(.count)`, `share(...)` of either, or the [combined mean](#check-the-combined-mean). Count adds the entries' `count` values. Two selected groups with three calls each contribute six calls. [Shares](#compare-each-group-with-the-overall-total) use totals before group filtering. Both endpoints are inclusive and accept parameters.
+* **Approve and resume.** Verify `reply: "bounded_positions"` and `require_selected` with `check`. Rust hosts can inspect `RequestPlan::reply_mode()` for `ReplyMode::BoundedPositions` and read `selected_ranges()`. Read `summary.require_selected`. With shares, `summary.selected_limits` also gives the effective integer intervals for sums and counts. A mean keeps its original bounds because its denominator depends on the reply. Both require a [`job:` review](#check-the-report-behind-a-reply). Retry unchanged. Recompute the review digest if the selection changes. For an independent JavaScript check, convert **each** amount to `BigInt` before adding.
+* **When to stop.** No qualifying groups means automatic completion with a `null` answer. With candidates, submission fails if an integer interval is empty or lies entirely outside the range of available counts, positive amounts or refunds. Mica does not search every combination. It checks the actual choice at reply time. An explicit `[]` contributes zero sum and count. It must satisfy all bounds and cannot meet a mean check.
+
+### Check the combined mean
+
+Suppose the files selected for a cache must average at most 3,000 bytes. In the [file list](examples/files-grown.jsonl), entry 2 has two JS files totaling 10,240 bytes. Entry 4 has one 380-byte SVG file. Averaging the two group means gives 2,750 and would approve the selection. Across the three files, 10,620 ÷ 3 = 3,540, which exceeds the limit.
+
+```text
+jsonl.group_by(.extension, .bytes, .count, all)
+jsonl.require_range(selected(.mean), 0, 3000)
+await llm.analyze("positions")
+```
+
+Replying `[2,4]` leaves the job waiting. With `[1,4]` the CSS and SVG files total 2,364 bytes, averaging 788 bytes per file. The host can submit the new selection after reviewing it.
+
+Failure rates also depend on the original denominators. Take three routes with `(failed, calls)` totals of `a (10000000, 1000000051)`, `b (10000001, 1000000050)` and `c (0, 1)`. The full list meets the cap. For the first two routes alone, `20000001/2000000101` exceeds the cap by one unit in the cross products. JavaScript `Number` division gives the same value for both rates.
+
+```text
+jsonl.require_range(.failed, 0, .calls)
+jsonl.group_by(.route, totals(.failed, .calls), .count, all)
+jsonl.require_range(top(.mean), 0, ratio(20000000, 2000000001))
+jsonl.require_range(selected(.mean), 0, ratio(20000000, 2000000001))
+await llm.analyze("positions")
+```
+
+* **Calculation.** `top(.mean)` checks the final list before delivery or waiting. It works with synchronous reports too. `selected(.mean)` applies only to position replies. Both divide the combined `sum` by the combined `count` and compare by integer cross multiplication. Use `group_by` with observation counts, including `indicator` or `totals`. `count_if` changes the denominator and cannot supply a mean. Use `merged` to count each key once across two rankings. A mean cannot be wrapped in `share`.
+* **Limits.** Both endpoints are inclusive. Use signed 64-bit integers or `ratio` with a signed 64-bit numerator and a denominator from 1 to 4,294,967,295. Both accept parameters. For `indicator` stay within 0 to 1. An empty list fails `top(.mean)`. With selection checks alone, no candidates means automatic completion. If all candidates fall below the minimum or all exceed the maximum, submission fails before waiting. An explicit `[]` has no mean. Use `cancel` to decline.
+* **Approval.** Check `mean` in `require_top` or `require_selected`. Exhaustive Rust matches on `TopRange` must handle `TopRange::Mean`. A full report with a list mean includes `top_sum` and `top_count`. The sum can exceed signed 64-bit range and wide integers travel as decimal strings. An additional check on `top(.sum)` or its share still requires a signed 64-bit sum.
+
 ### Pick up a reply after a restart
 
-For a stored job, replace the final line with these two to hand the summary to the caller. A zero count finishes locally. The caller chooses whether to consult a person, a rule or a model.
+In the full form with named variables, replace the final `return` with these two lines to hand the summary to the caller. An empty ranking skips review unless [the pooled mean changed](#compare-all-eligible-groups). The caller chooses whether to consult a person, a rule or a model.
 
 ```text
 reply = await llm.analyze(counts)
@@ -580,6 +2625,47 @@ See [100 independent reports](#100-independent-reports) to check that each reply
 **What if the process exits unexpectedly?** A separate v0.3.1 [storage trial](scripts/storage_trial.py) tested a failed database write and an abrupt exit. The [recorded run](evidence/storage.json) recovered the 37 committed answers, retried the remaining 63 and verified every answer. The quickstart runs only the clean restart.
 
 The guarantee covers committed answers in one local database. Your caller still owns model requests, retries, billing and any side effects outside Mica.
+
+### Check the report behind a reply
+
+A host receives the right billing report. Converting `"9007199254740993"` to a JavaScript `Number` and back to text routes the review to the adjacent account. The job and request IDs still match. Two builds can even have identical file rankings. Checking `top` alone misses a change to the build ID in a filter.
+
+Have the reviewer compute `review_sha256` from the report used for the decision and send it with the reply. This example uses Node and the [host helper](examples/review.mjs). Each CLI call starts a fresh process.
+
+```sh
+REVIEW_HOME=$(mktemp -d)
+./target/release/mica --home "$REVIEW_HOME" init >/dev/null
+cat >"$REVIEW_HOME/inputs/charges.jsonl" <<'DATA'
+{"account":9007199254740992,"units":7}
+{"account":9007199254740993,"units":8}
+DATA
+cat >"$REVIEW_HOME/review.mica" <<'MICA'
+jsonl.sum_by(.account:int, .units, 1)
+await llm.analyze()
+MICA
+node --input-type=module - "$REVIEW_HOME" <<'JS'
+import {execFileSync} from "node:child_process";
+import {reviewJobReply} from "./examples/review.mjs";
+const home = process.argv[2];
+const mica = (...args) => JSON.parse(execFileSync("./target/release/mica", ["--home", home, ...args]));
+const ticket = mica("submit", "bill", "charges.jsonl", "--script", home + "/review.mica", "--receipt-only");
+const job = mica("show", ticket.id, "--request", ticket.request);
+const [item] = job.summary.top;
+const reply = reviewJobReply(ticket, job, "Review account " + item.key);
+const args = ["resolve", reply.id, reply.request, reply.answer, "--review-sha256", reply.review_sha256];
+console.log(reply.answer, mica(...args).committed, mica(...args).committed);
+JS
+```
+
+Expect `Review account 9007199254740993 true false`. The first call commits. The second confirms the same reply was already saved. Insert `item.key = String(Number(item.key));` before building `reply` and the check fails, leaving the job waiting. Stop dispatch and check the original. Keep the exact reply and digest together for retries.
+
+A job merging [numbered segments](#check-intervals-across-parts) can supply the last offset for the next read. If `job.input.coverage.last` is `"9007199254740995"`, compute `BigInt(job.input.coverage.last) + 1n` to resume at `9007199254740996`. A relay that converts the offset to `Number` and back to text causes the host to resume at `9007199254740997`, skipping one record. The full summary survives unchanged. Use `reviewJobReply` to catch the altered input before committing.
+
+* **Reviewer.** Match `id` and `request` against the independently approved receipt. For MCP pass the result of `reviewJobReply` to `mica_resolve`. In Rust use [`ExpectedRequest::review_job_sha256`](src/request.rs). Read older jobs containing wide integers with `--quote-wide-ints` or an exact integer parser.
+* **Include the source.** Compute SHA-256 over `[id,request,input,expires_at_ms,summary,answer]`. Send `job:` followed by the 64 hex digits. Use the public `input` from that waiting job, which can be a filename, an ordered file list or an object with partial job IDs. Substituting the original submission manifest can change the digest. Use `null` for a missing deadline.
+* **Summary alone for text replies.** The original `reviewReply` and `ExpectedRequest::review_sha256` use `[id,request,summary,answer]` and send 64 hex digits. They leave the reviewed source and deadline unchecked.
+* **Both formats.** Use compact UTF-8 JSON. Sort object keys recursively in ascending order. Preserve array order, use [`quote_wide`](#passing-large-integers-between-languages) and retain non-ASCII characters. Omit the trailing newline. Whitespace and line breaks inside the answer count. For stdin use `printf '%s' "$answer"`.
+* **Scope.** `--review-sha256` is optional for text. [List positions](#reply-with-list-positions) require a `job:` digest. Mica checks any supplied digest on first commit and retry. Compute it on the copy actually reviewed and resend it unchanged. This cannot catch incorrect arithmetic or a wrong choice made from an intact job. Authorize and deduplicate external work separately.
 
 ## Triage your first run
 
@@ -766,7 +2852,7 @@ return report(run, evidence, decision)
 
 1. **Check the program.** The [planner](src/plan.rs) checks each value before scanning. A stream can be consumed once. Only a summary can cross `await`.
 2. **Reduce the input.** The [scanner](src/stream.rs) keeps counts and elapsed time per matching signature. `ci.top` orders by count, `ci.by_time` by total duration, `ci.by_max_time` by the longest single run `ci.by_failure_rate` by failures per attempt and `ci.failure_streaks` by current streak length. Each of these five rankings takes a limit from 1 to 20. `ci.leaders` selects the count and total duration winners from the same groups. Ties use ascending signature order.
-3. **Persist the wait.** [SQLite](src/store.rs) records the ID, filename, request key, summary, state and optional deadline. A waiting job holds no scan slot, open input or running interpreter. Zero matches skip the wait.
+3. **Persist the wait.** [SQLite](src/store.rs) records the ID, filename, request key, summary, state and optional deadline. A waiting job holds no scan slot, open input or running interpreter. The job skips the wait if no group qualifies and no [overall change](#compare-all-eligible-groups) needs review.
 4. **Accept the reply.** Your application reads the summary and chooses a human, a model or a rule to answer. Mica validates the request and commits the answer in a transaction. `llm.analyze` marks this handoff. Mica makes no outbound model calls.
 
 For counts and timings, `ci.at_least_ms(stream, n)` accepts an integer from 1 to 4,294,967,295. It checks duration alone, including any qualifying passed or skipped rows. Combine it with `ci.failed` in either order to limit the result to failures. Each filter may appear once. `rows` and `input_bytes` cover the whole file. Only matching rows contribute to groups. Failure rates and current streaks both require the original unfiltered stream.
@@ -794,13 +2880,14 @@ Try this instruction with the sample data.
 
 | Tool | Arguments | When to use it |
 | --- | --- | --- |
-| `mica_submit` | `id`, `input`, optional `script` and `ttl_seconds` | Scan a file. Pass script **source** over MCP. |
+| `mica_check` | `script`, optional `fields`, `args`, `from_select`, [`from_partials`](#check-a-partial-report-handoff), [`pin`](#run-the-exact-program-the-host-checked), [`requests`](#record-request-ids-before-submission) | Check a report, selection or [pair of scripts](#check-two-scripts-that-exchange-rows) without creating a job. Only `@report` reads a saved reference. |
+| `mica_submit` | `id`, `input`, optional `script`, `ttl_seconds`, `args`, `input_sha256`, [`program_sha256`](#run-the-exact-program-the-host-checked), [`request`](#record-request-ids-before-submission), [`receipt_only`](#request-a-review-from-a-short-query) | Scan one file or [an ordered list](#one-report-across-files) and optionally [check the approved input](#check-the-input-approved-by-the-host). Pass script **source** over MCP. |
 | `mica_pending` | Optional `after`, `limit`, `details` | List waiting requests or fetch their saved summaries in ID order. |
-| `mica_show` | `id` | Retrieve the summary, request, answer and deadline. |
-| `mica_resolve` | `id`, `request`, `answer` | Commit a decision or retry the identical answer. |
+| `mica_show` | `id`, optional `request` | Retrieve the summary, request, answer and deadline. |
+| `mica_resolve` | `id`, `request`, `answer`, [`review_sha256`](#check-the-report-behind-a-reply) required for [positions](#reply-with-list-positions), optional for text, [`confirm_review`](#confirm-a-reply-without-a-second-read) optional with a digest | Commit a decision or retry the identical answer. |
 | `mica_cancel` | `id`, `request` | Cancel a waiting job. |
 | `mica_status` | None | Read state counts, retained summary and answer sizes, and storage use. |
-| `mica_batch` | `jobs`, optional `script`, `ttl_seconds`, `workers` | Submit up to 100 jobs and check the receipt for each one. |
+| `mica_batch` | `jobs`, optional `script`, `ttl_seconds`, `workers`, `args`, [`program_sha256`](#run-the-exact-program-the-host-checked) | Submit up to 100 jobs with optional `input_sha256` and `request` on each. Check every receipt. |
 
 ### Submit a batch
 
@@ -851,7 +2938,7 @@ Use fresh job IDs in `jobs`. [REVIEW](examples/equality.py) adds a wait to the s
 ```python
 import json
 from equality import REVIEW
-from reuse import describe, reviews
+from reuse import describe, review_job_reply, reviews
 from selection import waiting
 
 def analyze(data):
@@ -862,8 +2949,10 @@ if batch["errors"]:
     raise ValueError(batch["items"])
 receipts = batch["items"]
 for row, text in reviews(waiting(client.tool, receipts), analyze):
-    client.tool("resolve", id=row["id"], request=row["request"], answer=text)
+    client.tool("resolve", **review_job_reply(row, text))
 ```
+
+Batch receipts follow manifest order. `waiting` yields in job ID order. Use each row’s `input` directly. Pairing rows with filenames by position can swap the targets. [`review_job_reply`](examples/reuse.py) [includes the source](#check-the-report-behind-a-reply) in each reply check.
 
 Use this only when the bytes fully determine the result and reuse is allowed across those jobs. If the filename, instructions or policy change the analysis, include that context in the calculation and its key or process each job separately. The example keeps up to 100 entries per pass. Mica stores each reply separately.
 
@@ -1359,6 +3448,18 @@ To reproduce, use this version of the driver and point `MICA_BIN` at the release
 sh scripts/verify.sh source
 ```
 
+The daily suite loads the [walkthrough](tests/readme.py) once. Each `--next` starts a new unittest group with its own result and timing. A failure stops later groups. During the walkthrough the host runs up to two independent local checks at a time and compares results in question order. Independent checker processes each have their own temporary directory. Python compares 30 pairs of plans byte for byte. Mica checks numbering, unique task IDs and script bytes saved per family. Independent Python answers cover 91 inputs. Byte differences do not predict model cost.
+
+The [plan comparisons](tests/readme.py) use `check --scripts`. The [fixed alternatives](examples/contrasts.py), short queries, paired answers and limit checks use [`run --scripts`](#check-and-run-independent-scripts). Grading a submitted answer still runs each input separately. With Python 3.12 or later, set `MICA_TEST_DURATIONS=1` on the daily command to have `unittest` print individual times within each group.
+
+The [full](examples/question.py) and [short](examples/brief.py) handout commands use their own argument parsers in the resident interpreter. The walkthrough checks every byte for all 40 invocations, then runs one separate CLI process for each distinct option combination. `MICA_TEST_SERIAL=1` repeats all 40 as independent commands.
+
+The first two [acceptance](tests/acceptance.py) lists run alongside the two [deadline checks](tests/scheduling.py) in three processes. The expiry test still waits for the real deadline. Each acceptance interpreter runs `init` once and copies the empty database bytes into a fresh temporary home for each subsequent case. No test shares a live database. The host prints results in list order and waits for all three processes to finish their checks before running the last list, which includes tests with their own workers. Any failed list fails the check. Set `MICA_TEST_SERIAL=1` on the daily command to run all four lists in sequence with a separate `init` per case. Timings can overlap. Measure the entire command to compare elapsed time.
+
+The missing-field check uses [a short session](#reuse-a-program-between-requests) and verifies the command exit and diagnostic independently for one example per field role. `MICA_TEST_SERIAL=1` also checks every such diagnostic against a standalone invocation.
+
+The integer tests compare exact selected bytes in two sessions, one per integer mode. They also keep a standalone check for each form. When Node.js is available, the final acceptance list imports the [JavaScript assertions](tests/handoff.mjs) once. Each call names a fixed function and passes fresh JSON data over stdio. `MICA_TEST_SERIAL=1` repeats all 32 selections through standalone commands and uses a fresh Node.js process per JavaScript call.
+
 **Extended checks require a separate decision.** These include local Unix sockets, abrupt exits of test processes, file size limits, database allocation failure, competing clients and benchmarks. Review the suite first and use an isolated, authorized environment. The daily command never runs these checks. Directly running a Python test file can select its entire suite.
 
 For extended measurement reports, the local runner takes `--extended source NEW_REPORT_DIR`. The [strict Linux runner](scripts/cloud.sh) takes `--extended NEW_REPORT_DIR source`. Both require the explicit flag before a report directory. The Linux runner requires Unix socket support, records the host and checksums, and [checks the measurements](scripts/summarize.py) against the executable. A daily pass provides no evidence for these trials.
@@ -1382,7 +3483,7 @@ mica_demo status
 
 **One scan per filename.** A batch runs one script. Jobs naming the same file share its scan result for that batch only. Different names get separate scans even when the bytes match. Each job keeps its own request, deadline, saved summary and decision. Receipts follow manifest order. A later batch reads the files again.
 
-Each new job commits independently. If some fail, `batch` exits with code `2` and reports per-item errors. Fix the failures and retry the manifest. Unchanged successes return `created: false`. A second submission with the same ID must preserve the input filename, file contents, script source and TTL. Use a fresh ID when any of them changes.
+Each new job commits independently. If some fail, `batch` exits with code `2` and reports per-item errors. Fix the failures and retry the manifest. Unchanged successes return `created: false`. A second submission with the same ID must preserve the input filename, file contents, script source, arguments and TTL. Argument order can change. Names and values must match exactly. Changing `k=1` to `k=01` needs a fresh ID even when the result is identical.
 
 Up to four [scan slots](src/slots.rs) are shared across processes using the same home. `worker_limit` reports the initial grant, which can be partial. Unused slots are released before scanning. `scan_workers` counts the threads started and `input_scans` counts attempted scans, including failures. If all slots are busy, the default wait is five seconds. Use the global option `--slot-wait-ms 0` to fail immediately or set up to 60,000 ms. Waiting jobs consume no slots. Other homes, client processes and model requests have separate resource needs.
 
@@ -1390,7 +3491,7 @@ Up to four [scan slots](src/slots.rs) are shared across processes using the same
 
 | State | What you can do |
 | --- | --- |
-| `waiting` | Use `show ID` to read evidence. Call `resolve ID REQUEST [ANSWER]` or `cancel ID REQUEST`. Omit the answer to read stdin. |
+| `waiting` | Use `show ID` to read evidence. Call `resolve ID REQUEST [ANSWER]` or `cancel ID REQUEST`. Omit the answer to read stdin. You can [check the report behind a reply](#check-the-report-behind-a-reply). |
 | `done` | Read the result. Repeating a previously committed answer byte for byte returns `committed: false`. |
 | `cancelled` | Read the evidence or repeat the cancellation. Late answers are rejected. |
 | `expired` | Inspect the evidence. A new attempt requires a fresh ID. |
@@ -1410,6 +3511,9 @@ Use one private local directory per trusted operator. The CLI defaults to `.mica
 | Scan | 30 seconds checked between reads. A blocked OS read can take longer. |
 | Program / summary / answer | 4 KiB / 8 KiB / 4 KiB |
 | `run --manifest` | 1–100 unique IDs, a 256 KiB list and one scan slot. Scan limits apply per file. |
+| `run --inputs` | 1–100 unique IDs, 256 KiB including the JSONL strings and one scan slot. Scan limits apply per input. |
+| `run --session` | 1–100 unique IDs, 256 KiB per request line including the newline. One scan slot per request. |
+| `check --scripts`, `run --scripts` | 1–100 unique IDs, 256 KiB for the whole array. One scan slot for `run`, a separate summary budget per entry. |
 | Stored batch | CLI accepts 1–1,000 jobs in a 256 KiB manifest. MCP accepts 1–100 per frame. Both allow 1–4 scan workers. |
 | Home | 10,000 job records, up to 8,192 main database pages. Input budget defaults to 256 MiB per home. |
 | MCP | 64 KiB per incoming frame. `serve` uses stdio. `daemon` handles up to four sessions on `mica.sock` in the configured home. |
@@ -1447,7 +3551,7 @@ To preview reclamation, run `mica_demo prune-input ci.jsonl` after every job usi
 
 [Inspect the storage code](src/storage.rs) · [Run the failure tests](tests/storage.py) · [Replay a full database](scripts/storage_trial.py)
 
-**Upgrading from v0.1.0 or v0.2.0.** Stop all clients and back up the entire home. Opening a legacy database with a stored job command in v0.23.0 migrates it to format 3. Restoring the backup is required to return to an earlier database format. Versions from v0.3.0 through v0.23.0 share format 3. Old summaries keep their original fields. A new ranking requires a fresh job ID and access to the input. Older records lack an input digest, so those records alone cannot authorize file removal. See the [v0.2.0 to v0.3.1 upgrade check](evidence/upgrade-03.json) and [test driver](scripts/check_upgrade.py). To archive completed work, verify a full backup and start a new home.
+**Upgrading from v0.1.0 or v0.2.0.** Stop all clients and back up the entire home. Opening a legacy database with a stored job command in v0.23.0 migrates it to format 3. Restoring the backup is required to return to an earlier database format. Published versions from v0.3.0 through v0.23.0 share format 3. This development build requires at least format 4 for [multi-file jobs](#one-report-across-files) and format 5 for [jobs waiting for positions](#reply-with-list-positions). Old summaries keep their original fields. A new ranking requires a fresh job ID and access to the input. Older records lack an input digest, so those records alone cannot authorize file removal. See the [v0.2.0 to v0.3.1 upgrade check](evidence/upgrade-03.json) and [test driver](scripts/check_upgrade.py). To archive completed work, verify a full backup and start a new home.
 
 ## Roadmap
 

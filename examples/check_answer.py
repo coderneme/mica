@@ -6,7 +6,7 @@ import subprocess
 import sys
 import tempfile
 
-from contrasts import alternative, extend
+from contrasts import alternative, extend, run_fixed
 from peak_batch import BIN
 from tasks import answer, task_inputs
 
@@ -71,8 +71,8 @@ class InvalidAnswer(ValueError):
     """Only this failure counts against the submitted script."""
 
 
-def invoke(path, action, data=b""):
-    result = subprocess.run([BIN, "--home", path.parent, action, path],
+def invoke(path, action, data=b"", *, options=()):
+    result = subprocess.run([BIN, "--home", path.parent, action, path, *options],
                             input=data, capture_output=True)
     if result.returncode == 1:
         message = json.loads(result.stderr)["error"]
@@ -91,7 +91,22 @@ def invoke(path, action, data=b""):
     return payload
 
 
-def check(folder, task, source, script, *, vary=False, verify=False):
+def fixed_reports(path, variants):
+    """Only for checked-in programs and their independent UTF-8 fixtures."""
+    from hashlib import sha256
+
+    jobs = [dict(id=name, jsonl=data.decode("utf-8"), input_sha256=sha256(data).hexdigest())
+            for name, data in variants]
+    raw = json.dumps(jobs, ensure_ascii=False, separators=(",", ":")).encode()
+    report = invoke(path, "run", raw, options=("--inputs",))
+    names = [name for name, _ in variants]
+    if (len(set(names)) != len(names) or [r["id"] for r in report["items"]] != names
+            or report["input_scans"] != len({data for _, data in variants})):
+        raise RuntimeError("unexpected fixed input coverage or order")
+    return {r["id"]: r["summary"] for r in report["items"]}
+
+
+def check(folder, task, source, script, *, vary=False, verify=False, fixed=False):
     path = folder / "local.mica"
     path.write_text(script, encoding="utf-8")
     plan = invoke(path, "check")
@@ -101,11 +116,34 @@ def check(folder, task, source, script, *, vary=False, verify=False):
     if plan["wait"]:
         raise InvalidAnswer("run cannot wait for a reply. Use submit for scripts with await")
     original = source.read_bytes()
-    report = dict(task=task, input=source.name, first_top_difference=None, differences={})
     inputs = evaluation_samples if verify else varied_samples if vary else samples
-    for name, data in inputs(task, original):
+    variants = inputs(task, original)
+    if fixed:
+        variants = list(variants)
+        reports = fixed_reports(path, variants)
+    return differences(task, source, original, (
+        (name, data, reports[name] if fixed else invoke(path, "run", data)) for name, data in variants))
+
+
+def fixed_answers(folder, cases):
+    """Compare complete sets of local examples. Any checker error stops the whole set."""
+    work, jobs = [], []
+    for task, source, code, variants in cases:
+        variants = list(variants)
+        work.append((task, source, variants))
+        jobs.extend((f"{task}.{name}", code, data) for name, data in variants)
+    results = run_fixed(folder, jobs)
+    reports = {}
+    for task, source, variants in work:
+        rows = ((name, data, results[f"{task}.{name}"]) for name, data in variants)
+        reports[task] = differences(task, source, dict(variants)["original"], rows)
+    return reports
+
+
+def differences(task, source, original, results):
+    report = dict(task=task, input=source.name, first_top_difference=None, differences={})
+    for name, data, actual in results:
         expected = answer(task, data)
-        actual = invoke(path, "run", data)
         if not isinstance(actual["top"], list):
             raise RuntimeError("expected a ranked list from Mica")
         diff = {
@@ -132,13 +170,26 @@ def grade(folder, task, source, script):
     return "wrong" if report["first_top_difference"] else "pass"
 
 
+def fixed_cases(folder, cases, verify):
+    """Run independent public fixtures in order, each with a private local.mica."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    def one(case):
+        with tempfile.TemporaryDirectory(dir=folder) as private:
+            return verify(Path(private), case)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        return list(pool.map(one, cases))
+
+
 def pairs(folder, inputs):
+    work = [(task, path, alternative(task)[1], samples(task, path.read_bytes()))
+            for task, path in inputs.items()]
     first = {name: [] for name in ("original", "extended", "boundary", "none")}
     examples = {}
     runs = 0
-    for task, source in inputs.items():
-        _, other = alternative(task)
-        report = check(folder, task, source, other)
+    for report in fixed_answers(folder, work).values():
+        task = report["task"]
         runs += len(report["differences"])
         name = report["first_top_difference"]
         first[name or "none"].append(task)

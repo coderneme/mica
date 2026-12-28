@@ -32,15 +32,18 @@ def body(question, data):
     return f"{question}\n\nInput (JSONL)\n".encode() + data
 
 
-if __name__ == "__main__":
+def handout(argv=None):
     _, questions = load_questions()
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--tool", choices=TOOLS, default="mica")
     mode.add_argument("--follow-up", action="store_true", help="reuse previous tool instructions and result format")
     parser.add_argument("task", choices=questions)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     prompt, path = questions[args.task]
-    if not args.follow_up:
-        sys.stdout.buffer.write(header(TOOLS[args.tool]))
-    sys.stdout.buffer.write(body(prompt, path.read_bytes()))
+    prefix = b"" if args.follow_up else header(TOOLS[args.tool])
+    return prefix + body(prompt, path.read_bytes())
+
+
+if __name__ == "__main__":
+    sys.stdout.buffer.write(handout())

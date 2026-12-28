@@ -1,0 +1,512 @@
+//! Bind a small complete summary as data. The host approves its source
+//! and period. Mica checks the shape, typed keys and required measures.
+//! same_metric also checks the bound row filters and the summand.
+use super::*;
+use crate::{integers::WideField, stream::reference_key, ExpectedRequest, InputSha256};
+use serde::{
+    de::{value::MapAccessDeserializer, DeserializeSeed, MapAccess, Visitor},
+    Deserializer,
+};
+use serde_json::{value::RawValue, Value};
+use std::collections::BTreeMap;
+
+/// Identity of the exact summary bytes and size of the checked key set.
+/// Only the selected thresholds travel with individual ranked groups.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct GroupReference {
+    pub sha256: InputSha256,
+    pub groups: usize,
+    /// This measure also checks the row selection and any sum column.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub same_metric: bool,
+    /// If present, the host resolved this exact job and request from its store.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<Box<ExpectedRequest>>,
+    #[serde(skip)]
+    values: Arc<BTreeMap<String, MeasuresByKey>>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct MeasuresByKey {
+    count: Option<NonZeroU32>,
+    sum: Option<i64>,
+}
+
+impl MeasuresByKey {
+    pub(crate) fn count(&self) -> Option<u32> {
+        self.count.map(NonZeroU32::get)
+    }
+
+    pub(crate) fn bound(&self, measure: GroupField) -> Option<MeanBound> {
+        Some(match measure {
+            GroupField::Count => MeanBound::Integer(self.count?.get().into()),
+            GroupField::Sum => MeanBound::Integer(self.sum?),
+            GroupField::Mean => MeanBound::Ratio {
+                numerator: self.sum?,
+                denominator: self.count?,
+            },
+        })
+    }
+}
+
+impl GroupReference {
+    pub(crate) fn get(&self, key: &str) -> Option<&MeasuresByKey> {
+        self.values.get(key)
+    }
+}
+
+// Deserialize fixed fields directly, so duplicate key, sum, count or
+// grouping declarations cannot silently take their last value.
+fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
+fn sum<'de, D: Deserializer<'de>>(d: D) -> Result<Option<i64>, D::Error> {
+    WideField("sum").deserialize(d).map(Some)
+}
+
+// Serde also accepts positional arrays for structs. In a forwarded report
+// [key, sum, count] can look just like [key, count, sum], even after checking
+// the total count. Keep the original map so duplicate fields stay visible.
+pub(crate) struct Named<T>(pub(crate) T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Named<T> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Fields<T>(std::marker::PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for Fields<T> {
+            type Value = Named<T>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("an object with named report fields")
+            }
+
+            fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<Self::Value, M::Error> {
+                T::deserialize(MapAccessDeserializer::new(map)).map(Named)
+            }
+        }
+        d.deserialize_map(Fields(std::marker::PhantomData))
+    }
+}
+
+fn named<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<T, D::Error> {
+    Named::deserialize(d).map(|v| v.0)
+}
+
+// Read a predicate as typed fields as well. Going through a JSON object
+// would silently discard an earlier duplicate field or comparison value.
+fn integer_condition<'de, D: Deserializer<'de>>(d: D) -> Result<Condition<i64>, D::Error> {
+    let Condition { field, value }: Condition<Value> = named(d)?;
+    let value = WideField("value")
+        .deserialize(value)
+        .map_err(serde::de::Error::custom)?;
+    Ok(Condition { field, value })
+}
+
+#[derive(Deserialize)]
+struct IntegerCondition(#[serde(deserialize_with = "integer_condition")] Condition<i64>);
+
+// A row filter can explain rows != matched only if it is a nonempty,
+// typed condition from the report format. per_group allows a different
+// selection. same_metric additionally compares every bound operand.
+fn check_filter<T: serde::de::DeserializeOwned, U: PartialEq>(
+    name: &str,
+    raw: Option<&RawValue>,
+    expected: Option<&[U]>,
+    decode: fn(T) -> U,
+    valid: fn(&U) -> bool,
+) -> Result<()> {
+    let mismatch = || match expected {
+        Some(_) => format!("same_metric requires matching {name} row filters"),
+        None => format!("invalid reference {name} row filters"),
+    };
+    let Some(raw) = raw else {
+        ensure!(expected.is_none_or(<[_]>::is_empty), mismatch());
+        return Ok(());
+    };
+    let many;
+    let items = if raw.get().starts_with('[') {
+        many = serde_json::from_str::<Vec<&RawValue>>(raw.get()).with_context(mismatch)?;
+        ensure!(many.len() >= 2, mismatch());
+        &many[..]
+    } else {
+        std::slice::from_ref(&raw)
+    };
+    ensure!(expected.is_none_or(|e| e.len() == items.len()), mismatch());
+    for (i, item) in items.iter().enumerate() {
+        ensure!(item.get().starts_with('{'), mismatch());
+        let bound = decode(serde_json::from_str(item.get()).with_context(mismatch)?);
+        ensure!(
+            valid(&bound) && expected.is_none_or(|e| e[i] == bound),
+            mismatch()
+        );
+    }
+    Ok(())
+}
+
+// This encoding belongs only to quote_wide reports.
+#[derive(Deserialize)]
+#[serde(remote = "CountIf", rename_all = "snake_case")]
+enum Indicator {
+    AtLeast(#[serde(deserialize_with = "integer_condition")] Condition<i64>),
+    Above(#[serde(deserialize_with = "integer_condition")] Condition<i64>),
+    Equals(#[serde(deserialize_with = "named")] Condition<String>),
+    EqualsInt(#[serde(deserialize_with = "integer_condition")] Condition<i64>),
+    CompareInt(#[serde(deserialize_with = "named")] ColumnTest),
+}
+
+fn indicator<'de, D: Deserializer<'de>>(d: D) -> Result<Option<CountIf>, D::Error> {
+    Indicator::deserialize(d).map(Some)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Item {
+    key: Value,
+    #[serde(default, deserialize_with = "present")]
+    count: Option<NonZeroU32>,
+    #[serde(default, deserialize_with = "sum")]
+    sum: Option<i64>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Keys {
+    Text(String),
+    Texts(Vec<String>),
+    Column(Named<Selected>),
+    Columns(Vec<Named<Selected>>),
+}
+
+// Decode the exact grouping carried by a waiting report. Numeric columns
+// require type information on *every* component. Never infer types by
+// inspecting the digits in a delivered key.
+pub(crate) fn review_columns(summary: &Value) -> Result<Vec<Selected>> {
+    let mut fields = ["count_by", "sum_by", "group_by"]
+        .into_iter()
+        .filter_map(|name| summary.get(name));
+    let layout = fields.next().context("missing grouping fields")?;
+    ensure!(fields.next().is_none(), "ambiguous grouping fields");
+    decode_columns(layout)
+}
+
+pub(super) fn decode_columns(layout: &Value) -> Result<Vec<Selected>> {
+    let text = |name: String| Selected {
+        field: name.into(),
+        kind: Kind::Text,
+    };
+    let keys = Keys::deserialize(layout).context("invalid grouping fields")?;
+    let typed = matches!(keys, Keys::Column(_) | Keys::Columns(_));
+    let cols = match keys {
+        Keys::Text(name) => vec![text(name)],
+        Keys::Texts(names) => names.into_iter().map(text).collect(),
+        Keys::Column(col) => vec![col.0],
+        Keys::Columns(cols) => cols.into_iter().map(|col| col.0).collect(),
+    };
+    ensure!(
+        !cols.is_empty()
+            && layout.is_array() == (cols.len() > 1)
+            && typed == cols.iter().any(|c| c.kind == Kind::Int),
+        "invalid grouping layout"
+    );
+    let mut names = std::collections::HashSet::new();
+    ensure!(
+        cols.iter()
+            .all(|c| identifier(&c.field) && names.insert(c.field.as_ref())),
+        "invalid or duplicate grouping field"
+    );
+    Ok(cols)
+}
+
+impl Keys {
+    // Mirror GroupColumns::serialize. Resolve the whole layout once,
+    // without rebuilding either side as a JSON value.
+    fn matches(&self, group: &GroupColumns) -> bool {
+        let cols = group.columns();
+        match (self, cols, group.needs_key_types()) {
+            (Self::Text(name), [col], false) => name == col.field.as_ref(),
+            (Self::Texts(names), [_, _, ..], false) => names
+                .iter()
+                .map(String::as_str)
+                .eq(cols.iter().map(|c| c.field.as_ref())),
+            (Self::Column(col), [expected], true) => &col.0 == expected,
+            (Self::Columns(keys), [_, _, ..], true) => keys.iter().map(|c| &c.0).eq(cols),
+            _ => false,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct Report<'a> {
+    rows: u32,
+    matched: u32,
+    groups: usize,
+    limit: String,
+    top: Vec<Named<Item>>,
+    output_integers: JsonIntegers,
+    input_bytes: u64,
+    #[serde(default, deserialize_with = "present")]
+    sum_by: Option<Keys>,
+    #[serde(default, deserialize_with = "present")]
+    count_by: Option<Keys>,
+    #[serde(default, deserialize_with = "present")]
+    group_by: Option<Keys>,
+    #[serde(default, deserialize_with = "present")]
+    value: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    rank_by: Option<GroupOrder>,
+    #[serde(default, deserialize_with = "indicator")]
+    indicator: Option<CountIf>,
+    // Keep borrowed bytes for typed validation with field-specific errors.
+    #[serde(default, borrow, deserialize_with = "present")]
+    at_least: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "present")]
+    above: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "present")]
+    equals: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "present")]
+    equals_int: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "present")]
+    compare_int: Option<&'a RawValue>,
+    #[serde(flatten)]
+    extra: BTreeMap<String, serde::de::IgnoredAny>,
+}
+
+impl Report<'_> {
+    fn check_metric(&self, cols: &Columns, compare_rows: bool, compare_sum: bool) -> Result<()> {
+        let original = cols.original_metric();
+        let row = original.map_or(&cols.filters.row, |m| &m.row);
+        let integer = |c: IntegerCondition| c.0;
+        let field = |c: &Condition<i64>| identifier(&c.field);
+        check_filter(
+            "at_least",
+            self.at_least,
+            compare_rows.then_some(&row.at_least),
+            integer,
+            field,
+        )?;
+        check_filter(
+            "above",
+            self.above,
+            compare_rows.then_some(&row.above),
+            integer,
+            |c| identifier(&c.field) && c.value != i64::MAX,
+        )?;
+        check_filter(
+            "equals_int",
+            self.equals_int,
+            compare_rows.then_some(&row.equals_int),
+            integer,
+            field,
+        )?;
+        check_filter(
+            "equals",
+            self.equals,
+            compare_rows.then_some(&row.equals),
+            std::convert::identity,
+            |c| identifier(&c.field) && c.value.len() <= TEXT_LIMIT,
+        )?;
+        check_filter(
+            "compare_int",
+            self.compare_int,
+            compare_rows.then_some(&row.compare_int),
+            std::convert::identity,
+            |c| identifier(&c.field) && identifier(&c.other) && c.field != c.other,
+        )?;
+        ensure!(
+            self.matched == self.rows
+                || self.at_least.is_some()
+                || self.above.is_some()
+                || self.equals_int.is_some()
+                || self.equals.is_some()
+                || self.compare_int.is_some(),
+            "reference without row filters reports {} matches for {} rows, pass the original summary with its filters",
+            self.matched, self.rows
+        );
+        if compare_sum {
+            let value = match original {
+                Some(m) => m.value.as_deref(),
+                None => cols.aggregate.fields().1,
+            };
+            if let Some(field) = value {
+                ensure!(
+                    self.value.as_deref() == Some(field),
+                    "same_metric requires the same sum column .{field}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn bind(
+        self,
+        cols: &Columns,
+        name: &str,
+        arg: &params::Argument<'_>,
+        raw: &str,
+    ) -> Result<GroupReference> {
+        ensure!(
+            self.limit == "all"
+                && self.output_integers == JsonIntegers::QuoteWide
+                && self.groups == self.top.len()
+                && self.groups <= GROUP_LIMIT
+                && self.groups <= self.matched as usize
+                && (self.groups == 0) == (self.matched == 0)
+                && self.matched <= self.rows
+                && self.rows <= MAX_ROWS
+                && (u64::from(self.rows)..=crate::stream::MAX_INPUT).contains(&self.input_bytes),
+            "per_group needs a complete all report with quote_wide and consistent counts"
+        );
+        // Only row filters and input requirements can accompany a complete
+        // ranking. A hidden group or a conditional denominator changes it.
+        for field in self.extra.keys() {
+            ensure!(
+                matches!(field.as_str(), "input_counted" | "input_integers" | "require_unique"
+                    | "require_rows" | "require_ranges" | "require_selection" | "require_sum"),
+                "unsupported reference field {field}, use a single ranking without group filters, count_if or totals"
+            );
+        }
+        let value = self.value.as_deref().is_some_and(identifier);
+        let indicator = self.indicator.is_some();
+        let (keys, has_count, has_sum) =
+            match (self.count_by, self.sum_by, self.group_by, self.rank_by) {
+                (Some(k), None, None, None) if self.value.is_none() && !indicator => {
+                    (k, true, false)
+                }
+                (None, Some(k), None, None) if value && !indicator => (k, false, true),
+                (None, None, Some(k), Some(rank))
+                    if (value && !indicator) || (self.value.is_none() && indicator) =>
+                {
+                    rank.check_single("reference needs a single ranking")?;
+                    (k, true, true)
+                }
+                _ => bail!("expected a complete count_by, sum_by or group_by reference"),
+            };
+        let original = cols.original_metric();
+        let group = original.map_or(cols.aggregate.fields().0, |m| &m.group_by);
+        ensure!(
+            keys.matches(group),
+            "reference grouping must match names, order and types"
+        );
+        let (expected, conditional_count) = match &cols.aggregate {
+            Aggregate::Group {
+                measures: Measures::Indicator { indicator, .. },
+                ..
+            } => (Some(indicator.as_ref()), false),
+            Aggregate::Group {
+                measures: Measures::Column { count_if, .. },
+                ..
+            } => (None, count_if.is_some()),
+            _ => (original.and_then(|m| m.indicator.as_deref()), false),
+        };
+        ensure!(
+            self.indicator.as_ref() == expected,
+            "reference indicator must match the current test"
+        );
+        if cols.bounds().min_prior_count.is_some() {
+            ensure!(
+                has_count,
+                ".prior_count needs a count_by or group_by reference with counts"
+            );
+            ensure!(
+                !conditional_count,
+                ".prior_count cannot compare count_if with an unconditional reference count"
+            );
+        }
+        for rule in cols.per_group.iter().filter(|t| t.field() == name) {
+            ensure!(
+                rule.measure != GroupField::Count || !conditional_count,
+                "cannot compare count_if with an unconditional reference count"
+            );
+            ensure!(
+                match rule.measure {
+                    GroupField::Mean => has_count && has_sum,
+                    GroupField::Count => has_count,
+                    GroupField::Sum => has_sum,
+                },
+                "reference does not supply the requested measure"
+            );
+        }
+        let growth_rule = cols
+            .growth_index()
+            .map(|i| &cols.per_group[i])
+            .filter(|rule| rule.field() == name);
+        let mut counts = 0u64;
+        let mut values = BTreeMap::new();
+        for Named(Item { key, count, sum }) in self.top {
+            ensure!(
+                count.is_some() == has_count && sum.is_some() == has_sum,
+                "reference item does not match report measures"
+            );
+            if let Some(n) = count {
+                counts += u64::from(n.get());
+                if indicator {
+                    ensure!(
+                        sum.is_some_and(|s| (0..=i64::from(n.get())).contains(&s)),
+                        "invalid reference indicator total"
+                    );
+                }
+            }
+            // A historical observation can be at the domain maximum.
+            // A prior 100% share can never increase, but it must not
+            // prevent another key's increase from being reported.
+            let measures = MeasuresByKey { count, sum };
+            if let Some(rule) = growth_rule {
+                let base = measures
+                    .bound(rule.measure)
+                    .context("missing growth rate measure")?;
+                rule.check_growth_base(base)?;
+            }
+            ensure!(
+                values
+                    .insert(reference_key(&key, group.columns())?, measures)
+                    .is_none(),
+                "duplicate reference key"
+            );
+        }
+        ensure!(
+            !has_count || counts == u64::from(self.matched),
+            "reference counts disagree with matched rows"
+        );
+        Ok(GroupReference {
+            sha256: arg.sha256(raw),
+            receipt: arg.receipt().cloned().map(Box::new),
+            groups: self.groups,
+            same_metric: false,
+            values: Arc::new(values),
+        })
+    }
+}
+
+impl Columns {
+    // One load, decode and immutable index per parameter, including when
+    // several measures refer to the same previous report.
+    pub(super) fn bind_group_report(
+        &mut self,
+        name: &str,
+        arg: &params::Argument<'_>,
+        same_metric: impl Fn(GroupField) -> bool,
+    ) -> Result<()> {
+        let name = format!("${name}");
+        let raw = arg
+            .report()
+            .with_context(|| format!("cannot load reference for {name}"))?;
+        let reference = serde_json::from_str::<Report>(&raw)
+            .context("expected a complete Mica summary")
+            .and_then(|report| {
+                let compare_sum = same_metric(GroupField::Sum) || same_metric(GroupField::Mean);
+                let compare_rows = compare_sum || same_metric(GroupField::Count);
+                report.check_metric(self, compare_rows, compare_sum)?;
+                report.bind(self, &name, arg, &raw)
+            })
+            .with_context(|| format!("invalid value for {name}"))?;
+        for rule in &mut self.per_group {
+            if rule.field() == name {
+                rule.reference = Some(GroupReference {
+                    same_metric: same_metric(rule.measure),
+                    ..reference.clone()
+                });
+            }
+        }
+        Ok(())
+    }
+}

@@ -1,0 +1,597 @@
+//! Independent reports in an array or a short stdio session. Only an
+//! explicit session option lets a selection return rows to the host.
+use crate::{parts, plan, stream, InputSha256, JsonIntegers, MAX_PARTS};
+use anyhow::{ensure, Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
+use std::{
+    collections::{hash_map::Entry, HashMap, HashSet},
+    io::{BufRead, Read, Write},
+};
+
+// Only omission opts out. An explicit null must not silently remove a check.
+fn text<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(de).map(Some)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Script {
+    id: String,
+    script: String,
+    #[serde(default)]
+    args: Vec<String>,
+    #[serde(default, deserialize_with = "text")]
+    fields: Option<String>,
+    #[serde(default, deserialize_with = "text")]
+    jsonl: Option<String>,
+    #[serde(default, deserialize_with = "parts::expected_digest")]
+    input_sha256: Option<InputSha256>,
+    #[serde(default, deserialize_with = "text")]
+    program_sha256: Option<String>,
+}
+
+fn read(input: impl Read, expected: Option<&InputSha256>) -> Result<Vec<plan::Named<Script>>> {
+    let bytes = parts::inline_bytes(input, expected)?;
+    let jobs: Vec<plan::Named<Script>> =
+        serde_json::from_slice(&bytes).context("expected an array of named scripts")?;
+    ensure!(
+        (1..=MAX_PARTS).contains(&jobs.len()),
+        "expected 1..{MAX_PARTS} scripts"
+    );
+    let mut ids = HashSet::new();
+    for plan::Named(job) in &jobs {
+        ensure!(stream::valid_id(&job.id), "invalid script id");
+        ensure!(ids.insert(&job.id), "duplicate script id {}", job.id);
+    }
+    Ok(jobs)
+}
+
+// A declaration is part of the input contract even when it has no effect on
+// the serialized plan. Never reuse an untyped check for a typed submission.
+type Templates<'a> = HashMap<(&'a str, Option<&'a str>), plan::Prepared>;
+
+impl Script {
+    fn template<'a, 'c>(&'a self, cache: &'c mut Templates<'a>) -> Result<&'c plan::Prepared> {
+        let key = (self.script.as_str(), self.fields.as_deref());
+        Ok(match cache.entry(key) {
+            Entry::Occupied(e) => e.into_mut(),
+            Entry::Vacant(e) => e.insert(plan::prepare(key.0, key.1)?),
+        })
+    }
+
+    fn bind(&self, template: &plan::Prepared) -> Result<(plan::Local, plan::Arguments<'_>)> {
+        let args = plan::arguments(&self.args)?;
+        Ok((template.bind(&args)?, args))
+    }
+
+    fn checked(
+        &self,
+        template: &plan::Prepared,
+        integers: JsonIntegers,
+        allow_select: bool,
+    ) -> Result<(&[u8], plan::Local)> {
+        let (local, args) = self.bind(template)?;
+        if let Some(hash) = &self.program_sha256 {
+            local.verify_program(&self.script, &args, integers, hash)?;
+        }
+        match &local {
+            plan::Local::Report(plan) => ensure!(!plan.wait, "--scripts cannot wait for a reply"),
+            plan::Local::Rows(_) => ensure!(allow_select, "--scripts needs a synchronous report"),
+        }
+        let raw = self
+            .jsonl
+            .as_deref()
+            .context("missing jsonl input")?
+            .as_bytes();
+        if let Some(hash) = &self.input_sha256 {
+            hash.check(&InputSha256::of(raw))?;
+        }
+        Ok((raw, local))
+    }
+}
+
+#[derive(Serialize)]
+struct Output<T> {
+    scripts_compiled: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    input_scans: Option<usize>,
+    items: Vec<T>,
+}
+
+impl<T: Serialize> Output<T> {
+    fn encode(self) -> Result<Vec<u8>> {
+        let mut bytes = serde_json::to_vec(&self)?;
+        bytes.push(b'\n');
+        Ok(bytes)
+    }
+}
+
+/// Check 1..=100 independent `{id,script,args?,fields?}` entries from a JSON
+/// array of at most 256 KiB. With `pin` each plan also carries its effective
+/// integer encoding and program digest. No input data or saved jobs are read.
+pub fn check_scripts(input: impl Read, integers: JsonIntegers, pin: bool) -> Result<Vec<u8>> {
+    #[derive(Serialize)]
+    struct Checked<'a> {
+        id: &'a str,
+        plan: Box<RawValue>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        output_integers: Option<JsonIntegers>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        program_sha256: Option<String>,
+    }
+
+    let jobs = read(input, None)?;
+    let mut templates = Templates::new();
+    let mut items = Vec::with_capacity(jobs.len());
+    for plan::Named(job) in &jobs {
+        ensure!(
+            job.jsonl.is_none() && job.input_sha256.is_none() && job.program_sha256.is_none(),
+            "script {}: check accepts only id, script, args and fields",
+            job.id
+        );
+        let (local, args) = job
+            .template(&mut templates)
+            .and_then(|template| job.bind(template))
+            .with_context(|| format!("script {}", job.id))?;
+        let output = local.output_integers(integers);
+        // Match the object key order of a standalone CLI check.
+        let plan = output.encode(&serde_json::to_value(&local)?)?;
+        items.push(Checked {
+            id: &job.id,
+            plan: RawValue::from_string(plan)?,
+            output_integers: pin.then_some(output),
+            program_sha256: pin
+                .then(|| local.program_sha256(&job.script, &args, integers))
+                .transpose()?,
+        });
+    }
+    Output {
+        scripts_compiled: templates.len(),
+        input_scans: None,
+        items,
+    }
+    .encode()
+}
+
+/// Run independent synchronous reports, one per entry in [check_scripts],
+/// with each original input provided as a `jsonl` string. Optional
+/// `program_sha256` and `input_sha256` check the binding and input bytes.
+/// The outer digest covers the exact array bytes, including IDs and order.
+/// Check every binding before scanning. A failed entry returns no reports.
+pub fn run_scripts(
+    input: impl Read,
+    expected: Option<&InputSha256>,
+    integers: JsonIntegers,
+) -> Result<Vec<u8>> {
+    let jobs = read(input, expected)?;
+    let mut templates = Templates::new();
+    let mut ready = Vec::with_capacity(jobs.len());
+    for plan::Named(job) in &jobs {
+        let (raw, local) = job
+            .template(&mut templates)
+            .and_then(|template| job.checked(template, integers, false))
+            .with_context(|| format!("script {}", job.id))?;
+        ready.push((job.id.as_str(), raw, local.into_report()?));
+    }
+    let scripts_compiled = templates.len();
+    drop(templates);
+    let mut items = Vec::with_capacity(ready.len());
+    for (id, raw, plan) in ready {
+        items.push(scan(id, raw, &plan, integers).with_context(|| format!("script {id}"))?);
+    }
+    Output {
+        scripts_compiled,
+        input_scans: Some(items.len()),
+        items,
+    }
+    .encode()
+}
+
+#[derive(Serialize)]
+struct Report<'a> {
+    id: &'a str,
+    summary: Box<RawValue>,
+}
+
+fn scan<'a>(
+    id: &'a str,
+    mut raw: &[u8],
+    plan: &plan::Plan,
+    integers: JsonIntegers,
+) -> Result<Report<'a>> {
+    let (summary, _) = stream::read_counted(&mut raw, plan, integers)?;
+    Ok(Report {
+        id,
+        summary: RawValue::from_string(summary)?,
+    })
+}
+
+// A session retains one unbound template and the IDs used so far. A frame
+// never supplies a default argument, input or approval to the next frame.
+struct Last {
+    script: String,
+    fields: Option<String>,
+    template: plan::Prepared,
+}
+
+impl Last {
+    fn bind<'a>(
+        last: &mut Option<Self>,
+        job: &'a Script,
+        options: SessionOptions,
+    ) -> Result<(&'a [u8], plan::Local)> {
+        let cached = match last {
+            Some(prev) if prev.script == job.script && prev.fields == job.fields => prev,
+            _ => last.insert(Self {
+                template: plan::prepare(&job.script, job.fields.as_deref())?,
+                script: job.script.clone(),
+                fields: job.fields.clone(),
+            }),
+        };
+        job.checked(&cached.template, options.integers, options.allow_select)
+    }
+}
+
+enum Frame<'a> {
+    Fixed(&'a plan::Local, parts::InlineInput),
+    Script(Script),
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct SessionOptions {
+    pub integers: JsonIntegers,
+    pub receipts: bool,
+    pub allow_select: bool,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Reply<'a> {
+    Report(Report<'a>),
+    Selection {
+        id: &'a str,
+        jsonl: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        output_sha256: Option<String>,
+    },
+}
+
+#[derive(Serialize)]
+struct Receipt<'a> {
+    program_sha256: String,
+    input_sha256: &'a str,
+    #[serde(flatten)]
+    result: Reply<'a>,
+}
+
+impl<'a> Reply<'a> {
+    fn run(
+        id: &'a str,
+        mut raw: &[u8],
+        local: &plan::Local,
+        options: SessionOptions,
+    ) -> Result<Self> {
+        match local {
+            plan::Local::Report(plan) => Ok(Self::Report(scan(id, raw, plan, options.integers)?)),
+            plan::Local::Rows(_) => {
+                ensure!(options.allow_select, "--session needs a synchronous report");
+                // Keep the CLI's complete JSONL, including its final LF and
+                // any count trailer. An outer JSON parser sees only a string.
+                let bytes = stream::run_local(&mut raw, local, options.integers, None)?;
+                let output_sha256 = options
+                    .receipts
+                    .then(|| InputSha256::of(&bytes).to_string());
+                Ok(Self::Selection {
+                    id,
+                    jsonl: String::from_utf8(bytes)?,
+                    output_sha256,
+                })
+            }
+        }
+    }
+
+    fn encode(self, pins: Option<(&str, &str)>) -> Result<Vec<u8>> {
+        let bytes = match pins {
+            None => serde_json::to_vec(&self)?,
+            Some((program, input_sha256)) => serde_json::to_vec(&Receipt {
+                program_sha256: program.to_ascii_lowercase(),
+                input_sha256,
+                result: self,
+            })?,
+        };
+        // Reserve the final newline. Escaping JSONL can expand the frame.
+        ensure!(
+            (bytes.len() as u64) < parts::INLINE_LIMIT,
+            "session reply over 256 KiB"
+        );
+        Ok(bytes)
+    }
+}
+
+impl Frame<'_> {
+    // The fixed program is verified once at startup. Script::checked and
+    // checked_bytes verify the remaining pins before returning a report.
+    // Require both here so a missing pin cannot produce a partial receipt.
+    fn pins<'a>(&'a self, fixed_pin: Option<&'a str>) -> Result<(&'a str, &'a str)> {
+        let (program, input) = match self {
+            Self::Fixed(_, item) => (fixed_pin, &item.input_sha256),
+            Self::Script(job) => (job.program_sha256.as_deref(), &job.input_sha256),
+        };
+        Ok((
+            program.context("--receipts needs program_sha256")?,
+            input
+                .as_ref()
+                .context("--receipts needs input_sha256")?
+                .as_str(),
+        ))
+    }
+}
+
+// The CLI supplies the slot guard. Never hold one across a read, write or
+// flush. Structural errors stop the session. A rejected, identified request
+// has its own reply and counts towards the nonzero exit status at EOF.
+pub fn session<G>(
+    mut input: impl BufRead,
+    mut output: impl Write,
+    fixed: Option<(&plan::Local, Option<&str>)>,
+    options: SessionOptions,
+    mut acquire: impl FnMut() -> Result<G>,
+) -> Result<usize> {
+    let mut ids = HashSet::new();
+    let mut last = None;
+    let mut errors = 0;
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let n = input
+            .by_ref()
+            .take(parts::INLINE_LIMIT + 1)
+            .read_until(b'\n', &mut line)?;
+        if n == 0 {
+            ensure!(!ids.is_empty(), "empty session");
+            return Ok(errors);
+        }
+        ensure!(
+            ids.len() < MAX_PARTS,
+            "at most {MAX_PARTS} session requests"
+        );
+        ensure!(n as u64 <= parts::INLINE_LIMIT, "session line over 256 KiB");
+        ensure!(line.ends_with(b"\n"), "incomplete session line");
+        let frame = match fixed {
+            Some((plan, _)) => {
+                Frame::Fixed(plan, serde_json::from_slice::<plan::Named<_>>(&line)?.0)
+            }
+            None => Frame::Script(serde_json::from_slice::<plan::Named<_>>(&line)?.0),
+        };
+        let id = match &frame {
+            Frame::Fixed(_, item) => &item.id,
+            Frame::Script(job) => &job.id,
+        };
+        ensure!(
+            stream::valid_id(id) && ids.insert(id.clone()),
+            "invalid or duplicate session id"
+        );
+        let result = {
+            let _guard = acquire()?;
+            options
+                .receipts
+                .then(|| frame.pins(fixed.and_then(|(_, pin)| pin)))
+                .transpose()
+                .and_then(|pins| {
+                    let result = match &frame {
+                        Frame::Fixed(local, item) => {
+                            Reply::run(id, item.checked_bytes()?, local, options)?
+                        }
+                        Frame::Script(job) => {
+                            let (raw, local) = Last::bind(&mut last, job, options)?;
+                            Reply::run(id, raw, &local, options)?
+                        }
+                    };
+                    Ok((result, pins))
+                })
+        };
+        let mut reply = match result.and_then(|(result, pins)| result.encode(pins)) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                errors += 1;
+                serde_json::to_vec(&serde_json::json!({"id":id, "error":format!("{error:#}")}))?
+            }
+        };
+        reply.push(b'\n');
+        output.write_all(&reply)?;
+        output.flush()?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{json, Value};
+    use std::{cell::RefCell, io};
+
+    #[test]
+    fn session_releases_slots_between_replies() -> Result<()> {
+        struct Replies<'a> {
+            slot: &'a RefCell<usize>,
+            sent: Vec<u8>,
+            flushed: usize,
+        }
+        impl Write for Replies<'_> {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                assert_eq!(*self.slot.borrow(), self.flushed + 1);
+                self.sent.extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                self.flushed += 1;
+                assert_eq!(*self.slot.borrow(), self.flushed);
+                assert!(self.sent.ends_with(b"\n"));
+                Ok(())
+            }
+        }
+        let script = "jsonl.require_unique(.event:int)\njsonl.sum_by(.k,.n,1)";
+        let raw = r#"{"event":7,"k":"x","n":9007199254740993}"#;
+        let integers = JsonIntegers::QuoteWide;
+        let program = crate::Program::compile(script)?;
+        let expected = program.run_with_integers(raw.as_bytes(), integers)?;
+        let input = [
+            json!({"id":"a","jsonl":raw}),
+            json!({"id":"b","jsonl":format!("{raw}\n{raw}")}),
+            json!({"id":"c","jsonl":raw}),
+        ]
+        .map(|v| format!("{v}\n"))
+        .concat();
+        let slot = RefCell::new(0);
+        let mut replies = Replies {
+            slot: &slot,
+            sent: Vec::new(),
+            flushed: 0,
+        };
+        let errors = session(
+            input.as_bytes(),
+            &mut replies,
+            Some((&program.local, None)),
+            SessionOptions {
+                integers,
+                ..Default::default()
+            },
+            || {
+                let mut grant = slot.borrow_mut();
+                *grant += 1;
+                Ok(grant)
+            },
+        )?;
+        assert_eq!((replies.flushed, errors), (3, 1));
+        let lines = std::str::from_utf8(&replies.sent)?
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<serde_json::Result<Vec<Value>>>()?;
+        assert_eq!(lines.len(), 3);
+        for (i, id) in [(0, "a"), (2, "c")] {
+            assert_eq!(lines[i]["id"], id);
+            assert_eq!(
+                lines[i]["summary"],
+                serde_json::from_slice::<Value>(&expected)?
+            );
+            assert_eq!(lines[i]["summary"]["top"][0]["sum"], "9007199254740993");
+        }
+        assert_eq!(lines[1]["id"], "b");
+        assert!(lines[1]["error"]
+            .as_str()
+            .unwrap()
+            .contains("duplicate identity"));
+        assert!(lines[1].get("summary").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn session_selections_are_complete_and_explicit() -> Result<()> {
+        let raw = "{\"k\":\"a\",\"n\":9007199254740993,\"text\":\"账\\n单\"}\n";
+        let script = "jsonl.equals(.k,$key)\njsonl.select(.text:text,.n:int,\"counted\")";
+        let job = |id: &str, key: &str| json!({"id":id, "script":script, "args":[format!("key={key}")], "jsonl":raw});
+        let mut invalid = job("invalid", "a");
+        invalid["jsonl"] = json!(format!("{raw}{{\"k\":\"b\"}}\n"));
+        let requests = [
+            job("send", "a"),
+            invalid,
+            job("zero", "b"),
+            json!({"id":"empty","script":"jsonl.equals(.k,\"b\")\njsonl.select(.n:int)", "jsonl":raw}),
+            json!({"id":"report","script":"jsonl.count_by(.k,1)", "jsonl":raw}),
+        ];
+        let input = requests.map(|v| format!("{v}\n")).concat();
+        let run = |allow_select| -> Result<(usize, Vec<Value>)> {
+            let options = SessionOptions {
+                allow_select,
+                ..Default::default()
+            };
+            let mut out = Vec::new();
+            let errors = session(input.as_bytes(), &mut out, None, options, || Ok(()))?;
+            let replies = std::str::from_utf8(&out)?
+                .lines()
+                .map(serde_json::from_str)
+                .collect::<serde_json::Result<_>>()?;
+            Ok((errors, replies))
+        };
+        let (errors, denied) = run(false)?;
+        assert_eq!(errors, 4);
+        assert!(denied.iter().all(|r| r.get("jsonl").is_none()));
+        let (errors, rows) = run(true)?;
+        assert_eq!((errors, rows.len()), (1, 5));
+        let expected = crate::Program::compile(script.replace("$key", "\"a\"").as_str())?
+            .run(raw.as_bytes())?;
+        assert_eq!(
+            rows[0],
+            json!({"id":"send","jsonl":std::str::from_utf8(&expected)?})
+        );
+        assert_eq!(
+            rows[0]["jsonl"],
+            "{\"text\":\"账\\n单\",\"n\":9007199254740993}\n[\"rows\",1]\n"
+        );
+        assert!(rows[1]["error"].as_str().unwrap().contains("row 2"));
+        assert!(rows[1].get("jsonl").is_none());
+        assert_eq!(rows[2], json!({"id":"zero","jsonl":"[\"rows\",0]\n"}));
+        assert_eq!(rows[3], json!({"id":"empty","jsonl":""}));
+        assert_eq!(rows[4], denied[4]);
+        assert_eq!(rows[4]["summary"]["matched"], 1);
+
+        let size = |n| {
+            Reply::Selection {
+                id: "s",
+                jsonl: "a".repeat(n),
+                output_sha256: None,
+            }
+            .encode(None)
+        };
+        let space = parts::INLINE_LIMIT as usize - size(0)?.len() - 1;
+        assert_eq!(size(space)?.len() + 1, parts::INLINE_LIMIT as usize);
+        assert!(size(space + 1).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn session_checks_every_binding_and_frame() -> Result<()> {
+        let script = "jsonl.equals(.k,$name)\njsonl.count_by(.k,1)";
+        let raw = "{\"k\":\"a\"}\n{\"k\":\"b\"}";
+        let job = |id: &str, name: &str| json!({"id":id, "script":script, "args":[format!("name={name}")], "jsonl":raw});
+        let mut bad = job("wrong-type", "a");
+        bad["fields"] = json!(".k:int");
+        let mut missing = job("omitted", "a");
+        missing["args"] = json!([]);
+        let items = [job("one", "a"), bad, missing, job("two", "b")];
+        let data = items.map(|v| format!("{v}\n")).concat();
+        let run = |raw: &[u8], output: &mut Vec<u8>| {
+            session(raw, output, None, SessionOptions::default(), || Ok(()))
+        };
+        let mut out = vec![];
+        assert_eq!(run(data.as_bytes(), &mut out)?, 2);
+        let rows = std::str::from_utf8(&out)?
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<serde_json::Result<Vec<Value>>>()?;
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0]["summary"]["top"][0]["key"], "a");
+        assert!(rows[1]["error"].as_str().unwrap().contains(".k is int"));
+        assert!(rows[2]["error"].is_string());
+        assert_eq!(rows[3]["summary"]["top"][0]["key"], "b");
+
+        let first = format!("{}\n", job("one", "a"));
+        let mut only = vec![];
+        assert_eq!(run(first.as_bytes(), &mut only)?, 0);
+        assert!(run(b"", &mut vec![]).is_err());
+        for invalid in [
+            first.clone(),
+            format!("{}", job("cut", "b")),
+            "[]\n".to_owned(),
+            format!("{}\n", job("!", "a")),
+            first.replace("\"one\"", "\"two\",\"id\":\"three\""),
+            first.replace("\"one\"", "\"two\",\"input_sha256\":null"),
+            first.replace("\"one\"", "\"two\",\"input\":\"file\""),
+        ] {
+            let mut prefix = vec![];
+            assert!(run(format!("{first}{invalid}").as_bytes(), &mut prefix).is_err());
+            assert_eq!(prefix, only);
+        }
+        Ok(())
+    }
+}

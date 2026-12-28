@@ -41,6 +41,198 @@ def reviews(rows, analyze):
         yield row, f'{text} in {row["input"]}'
 
 
+def _integer(value):
+    if type(value) is int and abs(value) < 2**53:
+        return value
+    if isinstance(value, str) and 16 <= len(value) <= 20:
+        number = int(value)
+        if str(number) == value and -2**63 <= number < 2**63 and abs(number) >= 2**53:
+            return number
+    raise ValueError("expected a quote_wide integer")
+
+
+def _compare_mean(total, count, bound):
+    if not isinstance(bound, dict):
+        return total - _integer(bound) * count
+    d = _integer(bound["denominator"])
+    if len(bound) != 2 or not 1 <= d <= 2**32 - 1:
+        raise ValueError("invalid mean ratio")
+    return total * d - _integer(bound["numerator"]) * count
+
+
+def _check_positions(summary, positions):
+    bounded = summary.get("reply") == "bounded_positions"
+    if ((not bounded and summary.get("reply") != "positions") or summary.get("output_integers") != "quote_wide"
+            or not isinstance(summary["top"], list) or not summary["top"] or not isinstance(positions, list)):
+        raise ValueError("expected a positions report and a list of positions")
+    if bounded != ("require_selected" in summary) or (not bounded and "selected_limits" in summary):
+        raise ValueError("expected the original selected ranges and limits")
+    previous = 0
+    for pos in positions:
+        if type(pos) is not int or not previous < pos <= len(summary["top"]):
+            raise ValueError("positions must increase within the delivered list, starting at 1")
+        previous = pos
+    if not bounded:
+        return
+    limits = summary.get("selected_limits", summary["require_selected"])
+    if not isinstance(limits, dict) or not limits:
+        raise ValueError("missing selected limits")
+    if limits.get("mean") != summary["require_selected"].get("mean"):
+        raise ValueError("expected the original selected mean range")
+    mean = "mean" in limits
+    amount = count = 0
+    for pos in positions:
+        entry = summary["top"][pos - 1]
+        if mean or "sum" in limits:
+            amount += _integer(entry["sum"])
+        if mean or "count" in limits:
+            n = _integer(entry["count"])
+            if not 0 <= n <= 2**32 - 1 or (mean and not n):
+                raise ValueError("invalid count")
+            count += n
+    for field, bounds in limits.items():
+        if field == "mean":
+            if not count:
+                raise ValueError("selected(.mean) needs a nonempty selection")
+            ok = (_compare_mean(amount, count, bounds["min"]) >= 0
+                  and _compare_mean(amount, count, bounds["max"]) <= 0)
+        else:
+            if field not in ("count", "sum"):
+                raise ValueError("unknown selected measure")
+            total = amount if field == "sum" else count
+            ok = _integer(bounds["min"]) <= total <= _integer(bounds["max"])
+        if not ok:
+            raise ValueError(f"selected(.{field}) outside required range")
+
+
+def _job_reply(row, answer):
+    def exact(value):
+        if isinstance(value, dict):
+            return {k: exact(v) for k, v in value.items()}
+        if isinstance(value, list):
+            return [exact(v) for v in value]
+        if isinstance(value, float):
+            raise ValueError("read job integers exactly before review")
+        return str(value) if type(value) is int and abs(value) >= 2**53 else value
+
+    if not isinstance(answer, str) or not answer.strip() or len(answer.encode()) > 4096:
+        raise ValueError("expected a 1-4096 byte answer")
+    fields = [row["id"], row["request"], row["input"], row["expires_at_ms"], row["summary"], answer]
+    raw = json.dumps(exact(fields), sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return dict(id=row["id"], request=row["request"], answer=answer,
+                review_sha256="job:" + hashlib.sha256(raw.encode()).hexdigest())
+
+
+def review_job_reply(row, answer):
+    """Use the same row that waiting matched to an approved receipt."""
+    if row["state"] != "waiting":
+        raise ValueError("expected a waiting job")
+    if "reply" in row["summary"]:
+        _check_positions(row["summary"], answer)
+        answer = json.dumps(answer, separators=(",", ":"))
+    return _job_reply(row, answer)
+
+
+def _key_columns(summary):
+    layouts = [summary[k] for k in ("sum_by", "count_by", "group_by") if k in summary]
+    if len(layouts) != 1:
+        raise ValueError("expected one grouping")
+    layout, = layouts
+    fields = layout if isinstance(layout, list) else [layout]
+    if isinstance(layout, list) and len(fields) < 2:
+        raise ValueError("expected multiple grouping fields")
+    columns = {}
+    typed = isinstance(fields[0], dict)
+    for entry in fields:
+        if typed:
+            if not isinstance(entry, dict) or entry.keys() != {"field", "kind"}:
+                raise ValueError("expected typed grouping fields")
+            name, kind = entry["field"], entry["kind"]
+        else:
+            name, kind = entry, "text"
+        if (not isinstance(name, str) or not name.isascii() or not name.isidentifier() or len(name) > 40
+                or name in columns or kind not in ("text", "int")):
+            raise ValueError("invalid or duplicate grouping field")
+        columns[name] = kind
+    if typed and "int" not in columns.values():
+        raise ValueError("unexpected types on text grouping")
+    return columns
+
+
+def _key_value(value, kind, delivered):
+    if kind == "int":
+        if delivered:
+            return _integer(value)
+        if type(value) is not int or not -2**63 <= value < 2**63:
+            raise ValueError("expected a signed integer key")
+    elif (not isinstance(value, str) or not value.strip() or len(value.encode()) > 128
+          or any(ord(ch) < 32 or 127 <= ord(ch) <= 159 for ch in value)):
+        raise ValueError("invalid text key")
+    return value
+
+
+def review_by_keys(approved, job, keys):
+    """Resolve complete, named keys from the approved waiting list in report order."""
+    if (job["id"] != approved["id"] or job["request"] != approved["request"]
+            or job["state"] != "waiting" or job.get("answer") is not None):
+        raise ValueError("expected the approved waiting job")
+    summary = job["summary"]
+    top = summary.get("top")
+    if (summary.get("reply") not in ("positions", "bounded_positions")
+            or summary.get("output_integers") != "quote_wide"
+            or not isinstance(top, list) or not 1 <= len(top) <= 2048
+            or not isinstance(keys, list) or len(keys) > len(top)):
+        raise ValueError("expected a positions report and a list of named keys")
+    columns = _key_columns(summary)
+    index = {}
+    for pos, item in enumerate(top, 1):
+        raw = item.get("key") if isinstance(item, dict) else None
+        parts = [raw] if len(columns) == 1 else raw
+        if not isinstance(parts, list) or len(parts) != len(columns):
+            raise ValueError("wrong delivered key width")
+        key = tuple(_key_value(v, kind, True) for v, kind in zip(parts, columns.values(), strict=True))
+        if key in index:
+            raise ValueError("duplicate delivered key")
+        index[key] = pos
+
+    positions = []
+    for i, fields in enumerate(keys, 1):
+        if not isinstance(fields, dict) or fields.keys() != columns.keys():
+            raise ValueError(f"selected key {i} needs exactly the grouping fields")
+        key = tuple(_key_value(fields[name], kind, False) for name, kind in columns.items())
+        pos = index.pop(key, None)
+        if pos is None:
+            raise ValueError(f"selected key {i} missing or repeated")
+        positions.append(pos)
+    return review_job_reply(job, sorted(positions))
+
+
+def selected_items(reply, job):
+    """Check the original resolve arguments before indexing the completed job."""
+    if job["state"] != "done" or job["answer"] != reply["answer"]:
+        raise ValueError("expected the reviewed completed job")
+    return _reviewed_items(reply, job)
+
+
+def confirmed_items(reply, waiting, receipt):
+    """Check a confirmation against the saved reply and original waiting job."""
+    if (not isinstance(receipt, dict) or receipt.get("id") != reply["id"]
+            or receipt.get("state") != "done" or type(receipt.get("committed")) is not bool
+            or receipt.get("review_sha256") != reply["review_sha256"]):
+        raise ValueError("expected a matching review confirmation")
+    if waiting["state"] != "waiting" or waiting.get("answer") is not None:
+        raise ValueError("expected the original waiting job")
+    return _reviewed_items(reply, waiting)
+
+
+def _reviewed_items(reply, job):
+    if _job_reply(job, reply["answer"]) != reply:
+        raise ValueError("review SHA-256 mismatch")
+    positions = json.loads(reply["answer"])
+    _check_positions(job["summary"], positions)
+    return [job["summary"]["top"][i - 1] for i in positions]
+
+
 def replies(rows, mode):
     """Count the bytes consumed by a deterministic local function on cache misses."""
     if mode == "direct":
@@ -119,7 +311,7 @@ def exercise(home, limits):
             check(rows == todo[:limit], "pending rows")
             texts, stats = compare(rows)
             for r, text in zip(rows, texts, strict=True):
-                fields = dict(id=r["id"], request=r["request"], answer=text)
+                fields = review_job_reply(r, text)
                 result = client.tool("resolve", **fields)
                 check(result == dict(id=r["id"], state="done", committed=True), "individual commit")
                 replay.append(call("resolve", **fields))

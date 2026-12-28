@@ -1,0 +1,5 @@
+rows = jsonl.read(run)
+totals = jsonl.sum_value(rows, .tool, .units, "test")
+paid = jsonl.at_least(totals, .sum, 1)
+reply = await llm.analyze(paid)
+return report(run, paid, reply)

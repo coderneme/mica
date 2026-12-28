@@ -1,0 +1,3 @@
+jsonl.at_least(.bytes, $min)
+jsonl.group_by(.extension, .bytes, .count, all)
+jsonl.report("quote_wide")

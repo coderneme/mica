@@ -24,10 +24,18 @@ def read(name):
     return (ROOT / name).read_text(encoding="utf-8")
 
 
+def check_pool():
+    # Only independent local CLI calls. Keep the input order for diagnostics.
+    from concurrent.futures import ThreadPoolExecutor
+    return ThreadPoolExecutor(max_workers=2)
+
+
 class Walkthrough(unittest.TestCase):
     def test_local_links_and_json(self):
-        for name in DOCUMENTS:
-            doc = read(name)
+        # Scope the index to this check. Both guides have hundreds of incoming links.
+        docs = {name: read(name) for name in DOCUMENTS}
+        slugs = {}
+        for name, doc in docs.items():
             # Only parse the local inline links and simple headings used here.
             for target in re.findall(r'\]\(([^)]+)\)', doc):
                 path, _, anchor = target.partition("#")
@@ -36,11 +44,25 @@ class Walkthrough(unittest.TestCase):
                 if path:
                     self.assertTrue((ROOT / path).is_file(), (name, path))
                 if anchor:
-                    headings = re.findall(r"^#+ (.+)$", read(path or name), re.M)
-                    slugs = {h.lower().rstrip("?？").replace(" ", "-") for h in headings}
-                    self.assertIn(anchor, slugs, name)
+                    dest = path or name
+                    if dest not in slugs:
+                        text = docs[dest] if dest in docs else read(dest)
+                        headings = re.findall(r"^#+ (.+)$", text, re.M)
+                        slugs[dest] = {h.lower().rstrip("?？").replace(" ", "-") for h in headings}
+                    self.assertIn(anchor, slugs[dest], (name, dest))
             for block in re.findall(FENCE + "json\n(.*?)\n" + FENCE, doc, re.S):
                 json.loads(block)
+
+    def test_report_spec_in_guides(self):
+        # Compare the approval literal with the host that Rust type-checks.
+        def approval(name):
+            match = re.search(r"let approved = ReportSpec \{.*?\n\s*\};", read(name), re.S)
+            self.assertIsNotNone(match, name)
+            return re.sub(r"\s+|mica::", "", match[0])
+
+        expected = approval("examples/field_check.rs")
+        for name in GUIDES:
+            self.assertEqual(approval(name), expected, name)
 
     def test_quickstart(self):
         for name in HOMES:
@@ -355,12 +377,14 @@ class Walkthrough(unittest.TestCase):
 
     def test_decision(self):
         from decision import action, stages
+        from report_session import decisions
         from review import count_large_js
 
         samples = json.loads(read("evidence/decision.json"))
         self.assertEqual((samples["model_calls"], samples["external_actions"]), (0, 0))
         self.assertEqual(samples["stages"], ["first", "reuse", "change"])
         self.assertEqual(samples["decisions"], ["clear", "review", "split"])
+        self.assertEqual(decisions(), samples["decisions"])
         data = stages()
         self.assertEqual(samples["limits"], [limit for _, limit, _ in data])
         self.assertEqual(samples["input_bytes"], [len(raw) for raw, _, _ in data])
@@ -382,6 +406,7 @@ class Walkthrough(unittest.TestCase):
                 doc = read(name)
                 self.assertIn("| " + " | ".join(values) + " |", doc)
                 self.assertIn("python3 examples/decision.py", doc)
+                self.assertIn("python3 examples/report_session.py", doc)
                 self.assertIn("Program::matched", doc)
 
     def test_review(self):
@@ -410,8 +435,24 @@ class Walkthrough(unittest.TestCase):
                         self.assertIn(f'{median(r[field] for r in recorded["rounds"]):.3f}', doc)
                     self.assertIn(f'{recorded["outcome"]["stored_bytes"]["jobs.sqlite"]:,}', doc)
 
+    def check_handouts(self, handout, cases):
+        # Exercise every argument list and compare the complete bytes.
+        # Also cross the real CLI boundary once per option combination.
+        commands = []
+        seen = set()
+        for cmd, expected in cases:
+            self.assertEqual(handout(cmd[2:]), expected, cmd[2:])
+            options = tuple(cmd[2:-1])
+            if options not in seen or os.environ.get("MICA_TEST_SERIAL") == "1":
+                commands.append((cmd, expected))
+            seen.add(options)
+        with check_pool() as pool:
+            outputs = pool.map(sp.check_output, (cmd for cmd, _ in commands))
+            for (cmd, expected), actual in zip(commands, outputs, strict=True):
+                self.assertEqual(actual, expected, cmd[2:])
+
     def test_brief(self):
-        from brief import GUIDE, TOOLS, body, header
+        from brief import GUIDE, TOOLS, body, handout, header
         from brief_cost import HELPER, receive, report, scripts
         from question import load_questions
 
@@ -428,21 +469,23 @@ class Walkthrough(unittest.TestCase):
         self.assertEqual(names, used)
         first, second = saved["tasks"]
         self.assertEqual([len(r["checks"]) for r in (first, second)], [6, 4])
+        handouts = []
         for row in saved["tasks"]:
             task = row["id"]
             question, path = questions[task]
             payload = body(question, path.read_bytes())
-            self.assertEqual(sp.check_output([*cmd, "--follow-up", task]), payload)
+            handouts.append(([*cmd, "--follow-up", task], payload))
             self.assertEqual(row["question_bytes"] + row["input_bytes"], len(payload))
-            self.assertEqual(sp.check_output([*cmd, task]), header(TOOLS["mica"]) + payload)
+            handouts.append(([*cmd, task], header(TOOLS["mica"]) + payload))
             for tool, intro in dict(TOOLS, function=HELPER).items():
                 if tool != "function":
-                    self.assertEqual(sp.check_output([*cmd, "--tool", tool, task]), header(intro) + payload)
+                    handouts.append(([*cmd, "--tool", tool, task], header(intro) + payload))
                 result = row["exchanges"][tool]
                 self.assertEqual(result["header"], len(header(intro)))
                 self.assertEqual(result["answer"], len(scripts(task)[tool].encode()))
                 self.assertEqual(result["follow_up"], len(payload) + result["answer"] + row["result_bytes"])
                 self.assertEqual(result["fresh"], result["header"] + result["follow_up"])
+        self.check_handouts(handout, handouts)
         for name in GUIDES:
             doc = read(name)
             self.assertIn("python3 examples/brief.py --follow-up tool-units", doc)
@@ -464,16 +507,18 @@ class Walkthrough(unittest.TestCase):
             self.assertEqual(report(Path(tmp)), saved)
 
     def test_questions(self):
-        from question import GUIDE
+        from question import GUIDE, handout
 
         catalog = json.loads(read("examples/tasks.json"))
         self.assertEqual(len(catalog["tasks"]), 30)
+        handouts = []
         for task in catalog["tasks"]:
             # The public handout contains just the shared rules, one question and its raw input.
             heading = f'{catalog["instructions"]}\n\n{GUIDE}\n\n{task["question"]}\n\nInput (JSONL)\n'
             data = (ROOT / "examples" / task["input"]).read_bytes()
             cmd = [sys.executable, ROOT / "examples/question.py", task["id"]]
-            self.assertEqual(sp.check_output(cmd), heading.encode() + data, task["id"])
+            handouts.append((cmd, heading.encode() + data))
+        self.check_handouts(handout, handouts)
         for name in GUIDES:
             doc = read(name)
             self.assertIn("python3 examples/question.py tool-units", doc)
@@ -482,26 +527,44 @@ class Walkthrough(unittest.TestCase):
     def test_missing_fields(self):
         from collections import Counter
 
-        # Change one selector in the published short queries, even for repeated fields.
+        # Change one selector at a time. Look up its expected field by
+        # request ID and check every diagnostic, including repeated fields.
+        jobs = []
+        for case in json.loads(read("evidence/short-queries.json"))["results"]:
+            data = (ROOT / "examples" / case["input"]).read_bytes().decode("utf-8")
+            script = case["script"]
+            for line in script.splitlines():
+                for hit in re.finditer(r"(?<=[( ])\.\w+", line.partition('"')[0]):
+                    field = hit.group() + "_x"
+                    changed = line[:hit.start()] + field + line[hit.end():]
+                    source = script.replace(line, changed, 1)
+                    item = dict(id=f"{case['id']}.{len(jobs)}", script=source, jsonl=data)
+                    jobs.append((item, field))
+
         roles = Counter()
         with tempfile.TemporaryDirectory() as tmp:
-            for case in json.loads(read("evidence/short-queries.json"))["results"]:
-                data = (ROOT / "examples" / case["input"]).read_bytes()
-                script = case["script"]
-                for line in script.splitlines():
-                    for hit in re.finditer(r"(?<=[( ])\.\w+", line.partition('"')[0]):
-                        field = hit.group() + "_x"
-                        changed = line[:hit.start()] + field + line[hit.end():]
-                        source = script.replace(line, changed, 1)
-                        p = sp.run([BIN, "--home", tmp, "run", "-e", source],
-                                   input=data, capture_output=True)
-                        self.assertEqual((p.returncode, p.stdout), (1, b""), source)
-                        message = json.loads(p.stderr)["error"]
-                        error = re.fullmatch(r"invalid record at row 1: missing ([a-z ]+) field "
-                                             r"(\.\w+) at line 1 column \d+", message)
-                        self.assertIsNotNone(error, message)
-                        self.assertEqual(error[2], field)
-                        roles[error[1]] += 1
+            cmd = [BIN, "--home", tmp, "run"]
+            wire = b"".join((json.dumps(job) + "\n").encode() for job, _ in jobs)
+            proc = sp.run([*cmd, "--scripts", "--session"], input=wire, capture_output=True)
+            self.assertEqual((proc.returncode, proc.stderr), (2, b""))
+            self.assertTrue(proc.stdout.endswith(b"\n"))
+            for (job, field), result in zip(jobs, proc.stdout.splitlines(), strict=True):
+                reply = json.loads(result)
+                self.assertEqual(set(reply), {"id", "error"})
+                self.assertEqual(reply["id"], job["id"])
+                message = reply["error"]
+                error = re.fullmatch(r"invalid record at row 1: missing ([a-z ]+) field "
+                                     r"(\.\w+) at line 1 column \d+", message)
+                self.assertIsNotNone(error, message)
+                self.assertEqual(error[2], field)
+                role = error[1]
+                # Keep standalone exit and empty-stdout checks per role.
+                # The serial control also checks all standalone diagnostics.
+                if not roles[role] or os.environ.get("MICA_TEST_SERIAL") == "1":
+                    p = sp.run([*cmd, "-e", job["script"]], input=job["jsonl"].encode(), capture_output=True)
+                    self.assertEqual((p.returncode, p.stdout), (1, b""), job["script"])
+                    self.assertEqual(json.loads(p.stderr), dict(error=message))
+                roles[role] += 1
         self.assertEqual(roles, {"grouping": 30, "sum": 14, "integer": 11, "text filter": 12})
 
     def check_top_only(self, family, expected):
@@ -509,24 +572,29 @@ class Walkthrough(unittest.TestCase):
         from short_queries import query
         from tasks import answer, task_inputs
 
-        cases = full_bytes = list_bytes = truncated = 0
-        with tempfile.TemporaryDirectory() as tmp:
-            for task, path in task_inputs():
-                if not task.startswith(family + "-"):
-                    continue
+        inputs = [(task, label, data) for task, path in task_inputs() if task.startswith(family + "-")
+                  for label, data in varied_samples(task, path.read_bytes())]
+        self.assertEqual(len(inputs), expected[0])
+        full_bytes = list_bytes = truncated = 0
+        with tempfile.TemporaryDirectory() as tmp, check_pool() as pool:
+            def run(case):
+                task, label, data = case
                 cmd = [BIN, "--home", tmp, "run", "-e", query(task)]
-                for label, data in varied_samples(task, path.read_bytes()):
+                try:
                     full = sp.check_output(cmd, input=data)
                     top = sp.check_output([*cmd, "--top-only"], input=data)
-                    ref = answer(task, data)
-                    self.assertEqual(json.loads(full)["top"], ref["top"], (task, label))
-                    wanted = json.dumps(ref["top"], ensure_ascii=False, separators=(",", ":"))
-                    self.assertEqual(top, (wanted + "\n").encode(), (task, label))
-                    cases += 1
-                    full_bytes += len(full)
-                    list_bytes += len(top)
-                    truncated += ref["groups"] > len(ref["top"])
-        self.assertEqual((cases, full_bytes, list_bytes, truncated), expected)
+                except sp.CalledProcessError as err:
+                    raise AssertionError((task, label)) from err
+                return full, top
+            for (task, label, data), (full, top) in zip(inputs, pool.map(run, inputs), strict=True):
+                ref = answer(task, data)
+                self.assertEqual(json.loads(full)["top"], ref["top"], (task, label))
+                wanted = json.dumps(ref["top"], ensure_ascii=False, separators=(",", ":"))
+                self.assertEqual(top, (wanted + "\n").encode(), (task, label))
+                full_bytes += len(full)
+                list_bytes += len(top)
+                truncated += ref["groups"] > len(ref["top"])
+        self.assertEqual((len(inputs), full_bytes, list_bytes, truncated), expected)
 
     def test_top_files(self):
         self.check_top_only("file", (32, 5375, 1330, 6))
@@ -538,12 +606,50 @@ class Walkthrough(unittest.TestCase):
         self.check_top_only("test", (36, 6941, 2045, 15))
 
     def test_short_plans(self):
+        from collections import Counter
         from short_queries import query
         from tasks import cases
 
-        for task, _, full, _ in cases():
-            expected = sp.check_output([BIN, "check", "-e", full])
-            self.assertEqual(sp.check_output([BIN, "check", "-e", query(task)]), expected, task)
+        work = [(seq, task, full, query(task)) for seq, (task, _, full, _) in enumerate(cases(), 1)]
+        recorded = json.loads(read("evidence/short-queries.json"))["results"]
+        self.assertEqual([task for _, task, _, _ in work], [r["id"] for r in recorded])
+        self.assertEqual(len(work), 30)
+
+        # Keep both variants and the order of their fields. The fixed plans
+        # have only text, integers and booleans, so verify the wire round trip
+        # before comparing the nested plan bytes.
+        def encode(value):
+            return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()
+
+        jobs = [dict(id=f"{task}.{kind}", script=script)
+                for _, task, full, short in work for kind, script in [("long",full),("short",short)]]
+        wire = sp.check_output([BIN, "check", "--scripts"], input=encode(jobs))
+        result = json.loads(wire)
+        self.assertEqual(wire, encode(result) + b"\n")
+        self.assertEqual(result["scripts_compiled"], len({job["script"] for job in jobs}))
+        self.assertEqual([r["id"] for r in result["items"]], [job["id"] for job in jobs])
+        plans = [encode(r["plan"]) for r in result["items"]]
+        rows = []
+        for (seq, task, full, short), expected, actual in zip(work, plans[::2], plans[1::2], strict=True):
+            self.assertEqual(actual, expected, task)
+            rows.append(dict(seq=seq, task=task, suite=task.partition("-")[0],
+                             mismatch=int(expected != actual), saved=len(full.encode())-len(short.encode())))
+
+        # Check our own regression log with Mica. Keep the independent byte
+        # comparisons above and compute expected totals from checked-in evidence.
+        audit = """jsonl.require_unique(.task:text)
+jsonl.require_range(.seq,1,30,"complete")
+jsonl.require_range(.mismatch,0,0)
+jsonl.require_range(.saved,1,4096)
+jsonl.sum_by(.suite,.saved,all)"""
+        data = "".join(json.dumps(r)+"\n" for r in rows).encode()
+        report = json.loads(sp.check_output([BIN, "run", "-e", audit], input=data))
+        saved = Counter()
+        for r in recorded:
+            saved[r["id"].split("-")[0]] += r["full_bytes"] - r["short_bytes"]
+        self.assertEqual(report["rows"], len(work))
+        ranking = sorted(saved.items(), key=lambda item: (-item[1], item[0]))
+        self.assertEqual(report["top"], [dict(key=k, sum=n) for k, n in ranking])
 
     def test_short_queries(self):
         from collections import Counter
@@ -1116,37 +1222,54 @@ return report(run, totals)"""
                 self.assertEqual(top["actual"][:-1], top["expected"])
                 self.assertEqual(len(top["expected"]), r["k"])
 
+    def check_answers(self, cases):
+        # Each invocation uses its own temporary folder. Keep --pairs (which
+        # schedules its own work) and dependent attempts outside this pool.
+        def run(case):
+            args, source, _ = case
+            return sp.run([sys.executable, ROOT / "examples/check_answer.py", *args],
+                          input=source.encode(), capture_output=True)
+
+        reports = []
+        with check_pool() as pool:
+            for case, proc in zip(cases, pool.map(run, cases), strict=True):
+                args, source, status = case
+                context = (args, source, proc.stderr)
+                self.assertEqual(proc.returncode, status, context)
+                self.assertFalse(proc.stdout if status == 2 else proc.stderr, context)
+                report = json.loads(proc.stderr if status == 2 else proc.stdout)
+                if status != 2:
+                    self.assertEqual(report["task"], args[-1], context)
+                reports.append(report)
+        return reports
+
     def test_verify_answer(self):
         from short_queries import query
 
-        checker = [sys.executable, ROOT / "examples/check_answer.py"]
-
-        def grade(mode, task, source, status):
-            result = sp.run([*checker, mode, task], input=source.encode(), capture_output=True)
-            self.assertEqual(result.returncode, status, result.stderr)
-            return json.loads(result.stdout)
-
-        src = query("file-size")
-        four = src.replace(".bytes, 3)", ".bytes, 4)")
-        self.assertIsNone(grade("--vary", "file-size", four, 0)["first_top_difference"])
-        diff = grade("--verify", "file-size", four, 1)
-        self.assertEqual(diff["first_top_difference"], "limit")
-        self.assertEqual(diff["added_rows"][0]["path"], "demo.wasm")
-        full = grade("--verify", "file-size", read("examples/size.mica"), 0)
-        self.assertFalse(any(full["differences"].values()))
+        four = query("file-size").replace(".bytes, 3)", ".bytes, 4)")
+        verify = ["--verify", "file-size"]
+        cases = [
+            (["--vary", "file-size"], four, 0),
+            (verify, four, 1),
+            (verify, read("examples/size.mica"), 0),
+        ]
         for task in ("test-time", "test-count"):
-            grade("--verify", task, query(task).replace(", 3)", ", 4)"), 0)
+            cases.append((["--verify", task], query(task).replace(", 3)", ", 4)"), 0))
         # A valid selection may emit no lines, one JSON object, or several.
         for source in ('jsonl.equals(.path, "main.js")\njsonl.select(.path: text)',
                        'jsonl.equals(.path, "app.js")\njsonl.select(.path: text)',
                        read("examples/paths.mica")):
-            result = sp.run([*checker, "--verify", "file-size"], input=source.encode(), capture_output=True)
-            self.assertEqual((result.returncode, result.stdout), (2, b""))
-            self.assertEqual(json.loads(result.stderr), {"error": "expected a report, got jsonl.select"})
+            cases.append((verify, source, 2))
+        varied, diff, full, _, _, *selections = self.check_answers(cases)
+        self.assertIsNone(varied["first_top_difference"])
+        self.assertEqual(diff["first_top_difference"], "limit")
+        self.assertEqual(diff["added_rows"][0]["path"], "demo.wasm")
+        self.assertFalse(any(full["differences"].values()))
+        self.assertEqual(selections, [{"error": "expected a report, got jsonl.select"}] * 3)
 
     def test_graded_attempts(self):
         from attempts import MEASURES, score
-        from check_answer import grade
+        from check_answer import fixed_cases, grade
         from contrasts import one_more
         from short_queries import query
         from tasks import task_inputs
@@ -1155,13 +1278,14 @@ return report(run, totals)"""
         first = {"file-size": read("examples/paths.mica"),
                  "tool-net": one_more(query("tool-net").rstrip()),
                  "test-tie": None}
-        records = {}
+        def attempts(private, case):
+            task, source = case
+            reference = query(task)
+            scripts = [first[task], reference] if task in first else [reference]
+            return task, [{"outcome": grade(private, task, source, script)} for script in scripts]
+
         with tempfile.TemporaryDirectory() as tmp:
-            for task, source in task_inputs():
-                reference = query(task)
-                scripts = [first[task], reference] if task in first else [reference]
-                records[task] = [{"outcome": grade(Path(tmp), task, source, script)}
-                                 for script in scripts]
+            records = dict(fixed_cases(Path(tmp), task_inputs(), attempts))
         self.assertEqual([records[t][0]["outcome"] for t in first], ["invalid", "wrong", "no_answer"])
         self.assertTrue(all(rows[-1] == {"outcome": "pass"} for rows in records.values()))
         before = score({task: rows[:1] for task, rows in records.items()})
@@ -1205,30 +1329,25 @@ return report(run, totals)"""
         from contrasts import alternative
         from tasks import program
 
-        def submit(task, script, status):
-            proc = sp.run([sys.executable, ROOT / "examples/check_answer.py", task],
-                          input=script, text=True, capture_output=True)
-            self.assertEqual(proc.returncode, status, proc.stderr)
-            self.assertFalse(proc.stdout if status == 2 else proc.stderr)
-            return json.loads(proc.stderr if status == 2 else proc.stdout)
-
         other = alternative("file-grown")[1]
-        wrong = submit("file-grown", other, 1)
+        typo = read("examples/size-short.mica").replace(".bytes, 3", ".byte, 3").strip()
+        # Omitting the small SVG changes the statistics but leaves the first two groups intact.
+        partial = program("at_least(rows, .bytes, 900)", "count_by(selected, .extension, 2)")
+        wrong, fixed, invalid, missing, counts = self.check_answers([
+            (["file-grown"], other, 1),
+            (["file-grown"], other.replace("1025", "1024"), 0),
+            (["file-grown"], other.replace(".extension", "extension"), 2),
+            (["file-size"], typo, 2),
+            (["file-all"], partial, 0),
+        ])
         self.assertEqual(wrong["first_top_difference"], "boundary")
         self.assertEqual(wrong["differences"]["boundary"]["top"], dict(
             expected=[dict(key="css", sum=10241)], actual=[dict(key="js", sum=10240)]))
         self.assertEqual([r["path"] for r in wrong["added_rows"]], ["main.css", "print.css"])
-        fixed = submit("file-grown", other.replace("1025", "1024"), 0)
         self.assertFalse(any(fixed["differences"].values()))
         self.assertNotIn("added_rows", fixed)
-        invalid = submit("file-grown", other.replace(".extension", "extension"), 2)
         self.assertEqual(invalid, {"error": "line 3, argument 2 (group key) needs a leading dot"})
-        typo = read("examples/size-short.mica").replace(".bytes, 3", ".byte, 3").strip()
-        missing = submit("file-size", typo, 2)
         self.assertEqual(missing, {"error": "invalid record at row 1: missing sum field .byte at line 1 column 47"})
-        # Omitting the small SVG changes the statistics but leaves the first two groups intact.
-        partial = program("at_least(rows, .bytes, 900)", "count_by(selected, .extension, 2)")
-        counts = submit("file-all", partial, 0)
         self.assertIsNone(counts["first_top_difference"])
         self.assertEqual(set(counts["differences"]["original"]), {"matched", "groups"})
         for name in GUIDES:
@@ -1536,5 +1655,30 @@ return report(run, totals)"""
                              {"signature": "schema-migration", "count": 1, "duration_ms": 8000})
 
 
+def run_groups(args):
+    # Preserve separate unittest results for each original invocation. Never
+    # pass an empty list to unittest, which would discover unrelated tests.
+    groups = [[]]
+    for arg in args:
+        if arg == "--next":
+            groups.append([])
+        elif re.fullmatch(r"Walkthrough\.test_\w+", arg):
+            groups[-1].append(arg)
+        else:
+            raise SystemExit(f"expected an explicit walkthrough test, got {arg}")
+    if not all(groups):
+        raise SystemExit("empty walkthrough group")
+    for names in groups:
+        argv = [sys.argv[0], *names]
+        if len(names) > 1 and os.environ.get("MICA_TEST_DURATIONS") == "1":
+            argv.extend(["--durations", "0"])
+        result = unittest.main(argv=argv, verbosity=2, exit=False).result
+        if not result.wasSuccessful():
+            raise SystemExit(1)
+
+
 if __name__ == "__main__":
-    unittest.main(verbosity=2)
+    if "--next" in sys.argv:
+        run_groups(sys.argv[1:])
+    else:
+        unittest.main(verbosity=2)

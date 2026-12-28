@@ -10,6 +10,8 @@ fn owned<'a>(signature: impl Into<Cow<'a, str>>) -> bool {
 #[test]
 fn signatures() {
     let plan = plan::compile(plan::DEFAULT).unwrap();
+    // Both revisions encode the default CI limit as the same JSON number.
+    let limit = serde_json::to_value(plan.limit).unwrap().as_u64().unwrap() as usize;
     for (shape, matched, groups) in [
         ("repeated", 512, 1),
         ("filtered", 0, 0),
@@ -49,7 +51,7 @@ fn signatures() {
         let check = fold(data, &plan).unwrap();
         let s = &check.summary;
         assert_eq!((s.rows, s.matched, s.groups), (512, matched, groups));
-        assert_eq!(s.top.len(), groups.min(plan.limit));
+        assert_eq!(s.top.len(), groups.min(limit));
         assert!(s.top.windows(2).all(|w| w[0].signature < w[1].signature));
 
         // Each fixture is either all borrowed or all owned at parse time.

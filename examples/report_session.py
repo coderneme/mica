@@ -1,0 +1,103 @@
+"""Use one local Mica process for decisions that depend on earlier reports."""
+from contextlib import contextmanager
+from hashlib import sha256
+import json
+import subprocess as sp
+import tempfile
+
+
+def read_report(line, request_id, expected=None, *, select=False):
+    """Match the entire reply to the host's copy of the approved request."""
+    if not line.endswith(b"\n"):
+        raise ValueError("incomplete Mica reply")
+    reply = json.loads(line)
+    if not isinstance(reply, dict) or reply.get("id") != request_id:
+        raise ValueError("unexpected Mica reply ID")
+    if set(reply) == {"id", "error"}:
+        raise ValueError(reply["error"])
+    if expected is not None:
+        actual = (reply.pop("program_sha256", None), reply.pop("input_sha256", None))
+        if actual != expected:
+            raise ValueError("unexpected Mica receipt")
+    if select:
+        # Pass the original text across the host without parsing any row.
+        if not isinstance(reply.get("jsonl"), str):
+            raise ValueError("expected a selection")
+        raw = reply.pop("jsonl").encode("utf-8")
+        if expected is not None and reply.pop("output_sha256", None) != sha256(raw).hexdigest():
+            raise ValueError("unexpected selection digest")
+        if set(reply) != {"id"} or (raw and not raw.endswith(b"\n")):
+            raise ValueError("expected one complete selection")
+        return raw
+    if set(reply) != {"id", "summary"} or not isinstance(reply["summary"], dict):
+        raise ValueError("expected one report")
+    return reply["summary"]
+
+
+@contextmanager
+def report_session(command, *, approvals=None, allow_select=False):
+    """For forwarded replies keep (program, input) digests by ID in the host."""
+    options = ["--session"]
+    if allow_select:
+        options.append("--allow-select")
+    if approvals is not None:
+        options.append("--receipts")
+    with sp.Popen([*command, *options], stdin=sp.PIPE, stdout=sp.PIPE) as proc:
+        def report(request_id, raw, *, select=False, **rule):
+            if select and not allow_select:
+                raise ValueError("selection requires allow_select")
+            digest = sha256(raw).hexdigest()
+            expected = None
+            if approvals is not None:
+                expected = approvals[request_id]
+                if digest != expected[1] or rule.get("program_sha256", expected[0]) != expected[0]:
+                    raise ValueError("unapproved Mica input or rule")
+            item = dict(id=request_id, jsonl=raw.decode("utf-8"), input_sha256=digest, **rule)
+            wire = json.dumps(item, ensure_ascii=False, separators=(",", ":")).encode() + b"\n"
+            proc.stdin.write(wire)
+            proc.stdin.flush()
+            return read_report(proc.stdout.readline(), request_id, expected, select=select)
+
+        yield report
+        proc.stdin.close()
+        if proc.stdout.read() or proc.wait() != 0:
+            raise ValueError("unexpected output or unsuccessful Mica session")
+
+
+def decisions():
+    from decision import action, stages
+    from peak_batch import BIN
+
+    source = 'jsonl.at_least(.bytes,$minimum)\njsonl.count_value(.extension,"js")'
+    fields = ".bytes:int,.extension:text"
+    limits = (8192, 2048)
+    rules = [dict(script=source, fields=fields, args=[f"minimum={n}"]) for n in limits]
+    checks = [dict(id=f"limit-{n}", **rule) for n, rule in zip(limits, rules, strict=True)]
+    with tempfile.TemporaryDirectory() as home:
+        cmd = [BIN, "--home", home, "--quote-wide-ints"]
+        approved = sp.check_output([*cmd, "check", "--scripts", "--pin"],
+                                   input=json.dumps(checks).encode())
+        for n, rule, pin in zip(limits, rules, json.loads(approved)["items"], strict=True):
+            want = dict(at_least=dict(field="bytes", value=n), count_by="extension",
+                        only_key="js", limit=1, wait=False)
+            if pin["id"] != f"limit-{n}" or pin["plan"] != want or pin["output_integers"] != "quote_wide":
+                raise ValueError("unexpected build rule")
+            rule["program_sha256"] = pin["program_sha256"]
+
+        (first, _, _), (grown, _, _), _ = stages()
+        approvals = {
+            "initial": (rules[0]["program_sha256"], sha256(first).hexdigest()),
+            "grown": (rules[0]["program_sha256"], sha256(grown).hexdigest()),
+            "lower": (rules[1]["program_sha256"], sha256(grown).hexdigest()),
+        }
+        with report_session([*cmd, "run", "--scripts"], approvals=approvals) as report:
+            results = [action(report("initial", first, **rules[0])["matched"])]
+            if results[-1] == "clear":
+                results.append(action(report("grown", grown, **rules[0])["matched"]))
+            if results[-1] == "review":
+                results.append(action(report("lower", grown, **rules[1])["matched"]))
+        return results
+
+
+if __name__ == "__main__":
+    print(json.dumps(decisions()))

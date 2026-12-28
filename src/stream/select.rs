@@ -1,17 +1,15 @@
 //! A local selection produces JSONL. No selected rows enter the job store.
-use super::{visit, Text, MAX_INPUT};
-use crate::plan::{Kind, Selection};
+use super::required::{RequiredRows, Value};
+use super::{visit, IntTest, Source, Text, COUNT_TAG, MAX_INPUT, ROW_LIMIT};
+use crate::plan::{Kind, Selected, Selection};
+use crate::JsonIntegers;
 use anyhow::{ensure, Context, Result};
 use serde::{
     de::{Error, IgnoredAny, MapAccess, Visitor},
     Deserializer, Serialize, Serializer,
 };
-use std::{
-    borrow::Cow,
-    collections::HashMap,
-    fmt,
-    io::{BufReader, Read},
-};
+use smallvec::SmallVec;
+use std::{borrow::Cow, collections::HashMap, fmt};
 
 #[derive(Clone, Serialize)]
 #[serde(untagged)]
@@ -20,108 +18,186 @@ enum Cell<'a> {
     Int(i64),
 }
 
+type Cells<'a> = SmallVec<[Option<Cell<'a>>; 4]>;
+
 enum ReadAs<'a> {
     Text(Option<&'a str>),
-    Int(Option<i64>),
+    Int(Option<IntTest>),
+}
+
+struct Column<'a> {
+    name: &'a str,
+    read: ReadAs<'a>,
+    required: Option<usize>,
+    seen: bool,
 }
 
 // Output fields come first. A filter either tightens an existing slot or
-// adds a private one after the output. Each field is decoded exactly once.
+// adds a private one after the output. Check presence in this reusable
+// layout so validation-only fields never widen the per-row output buffer.
 struct Layout<'a> {
+    integers: JsonIntegers,
+    required: RequiredRows<'a>,
     index: HashMap<&'a str, usize>,
-    fields: Vec<(&'a str, ReadAs<'a>)>,
+    fields: Vec<Column<'a>>,
+    output_width: usize,
 }
 
 impl<'a> Layout<'a> {
     fn new(plan: &'a Selection) -> Self {
-        let mut fields = Vec::new();
-        let mut index = HashMap::new();
-        let mut add = |name: &'a str, kind: ReadAs<'a>| {
+        let mut fields = Vec::<Column<'a>>::new();
+        let mut index = HashMap::<_, usize>::new();
+        let mut add = |name: &'a str, kind: ReadAs<'a>, required: Option<usize>| {
             if let Some(&i) = index.get(name) {
-                fields[i] = (name, kind);
+                fields[i].read = kind;
+                if required.is_some() {
+                    fields[i].required = required;
+                }
             } else {
                 index.insert(name, fields.len());
-                fields.push((name, kind));
+                fields.push(Column {
+                    name,
+                    read: kind,
+                    required,
+                    seen: false,
+                });
             }
         };
+        let read = |kind| match kind {
+            Kind::Text => ReadAs::Text(None),
+            Kind::Int => ReadAs::Int(None),
+        };
         for col in &plan.select {
-            add(
-                &col.field,
-                match col.kind {
-                    Kind::Text => ReadAs::Text(None),
-                    Kind::Int => ReadAs::Int(None),
-                },
-            );
+            add(&col.field, read(col.kind), None);
         }
-        for f in &plan.filters.at_least {
-            add(&f.field, ReadAs::Int(Some(f.value)));
+        let required = RequiredRows::new(&plan.filters, |field, slot| {
+            add(&field.name, read(field.kind), Some(slot));
+        });
+        for (field, test) in IntTest::filters(&plan.filters.row) {
+            add(field, ReadAs::Int(Some(test)), None);
         }
-        for f in &plan.filters.equals {
-            add(&f.field, ReadAs::Text(Some(&f.value)));
+        for f in &plan.filters.row.equals {
+            add(&f.field, ReadAs::Text(Some(&f.value)), None);
         }
-        Self { index, fields }
+        Self {
+            integers: plan.filters.input_integers,
+            required,
+            index,
+            fields,
+            output_width: plan.select.len(),
+        }
     }
 }
 
-impl<'de> Visitor<'de> for &Layout<'_> {
-    type Value = Option<Vec<Option<Cell<'de>>>>;
+impl<'de> Visitor<'de> for &mut Layout<'_> {
+    type Value = Option<Cells<'de>>;
 
     fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.write_str("an object with the fields selected by the script")
     }
 
     fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
-        let mut cells = vec![None; self.fields.len()];
+        let mut cells = Cells::from_elem(None, self.output_width);
         let mut keep = true;
         while let Some(Text(name)) = map.next_key()? {
             let Some(&i) = self.index.get(name.as_ref()) else {
                 map.next_value::<IgnoredAny>()?;
                 continue;
             };
-            if cells[i].is_some() {
+            let column = &mut self.fields[i];
+            if std::mem::replace(&mut column.seen, true) {
                 return Err(M::Error::custom(format_args!("duplicate field .{name}")));
             }
-            cells[i] = Some(match self.fields[i].1 {
-                ReadAs::Int(lower) => {
-                    let n = map.next_value::<i64>().map_err(|_| {
+            let cell = match column.read {
+                ReadAs::Int(filter) => {
+                    let n = self.integers.read(&mut map, &name).map_err(|err| {
+                        if self.integers == JsonIntegers::QuoteWide {
+                            return err;
+                        }
                         M::Error::custom(format_args!(
                             "field .{name} must be a signed 64-bit integer"
                         ))
                     })?;
-                    keep &= lower.is_none_or(|bound| n >= bound);
+                    if let Some(slot) = column.required {
+                        self.required.observe::<M::Error>(slot, Value::Int(n))?;
+                    }
+                    keep &= filter.is_none_or(|test| test.matches(n));
                     Cell::Int(n)
                 }
                 ReadAs::Text(target) => {
                     let Text(s) = map.next_value().map_err(|_| {
                         M::Error::custom(format_args!("field .{name} must be text"))
                     })?;
+                    if let Some(slot) = column.required {
+                        self.required.observe::<M::Error>(slot, Value::Text(&s))?;
+                    }
                     keep &= target.is_none_or(|wanted| s == wanted);
                     Cell::Text(s)
                 }
-            });
+            };
+            if let Some(output) = cells.get_mut(i) {
+                *output = Some(cell);
+            }
         }
-        if let Some(i) = cells.iter().position(Option::is_none) {
-            let name = self.fields[i].0;
-            return Err(M::Error::custom(format_args!("missing field .{name}")));
+        for column in &mut self.fields {
+            if !std::mem::take(&mut column.seen) {
+                return Err(M::Error::custom(format_args!(
+                    "missing field .{}",
+                    column.name
+                )));
+            }
         }
         Ok(keep.then_some(cells))
     }
 }
 
-pub fn select(input: &mut dyn Read, plan: &Selection) -> Result<Vec<u8>> {
-    let layout = Layout::new(plan);
+// Sending a selection and checking its decoded values use the same wire
+// format, including field order, escaped text and quoted wide integers.
+pub(super) fn write_row(
+    out: &mut impl std::io::Write,
+    fields: &[Selected],
+    cells: impl IntoIterator<Item = impl Serialize>,
+    integers: JsonIntegers,
+) -> Result<()> {
+    let names = fields.iter().map(|col| &col.field);
+    serde_json::Serializer::with_formatter(&mut *out, integers).collect_map(names.zip(cells))?;
+    out.write_all(b"\n")?;
+    Ok(())
+}
+
+pub(super) fn write_count(out: &mut impl std::io::Write, rows: u64) -> Result<()> {
+    serde_json::to_writer(&mut *out, &(COUNT_TAG, rows))?;
+    out.write_all(b"\n")?;
+    Ok(())
+}
+
+pub(super) fn select(
+    input: &mut dyn Source,
+    plan: &Selection,
+    integers: JsonIntegers,
+) -> Result<Vec<u8>> {
+    let mut layout = Layout::new(plan);
+    let integers = plan.output_integers.with_request(integers);
     // Stage only encoded output. A bad last row must not publish a valid prefix.
     let mut output = Vec::new();
-    visit(BufReader::with_capacity(32768, input), |line, n| {
+    let mut selected = 0u64;
+    let scanned = visit(input, plan.filters.input_counted, |line, n| {
         let mut de = serde_json::Deserializer::from_slice(line);
         let row = (&mut de)
-            .deserialize_map(&layout)
+            .deserialize_map(&mut layout)
             .with_context(|| format!("invalid record at row {n}"))?;
         de.end().with_context(|| format!("extra data at row {n}"))?;
-        if let Some(cells) = row {
-            let names = plan.select.iter().map(|col| &col.field);
-            serde_json::Serializer::new(&mut output).collect_map(names.zip(cells))?;
-            output.push(b'\n');
+        let compared = layout.required.end_row(n)?;
+        if let Some(cells) = row.filter(|_| compared.keep) {
+            let start = output.len();
+            write_row(&mut output, &plan.select, &cells, integers)?;
+            if plan.output_counted {
+                ensure!(
+                    output.len() - start <= ROW_LIMIT,
+                    "selected record too large on row {n}"
+                );
+                selected += 1;
+            }
             ensure!(
                 output.len() as u64 <= MAX_INPUT,
                 "output budget exceeded on row {n}"
@@ -129,6 +205,14 @@ pub fn select(input: &mut dyn Read, plan: &Selection) -> Result<Vec<u8>> {
         }
         Ok(())
     })?;
+    layout.required.finish(scanned.rows)?;
+    if plan.output_counted {
+        write_count(&mut output, selected)?;
+        ensure!(
+            output.len() as u64 <= MAX_INPUT,
+            "output budget exceeded at final row count"
+        );
+    }
     Ok(output)
 }
 
@@ -141,7 +225,50 @@ mod tests {
         let Local::Rows(plan) = compile_local(script)? else {
             panic!("expected a local selection");
         };
-        select(&mut input.as_bytes(), &plan)
+        select(&mut input.as_bytes(), &plan, JsonIntegers::Numbers)
+    }
+
+    #[test]
+    fn inline_and_wider_selections() {
+        let input = br#"{"event_id":9007199254740993,"units":2,"stage":"check","tool":"te\u0073t","duration_ms":50}"#;
+        let filters = "jsonl.equals(.stage, \"check\")\njsonl.at_least(.duration_ms, 50)";
+        for (columns, spilled, expected) in [
+            (
+                ".tool: text, .units: int",
+                false,
+                r#"{"tool":"test","units":2}"#,
+            ),
+            (
+                ".tool: text, .units: int, .event_id: int",
+                false,
+                r#"{"tool":"test","units":2,"event_id":"9007199254740993"}"#,
+            ),
+            (
+                ".tool: text, .units: int, .event_id: int, .duration_ms: int",
+                false,
+                r#"{"tool":"test","units":2,"event_id":"9007199254740993","duration_ms":50}"#,
+            ),
+            (
+                ".tool: text, .units: int, .event_id: int, .duration_ms: int, .stage: text",
+                true,
+                r#"{"tool":"test","units":2,"event_id":"9007199254740993","duration_ms":50,"stage":"check"}"#,
+            ),
+        ] {
+            let source = format!("{filters}\njsonl.select({columns})");
+            let Local::Rows(plan) = compile_local(&source).unwrap() else {
+                panic!("expected selection");
+            };
+            let cells = serde_json::Deserializer::from_slice(input)
+                .deserialize_map(&mut Layout::new(&plan))
+                .unwrap()
+                .unwrap();
+            assert_eq!(cells.len(), plan.select.len());
+            assert_eq!(cells.spilled(), spilled);
+            let output = select(&mut &input[..], &plan, JsonIntegers::QuoteWide).unwrap();
+            assert_eq!(output, format!("{expected}\n").as_bytes());
+            let invalid = [&input[..], b"\n{\"stage\":\"other\",\"duration_ms\":0}"].concat();
+            assert!(select(&mut &invalid[..], &plan, JsonIntegers::QuoteWide).is_err());
+        }
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! Local rule change. All sources and rules are fixed and owned by the host.
 use anyhow::{ensure, Context, Result};
-use mica_runtime::Program;
+use mica_runtime::{FieldType, JsonIntegers, Program};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{collections::BTreeMap, hint::black_box, time::Instant};
@@ -53,14 +53,58 @@ type Count = fn(&Program, &[u8]) -> Result<u64>;
 // returned to the caller. The previous program is still available for reuse.
 fn apply(
     active: &mut Option<Program>,
-    change: Option<&str>,
+    change: Option<(&str, i64)>,
     data: &[u8],
     count: Count,
 ) -> Result<u64> {
-    let Some(source) = change else {
+    let Some((source, minimum)) = change else {
         return count(active.as_ref().context("no rule installed")?, data);
     };
-    let candidate = Program::compile(source)?;
+    let candidate = Program::compile_for(source, |name| match name {
+        "extension" | "path" => Some(FieldType::Text),
+        "bytes" => Some(FieldType::Int),
+        _ => None,
+    })?;
+    let spec = candidate.report_spec().context("expected a JSONL report")?;
+    ensure!(spec.require_sum.is_none(), "no sum range approved");
+    let conditions = spec.conditions;
+    ensure!(
+        conditions.input_integers == JsonIntegers::Numbers,
+        "expected JSON numbers"
+    );
+    ensure!(!conditions.input_counted, "expected plain JSONL");
+    ensure!(
+        conditions.require_selection.is_none(),
+        "no selection digest approved"
+    );
+    ensure!(
+        conditions.require_unique.is_empty(),
+        "no identity constraint approved"
+    );
+    ensure!(
+        conditions.require_rows.is_empty(),
+        "no required rows approved"
+    );
+    ensure!(
+        conditions.require_ranges.is_empty(),
+        "no input ranges approved"
+    );
+    ensure!(
+        conditions.equals_int.is_empty(),
+        "no integer equality approved"
+    );
+    ensure!(
+        conditions.above.is_empty() && conditions.compare_int.is_empty(),
+        "no additional integer comparisons approved"
+    );
+    ensure!(
+        conditions.equals == BTreeMap::from([("extension", "js")]),
+        "expected only the js extension"
+    );
+    ensure!(
+        conditions.at_least == BTreeMap::from([("bytes", minimum)]),
+        "expected a single .bytes minimum of {minimum}"
+    );
     let hits = count(&candidate, data)?;
     *active = Some(candidate);
     Ok(hits)
@@ -91,6 +135,7 @@ fn main() -> Result<()> {
                 let mut times = Vec::new();
                 for (raw, records, limit, change, expected) in cases {
                     let (raw, records, limit, change) = black_box((raw, records, limit, change));
+                    let change = change.map(|source| (source, limit));
                     let start = Instant::now();
                     let large = |f: &File<'_>| f.extension == "js" && f.bytes >= limit;
                     let hits = match (read, decoded) {
@@ -132,12 +177,38 @@ fn main() -> Result<()> {
 #[test]
 fn rejected_change_keeps_previous_rule() -> Result<()> {
     let mut active = None;
-    assert_eq!(apply(&mut active, Some(DEFAULT), GROWN, matched)?, 1);
+    assert_eq!(
+        apply(&mut active, Some((DEFAULT, 8192)), GROWN, matched)?,
+        1
+    );
     let wrong = LOWER.replace(".bytes", ".byte");
-    let error = apply(&mut active, Some(&wrong), GROWN, matched).unwrap_err();
-    assert!(format!("{error:#}").contains(".byte"));
+    let error = apply(&mut active, Some((&wrong, 2048)), GROWN, matched).unwrap_err();
+    assert_eq!(error.to_string(), "line 1, argument 1: unknown field .byte");
     assert_eq!(apply(&mut active, None, GROWN, matched)?, 1);
-    assert_eq!(apply(&mut active, Some(LOWER), GROWN, matched)?, 2);
+    let wrong_target = DEFAULT.replace(".extension", ".path");
+    let candidate = Program::compile(&wrong_target)?;
+    assert_eq!(candidate.matched(BUILD)?, 0);
+    assert_eq!(candidate.matched(GROWN)?, 0);
+    for change in [
+        wrong_target,
+        DEFAULT.replace("at_least", "equals"),
+        DEFAULT.replace("at_least", "above"),
+        format!("jsonl.above(.units, .bytes)\n{DEFAULT}"),
+        format!("jsonl.read(\"quote_wide\")\n{DEFAULT}"),
+        format!("jsonl.require_unique(.path: text)\n{DEFAULT}"),
+        format!("jsonl.read(\"counted\")\n{DEFAULT}"),
+        format!("jsonl.require_row(.path == \"app.js\")\n{DEFAULT}"),
+        DEFAULT.replace("\"js\"", "\"JS\""),
+        format!("jsonl.equals(.path, \"vendor.js\")\n{DEFAULT}"),
+        LOWER.to_owned(),
+    ] {
+        assert!(apply(&mut active, Some((&change, 8192)), BUILD, matched).is_err());
+        assert_eq!(decide(apply(&mut active, None, GROWN, matched)?), "review");
+    }
+    let incomplete = br#"{"extension":"js"}"#;
+    assert!(apply(&mut active, Some((LOWER, 2048)), incomplete, matched).is_err());
+    assert_eq!(apply(&mut active, None, GROWN, matched)?, 1);
+    assert_eq!(apply(&mut active, Some((LOWER, 2048)), GROWN, matched)?, 2);
     assert_eq!(apply(&mut active, None, BUILD, matched)?, 2);
     Ok(())
 }

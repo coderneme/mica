@@ -1,0 +1,244 @@
+//! A selection may narrow the input only if it keeps every row the next
+//! script can use. Compare the bound predicates, never a sample of the input.
+use super::*;
+
+fn value<'a, T>(terms: &'a [Condition<T>], field: &str) -> Option<&'a T> {
+    // RowRequirement::add keeps each list in field order across bindings.
+    let i = terms
+        .binary_search_by(|c| c.field.as_str().cmp(field))
+        .ok()?;
+    Some(&terms[i].value)
+}
+
+impl RowRequirement {
+    pub(super) fn unrestricted(&self) -> bool {
+        self.equals.is_empty()
+            && self.equals_int.is_empty()
+            && self.above.is_empty()
+            && self.compare_int.is_empty()
+            && self.at_least.iter().all(|c| c.value == i64::MIN)
+    }
+
+    pub(super) fn floor(&self, field: &str) -> i64 {
+        // Above MAX is rejected on every row predicate, also after binding.
+        if let Some(n) = value(&self.above, field) {
+            return n + 1;
+        }
+        value(&self.at_least, field)
+            .or_else(|| value(&self.equals_int, field))
+            .copied()
+            .unwrap_or(i64::MIN)
+    }
+
+    fn implies_pair(&self, need: &ColumnTest) -> bool {
+        self.compare_int.iter().any(|test| {
+            let same = test.field == need.field && test.other == need.other;
+            let reversed = test.field == need.other && test.other == need.field;
+            (same && (test.op == need.op || need.op == ColumnOp::AtLeast))
+                || (reversed && test.op == ColumnOp::Equals && need.op != ColumnOp::Above)
+        })
+    }
+
+    // The downstream conjunction must imply every upstream predicate.
+    // A named aggregate selects a single text key before counting matches.
+    // An indicator's misses contribute to its denominator. No group
+    // condition (count_if, indicator or minimum) can narrow these rows.
+    fn covers(
+        &self,
+        downstream: &Self,
+        key: Option<(&str, &str)>,
+        needed: impl std::fmt::Display,
+    ) -> Result<()> {
+        for c in &self.equals {
+            ensure!(
+                value(&downstream.equals, &c.field) == Some(&c.value)
+                    || key == Some((&c.field, &c.value)),
+                "upstream jsonl.equals on .{} may discard {needed}",
+                c.field
+            );
+        }
+        for c in &self.equals_int {
+            // In a signed 64-bit column, >= MAX permits exactly one value.
+            ensure!(
+                value(&downstream.equals_int, &c.field) == Some(&c.value)
+                    || (c.value == i64::MAX && downstream.floor(&c.field) == i64::MAX),
+                "upstream jsonl.equals on .{} may discard {needed}",
+                c.field
+            );
+        }
+        for c in &self.at_least {
+            ensure!(
+                downstream.floor(&c.field) >= c.value,
+                "upstream jsonl.at_least on .{} may discard {needed}",
+                c.field
+            );
+        }
+        for c in &self.above {
+            ensure!(
+                downstream.floor(&c.field) > c.value,
+                "upstream jsonl.above on .{} may discard {needed}",
+                c.field
+            );
+        }
+        for c in &self.compare_int {
+            ensure!(
+                downstream.implies_pair(c),
+                "upstream comparison of .{} and .{} may discard {needed}",
+                c.field,
+                c.other
+            );
+        }
+        Ok(())
+    }
+}
+
+impl Columns {
+    // Use exactly the same prior population for upstream coverage and
+    // conditional counts. The current period equality must be replaced.
+    pub(super) fn prior_rows(&self) -> Result<Option<RowRequirement>> {
+        let Some((name, prior)) = self.prior() else {
+            return Ok(None);
+        };
+        let mut rows = (*self.filters.row).clone();
+        match prior {
+            PriorValue::Int(n) => {
+                rows.equals_int
+                    .iter_mut()
+                    .find(|c| c.field == name)
+                    .context("missing current integer equality")?
+                    .value = *n;
+            }
+            PriorValue::Text(s) => {
+                rows.equals
+                    .iter_mut()
+                    .find(|c| c.field == name)
+                    .context("missing current text equality")?
+                    .value
+                    .clone_from(s);
+            }
+        }
+        Ok(Some(rows))
+    }
+
+    // A partial always describes at least one observation. Do not turn a
+    // filter or presence test outside that domain into an empty decision.
+    pub(super) fn check_partial_count(&self) -> Result<()> {
+        let Some(name) = self.aggregate.partial_count() else {
+            return Ok(());
+        };
+        let domain = 1..=i64::from(u32::MAX);
+        let compatible = |row: &RowRequirement| {
+            value(&row.equals_int, name).is_none_or(|n| domain.contains(n))
+                && row.floor(name) <= *domain.end()
+        };
+        ensure!(
+            compatible(&self.filters.row)
+                && self.filters.required_rows().iter().all(compatible)
+                && self.filters.required_ranges().iter().all(|r| {
+                    let bounds = r.bounds.constants();
+                    r.field != name
+                        || (bounds.max >= *domain.start() && bounds.min <= *domain.end())
+                }),
+            "input condition conflicts with totals count .{name} (1..{})",
+            u32::MAX
+        );
+        Ok(())
+    }
+}
+
+impl Local {
+    fn consumer(&self) -> (&Predicates, Option<(&str, &str)>) {
+        match self {
+            Self::Rows(rows) => (&rows.filters, None),
+            Self::Report(Plan {
+                query: Query::Records(cols),
+                ..
+            }) => (&cols.filters, cols.named_key()),
+            _ => unreachable!("a selection can only feed a typed JSONL script"),
+        }
+    }
+
+    pub(super) fn check_identity(&self, upstream: &[Selected]) -> Result<()> {
+        // Uniqueness runs before downstream filters. Moving the same check
+        // before upstream filtering protects even duplicates outside the query.
+        let required = self.consumer().0.identity();
+        ensure!(
+            required.is_empty()
+                || (required.len() == upstream.len() && required.iter().all(|c| upstream.contains(c))),
+            "upstream filtering may hide duplicates from downstream jsonl.require_unique, check the same identity before filtering"
+        );
+        Ok(())
+    }
+
+    pub(super) fn check_matches(
+        &self,
+        upstream: &RowRequirement,
+        ranges: &[InputRange],
+    ) -> Result<()> {
+        let (filters, key) = self.consumer();
+        // A row dropped upstream could be the only out-of-range row.
+        // Check every original value against equal or tighter bounds.
+        if let Self::Report(Plan {
+            query: Query::Records(cols),
+            ..
+        }) = self
+        {
+            // An upstream selection must keep both populations, even
+            // when the current key set happens to match the remaining keys.
+            if let Some(rows) = cols.prior_rows()? {
+                upstream.covers(&rows, key, "same_metric comparison rows")?;
+            }
+            let counts = cols.aggregate.partial_count().map(|n| ("totals count", n));
+            let bases = cols
+                .per_group
+                .iter()
+                .filter_map(GroupThreshold::denominator_field)
+                .map(|n| ("per_group denominator", n));
+            for (role, name) in counts.into_iter().chain(bases) {
+                ensure!(
+                    ranges.iter().any(|r| {
+                        let bounds = r.bounds.constants();
+                        r.field == name && bounds.min >= 1 && bounds.max <= i64::from(u32::MAX)
+                    }),
+                    "upstream filtering may hide an invalid {role} on .{name}, check jsonl.require_range(.{name}, 1, {}) before filtering", u32::MAX
+                );
+            }
+        }
+        for need in filters.required_ranges() {
+            ensure!(
+                !need.complete,
+                "upstream filtering may drop required .{} values or hide duplicates, check the complete interval before filtering",
+                need.field
+            );
+            // A different column could be less restrictive on a discarded
+            // row. Only identical selectors prove a required column bound.
+            let covered = ranges.iter().any(|r| {
+                r.field == need.field
+                    && match &need.bounds.min {
+                        InputBound::Integer(n) => r.bounds.constants().min >= *n,
+                        bound => &r.bounds.min == bound,
+                    }
+                    && match &need.bounds.max {
+                        InputBound::Integer(n) => r.bounds.constants().max <= *n,
+                        bound => &r.bounds.max == bound,
+                    }
+            });
+            ensure!(
+                covered,
+                "upstream filtering may hide a violation of jsonl.require_range on .{}, check the same or tighter bounds before filtering",
+                need.field
+            );
+        }
+        upstream.covers(&filters.row, key, "downstream matches")?;
+        // Each required row is independent of the main query and of the
+        // other requirements. It must survive even if it cannot be counted.
+        for (i, row) in filters.required_rows().iter().enumerate() {
+            upstream.covers(
+                row,
+                None,
+                format_args!("downstream jsonl.require_row #{}", i + 1),
+            )?;
+        }
+        Ok(())
+    }
+}

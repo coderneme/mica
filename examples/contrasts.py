@@ -50,6 +50,20 @@ def run(folder, script, data):
     return json.loads(sp.check_output([BIN, "--home", folder, "run", path], input=data))
 
 
+def run_fixed(folder, cases):
+    """Only independent, checked-in scripts and their public fixtures."""
+    jobs = [dict(id=key, script=rule, jsonl=raw.decode("utf-8"), input_sha256=sha256(raw).hexdigest())
+            for key, rule, raw in cases]
+    wire = json.dumps(jobs, ensure_ascii=False, separators=(",", ":")).encode()
+    cmd = [BIN, "--home", folder, "run", "--scripts", "--input-sha256", sha256(wire).hexdigest()]
+    result = json.loads(sp.check_output(cmd, input=wire))
+    if (result["scripts_compiled"] != len({j["script"] for j in jobs})
+            or result["input_scans"] != len(jobs)
+            or [r["id"] for r in result["items"]] != [j["id"] for j in jobs]):
+        raise ValueError("unexpected script coverage or order")
+    return {r["id"]: r["summary"] for r in result["items"]}
+
+
 def difference(expected, other):
     return sorted(k for k in expected.keys() | other.keys()
                   if k not in expected or k not in other or expected[k] != other[k])
@@ -69,7 +83,7 @@ def compare(folder):
     # Original reference outputs are checked against the live CLI by test_script_tasks.
     # Reuse those outputs here. Each task needs just three more local scans.
     saved = json.loads((HERE.parent / "evidence/tasks.json").read_text())["results"]
-    rows = []
+    work, jobs = [], []
     for (task, source, code, expected), original in zip(cases(), saved, strict=True):
         data = source.read_bytes()
         if (task, source.name, sha256(data).hexdigest(), code, expected) != (
@@ -78,13 +92,19 @@ def compare(folder):
             raise ValueError(f"{task}: stale reference record")
         kind, other = alternative(task)
         extended = extend(task, data)
-        reference = run(folder, code, extended)
+        work.append((task, kind, original, expected, extended))
+        for label, rule, raw in [("ref", code, extended), ("one", other, data), ("two", other, extended)]:
+            jobs.append((f"{task}.{label}", rule, raw))
+    reports = run_fixed(folder, jobs)
+    rows = []
+    for task, kind, original, expected, extended in work:
+        reference = reports[task+".ref"]
         for result, want in [(original["summary"], expected), (reference, answer(task, extended))]:
             if {k: result[k] for k in RESULT} != want:
                 raise ValueError(f"{task}: reference differs from Python")
         rows.append(dict(id=task, change=kind,
-                         original=difference(original["summary"], run(folder, other, data)),
-                         extended=difference(reference, run(folder, other, extended))))
+                         original=difference(original["summary"], reports[task+".one"]),
+                         extended=difference(reference, reports[task+".two"])))
     return dict(driver="examples/contrasts.py", tasks=len(rows), model_calls=0,
                 extra_rows=EXTRA, result_fields=sorted(RESULT),
                 original=counts(rows, "original"), extended=counts(rows, "extended"),

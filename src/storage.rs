@@ -15,8 +15,9 @@ use std::{
 const MAX_DB_PAGES: u64 = 8192;
 const MAX_INPUT_BYTES: u64 = 1 << 40;
 const DEFAULT_INPUT_BYTES: u64 = 256 * 1024 * 1024;
+pub const STORE_VERSION: i64 = 5;
 
-// The stdin command only needs a home for shared scan slots.
+// A plain stdin scan only needs a home for shared scan slots.
 pub fn prepare_dir(path: &Path, name: &str) -> Result<()> {
     ensure!(!path.as_os_str().is_empty(), "empty {name}");
     fs::DirBuilder::new()
@@ -54,6 +55,27 @@ pub fn migrate(db: &Connection) -> Result<()> {
         params![DEFAULT_INPUT_BYTES, MAX_DB_PAGES],
     )?;
     db.execute_batch("PRAGMA user_version=3;")?;
+    Ok(())
+}
+
+// Advance in the same transaction as the first job needing the new
+// contract. Older clients must refuse to open the store: version 3 misses
+// files in ordered lists and versions 3 and 4 accept arbitrary replies.
+pub fn enable_job_format(tx: &rusqlite::Transaction<'_>, positions: bool) -> Result<()> {
+    let version: i64 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if version == 3 {
+        tx.execute_batch(
+            "CREATE VIEW job_inputs AS
+             SELECT state, input, input_digest FROM jobs WHERE input NOT LIKE '[%'
+             UNION ALL
+             SELECT j.state, part.value ->> 'input', part.value ->> 'input_sha256'
+             FROM jobs j, json_each(CASE WHEN j.input LIKE '[%' THEN j.input ELSE '[]' END) part;
+             PRAGMA user_version=4;",
+        )?;
+    }
+    if positions && version < 5 {
+        tx.execute_batch("PRAGMA user_version=5;")?;
+    }
     Ok(())
 }
 
@@ -140,17 +162,31 @@ fn inventory(home: &Path) -> Result<Inventory> {
     Ok(result)
 }
 
-// A manifest can run before the first stored job. Honor existing limits
-// without creating a database or migrating a home to read its policy.
-fn input_limit(home: &Path) -> Result<u64> {
+// Read a saved reference or input policy without initializing or migrating a store.
+pub fn read_only(home: &Path) -> Result<Option<Connection>> {
+    ensure!(
+        home.symlink_metadata()?.is_dir(),
+        "home must be a real directory"
+    );
     let path = home.join("jobs.sqlite");
     if !database_exists(&path)? {
-        return Ok(DEFAULT_INPUT_BYTES);
+        return Ok(None);
     }
     let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    ensure!(version == 3, "expected a version 3 store for input limits");
-    Ok(policy(&db)?.0)
+    ensure!(
+        (3..=STORE_VERSION).contains(&version),
+        "expected a version 3 through 5 store"
+    );
+    Ok(Some(db))
+}
+
+// A manifest can run before the first stored job.
+fn input_limit(home: &Path) -> Result<u64> {
+    match read_only(home)? {
+        Some(db) => Ok(policy(&db)?.0),
+        None => Ok(DEFAULT_INPUT_BYTES),
+    }
 }
 
 /// Hold the guard through the scan and any corresponding commits.
@@ -233,8 +269,13 @@ pub fn prune(home: &Path, db: &Connection, input: &str, apply: Option<&str>) -> 
     let _lock = input_lock(home, true)?;
     let file = stream::open_input(home, input)?;
     let before = file.metadata()?;
+    let inputs = match db.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))? {
+        3 => "jobs",
+        4..=STORE_VERSION => "job_inputs",
+        _ => bail!("incompatible database version"),
+    };
     let waiting: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM jobs WHERE input=?1 AND state='waiting')",
+        &format!("SELECT EXISTS(SELECT 1 FROM {inputs} WHERE input=?1 COLLATE NOCASE AND state='waiting')"),
         [input],
         |r| r.get(0),
     )?;
@@ -247,7 +288,7 @@ pub fn prune(home: &Path, db: &Connection, input: &str, apply: Option<&str>) -> 
     );
     let digest = format!("{:x}", hash.finalize());
     let known: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM jobs WHERE input=?1 AND input_digest=?2 AND state!='waiting')",
+        &format!("SELECT EXISTS(SELECT 1 FROM {inputs} WHERE input=?1 AND input_digest=?2 AND state!='waiting')"),
         params![input, digest],
         |r| r.get(0),
     )?;

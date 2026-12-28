@@ -1,218 +1,1754 @@
 //! Project only the columns named by the script. An unselected value never
 //! becomes a JSON tree, and a group key is borrowed whenever possible.
-use super::{entry, keep_best, valid_key, visit, Analysis, Groups, Text, GROUP_LIMIT};
-use crate::plan::{Aggregate, Columns, Condition};
+use super::keys::{self, Part, Parts};
+use super::required::{RequiredRows, Value};
+use super::{entry, valid_key, visit, Groups, IntTest, Source, SummaryBytes, Text, GROUP_LIMIT};
+use crate::plan::{
+    compare_ratios, Aggregate, Columns, CountIf, GroupColumns, GroupField, GroupLimit, GroupOrder,
+    GroupThreshold, GroupUpperBound, InputBound, IntegerBounds, MeanBound, Measures, Plan,
+    PriorValue, RankSource, RequiredField, SortField, TopRange,
+};
+use crate::{plan::Kind, GroupBound, JsonIntegers, MergedLimitExceeded, SplitTie};
 use anyhow::{ensure, Context, Result};
 use serde::{
     de::{Error, IgnoredAny, MapAccess, Visitor},
     Deserializer, Serialize,
 };
-use std::{borrow::Cow, fmt, io::BufRead};
+use smallvec::SmallVec;
+use std::{
+    cmp::Ordering,
+    fmt,
+    num::{NonZeroU32, NonZeroUsize},
+};
 
 // The script is immutable. Reuse these per-scan slots across rows so even
 // a failed predicate cannot hide a missing or duplicate field.
+struct Check<'a, T> {
+    field: &'a str,
+    row: Option<T>,
+    // Only one field can choose populations. Keep the value once per scan.
+    paired: bool,
+    measure: Option<T>,
+    partial_count: bool,
+    denominator: bool,
+    // Bit i writes to the i-th threshold in the checked plan. One column
+    // can supply more than one measure without being decoded twice.
+    thresholds: u8,
+    required: Option<usize>,
+    identity: bool,
+    seen: bool,
+}
+
 struct Checks<'a, T> {
     role: &'static str,
-    slots: Vec<(&'a Condition<T>, bool)>,
+    slots: SmallVec<[Check<'a, T>; 1]>,
 }
 
 impl<'a, T> Checks<'a, T> {
-    fn new(role: &'static str, items: &'a [Condition<T>]) -> Self {
+    fn new(role: &'static str) -> Self {
         Self {
             role,
-            slots: items.iter().map(|c| (c, false)).collect(),
+            slots: SmallVec::new(),
         }
     }
 
-    fn read<E: Error>(&mut self, name: &str) -> Result<Option<&'a T>, E> {
-        let Ok(i) = self
-            .slots
-            .binary_search_by(|(c, _)| c.field.as_str().cmp(name))
-        else {
+    // Row, measure and presence checks can all use the same decoded field.
+    fn slot(&mut self, field: &'a str) -> &mut Check<'a, T> {
+        let index = match self.slots.binary_search_by(|c| c.field.cmp(field)) {
+            Ok(i) => i,
+            Err(i) => {
+                self.slots.insert(
+                    i,
+                    Check {
+                        field,
+                        row: None,
+                        paired: false,
+                        measure: None,
+                        partial_count: false,
+                        denominator: false,
+                        thresholds: 0,
+                        required: None,
+                        identity: false,
+                        seen: false,
+                    },
+                );
+                i
+            }
+        };
+        &mut self.slots[index]
+    }
+
+    fn require(&mut self, field: &'a RequiredField, index: usize) {
+        let check = self.slot(&field.name);
+        check.required = Some(index);
+        check.identity = field.unique.is_some() || field.pair.is_some();
+    }
+
+    fn read<E: Error>(&mut self, name: &str) -> Result<Option<&Check<'a, T>>, E> {
+        let Ok(i) = self.slots.binary_search_by(|slot| slot.field.cmp(name)) else {
             return Ok(None);
         };
-        let (condition, seen) = &mut self.slots[i];
-        if *seen {
+        let slot = &mut self.slots[i];
+        if slot.seen {
             return Err(E::custom(format_args!(
                 "duplicate {} field .{name}",
-                self.role
+                if slot.identity { "identity" } else { self.role }
             )));
         }
-        *seen = true;
-        Ok(Some(&condition.value))
+        slot.seen = true;
+        Ok(Some(slot))
     }
 
     fn finish<E: Error>(&mut self) -> Result<(), E> {
-        for (condition, seen) in &mut self.slots {
-            if !*seen {
+        for slot in &mut self.slots {
+            if !slot.seen {
                 return Err(E::custom(format_args!(
                     "missing {} field .{}",
-                    self.role, condition.field
+                    if slot.identity { "identity" } else { self.role },
+                    slot.field
                 )));
             }
-            *seen = false;
+            slot.seen = false;
         }
         Ok(())
     }
 }
 
 struct Fields<'a> {
-    group: &'a str,
+    integers: JsonIntegers,
+    required: RequiredRows<'a>,
+    group: &'a GroupColumns,
     value: Option<&'a str>,
-    minimums: Checks<'a, i64>,
-    targets: Checks<'a, String>,
+    numbers: Checks<'a, IntTest>,
+    targets: Checks<'a, &'a str>,
+    prior: Option<&'a PriorValue>,
+    thresholds: Thresholds<'a>,
+}
+
+impl<'a> Fields<'a> {
+    fn new(cols: &'a Columns) -> (Self, GroupOrder) {
+        let (group, value) = cols.aggregate.fields();
+        let mut numbers = Checks::new("integer");
+        let mut targets = Checks::new("text filter");
+        let prior = cols.prior().map(|(name, value)| {
+            match value {
+                PriorValue::Int(_) => numbers.slot(name).paired = true,
+                PriorValue::Text(_) => targets.slot(name).paired = true,
+            }
+            value
+        });
+        let mut denominator = None;
+        for (i, threshold) in cols.per_group.iter().enumerate() {
+            if threshold.prior.is_some() || threshold.reference.is_some() {
+                continue;
+            }
+            numbers.slot(threshold.field()).thresholds |= 1 << i;
+            match &threshold.denominator {
+                Some(InputBound::Field { field }) => numbers.slot(field).denominator = true,
+                Some(InputBound::Integer(n)) => {
+                    denominator = Some(
+                        u32::try_from(*n)
+                            .ok()
+                            .and_then(NonZeroU32::new)
+                            .expect("checked denominator"),
+                    );
+                }
+                None => {}
+            }
+        }
+        if let Some(name) = cols.aggregate.partial_count() {
+            numbers.slot(name).partial_count = true;
+        }
+        for (name, filter) in IntTest::filters(&cols.filters.row) {
+            numbers.slot(name).row = Some(filter);
+        }
+        for c in &cols.filters.row.equals {
+            targets.slot(&c.field).row = Some(c.value.as_str());
+        }
+        let order = match &cols.aggregate {
+            Aggregate::Group { measures, .. } => {
+                match measures.test() {
+                    Some(CountIf::AtLeast(c)) => {
+                        numbers.slot(&c.field).measure = Some(IntTest::AtLeast(c.value))
+                    }
+                    Some(CountIf::Above(c)) => {
+                        numbers.slot(&c.field).measure = Some(IntTest::Above(c.value))
+                    }
+                    Some(CountIf::EqualsInt(c)) => {
+                        numbers.slot(&c.field).measure = Some(IntTest::Equals(c.value))
+                    }
+                    Some(CountIf::Equals(c)) => {
+                        targets.slot(&c.field).measure = Some(c.value.as_str())
+                    }
+                    // Both columns are read through the compiled shared layout.
+                    Some(CountIf::CompareInt(_)) | None => {}
+                }
+                measures.rank_by()
+            }
+            Aggregate::Count { .. } => GroupOrder::One(GroupField::Count),
+            Aggregate::Sum { .. } => GroupOrder::One(GroupField::Sum),
+        };
+        let required = RequiredRows::new(&cols.filters, |field, slot| match field.kind {
+            Kind::Int => numbers.require(field, slot),
+            Kind::Text => targets.require(field, slot),
+        });
+        let fields = Self {
+            integers: cols.filters.input_integers,
+            required,
+            group,
+            value,
+            numbers,
+            targets,
+            prior,
+            thresholds: Thresholds {
+                cols,
+                values: [0; 3],
+                denominator,
+                prior_slot: 0,
+                prior_count: None,
+            },
+        };
+
+        (fields, order)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Population {
+    Current,
+    Prior,
+    Skip,
+}
+
+impl Population {
+    // Only one field can mark a prior row. A mismatch on any other
+    // predicate must survive, regardless of the JSON member order.
+    fn mismatch(&mut self, prior: bool) {
+        if *self != Self::Skip {
+            *self = if prior { Self::Prior } else { Self::Skip };
+        }
+    }
 }
 
 impl<'de> Visitor<'de> for &mut Fields<'_> {
-    type Value = (Cow<'de, str>, bool, i64);
+    type Value = (Parts<'de>, Population, i64, u32);
 
     fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.write_str("an object with the fields selected by the script")
     }
 
     fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
-        let mut key = None;
+        let columns = self.group.columns();
+        let mut key = Parts::from_elem(Part::Missing, columns.len());
         let mut amount = None;
-        let mut keep = true;
+        let mut population = Population::Current;
+        // A row contributes one, a comparison supplies 0 or 1, and a
+        // partial supplies the number of observations behind its sum.
+        let mut contribution = 1;
         while let Some(Text(name)) = map.next_key()? {
+            let group = self.group.position(&name);
+            if group.is_some_and(|i| !matches!(key[i], Part::Missing)) {
+                return Err(M::Error::custom(format_args!(
+                    "duplicate grouping field .{name}"
+                )));
+            }
             let addend = self.value == Some(name.as_ref());
-            let minimum = self.minimums.read::<M::Error>(&name)?;
-            if minimum.is_some() || addend {
-                let n = map.next_value::<i64>()?;
-                if let Some(min) = minimum {
-                    keep &= n >= *min;
+            let numeric = self.numbers.read::<M::Error>(&name)?;
+            if numeric.is_some() || addend || group.is_some_and(|i| columns[i].kind == Kind::Int) {
+                let n = self.integers.read(&mut map, &name)?;
+                if let Some(i) = group {
+                    key[i] = Part::Int(n);
+                }
+                if let Some(test) = numeric {
+                    let mut mask = test.thresholds;
+                    while mask != 0 {
+                        self.thresholds.values[mask.trailing_zeros() as usize] = n;
+                        mask &= mask - 1;
+                    }
+                    if test.denominator {
+                        self.thresholds.denominator =
+                            Some(u32::try_from(n).ok().and_then(NonZeroU32::new).ok_or_else(
+                                || {
+                                    M::Error::custom(format_args!(
+                                        "per_group denominator .{name} must be 1..{}",
+                                        u32::MAX
+                                    ))
+                                },
+                            )?);
+                    }
+                    if let Some(slot) = test.required {
+                        self.required.observe::<M::Error>(slot, Value::Int(n))?;
+                    }
+                    if let Some(filter) = test.row {
+                        if !filter.matches(n) {
+                            population.mismatch(
+                                test.paired
+                                    && matches!(self.prior, Some(PriorValue::Int(p)) if n == *p),
+                            );
+                        }
+                    }
+                    if let Some(filter) = test.measure {
+                        contribution = u32::from(filter.matches(n));
+                    }
+                    if test.partial_count {
+                        contribution =
+                            u32::try_from(n).ok().filter(|v| *v != 0).ok_or_else(|| {
+                                M::Error::custom(format_args!(
+                                    "totals count .{name} must be 1..{}",
+                                    u32::MAX
+                                ))
+                            })?;
+                    }
                 }
                 if addend && amount.replace(n).is_some() {
                     return Err(M::Error::custom("duplicate sum field"));
                 }
                 continue;
             }
-            let group = name == self.group;
             let target = self.targets.read::<M::Error>(&name)?;
-            if target.is_none() && !group {
+            if target.is_none() && group.is_none() {
                 map.next_value::<IgnoredAny>()?;
                 continue;
             }
             let Text(text) = map.next_value()?;
-            if let Some(wanted) = target {
-                keep &= text == wanted.as_str();
+            if let Some(test) = target {
+                if let Some(slot) = test.required {
+                    self.required
+                        .observe::<M::Error>(slot, Value::Text(&text))?;
+                }
+                if let Some(wanted) = test.row {
+                    if text != wanted {
+                        population.mismatch(test.paired && matches!(self.prior, Some(PriorValue::Text(p)) if text == p.as_str()));
+                    }
+                }
+                if let Some(wanted) = test.measure {
+                    contribution = u32::from(text == wanted);
+                }
             }
-            if group {
-                if key.is_some() {
-                    return Err(M::Error::custom("duplicate grouping field"));
-                }
+            if let Some(i) = group {
                 if !valid_key(&text) {
-                    return Err(M::Error::custom("invalid group name"));
+                    return Err(M::Error::custom(format_args!("invalid group name .{name}")));
                 }
-                key = Some(text);
+                key[i] = Part::Text(text);
             }
         }
         // A false comparison is a value. Check all required fields before filtering.
         let missing = |role: &str, field: &str| {
             M::Error::custom(format_args!("missing {role} field .{field}"))
         };
-        let key = key.ok_or_else(|| missing("grouping", self.group))?;
-        self.minimums.finish::<M::Error>()?;
+        if let Some(i) = key.iter().position(|part| matches!(part, Part::Missing)) {
+            return Err(missing("grouping", &columns[i].field));
+        }
+        self.numbers.finish::<M::Error>()?;
         self.targets.finish::<M::Error>()?;
         let amount = match self.value {
             Some(field) => amount.ok_or_else(|| missing("sum", field))?,
             None => 1,
         };
-        Ok((key, keep, amount))
+        Ok((key, population, amount, contribution))
     }
 }
 
-// A scan populates exactly one kind of total. Keep the old count wire format.
-#[derive(Serialize, PartialEq, Eq, PartialOrd, Ord)]
-#[serde(rename_all = "snake_case")]
+#[derive(Default, Clone, Copy)]
+struct CountSum<C, T> {
+    count: C,
+    sum: T,
+}
+
+// Only paired scans allocate these slots. Presence cannot be inferred
+// from a zero total, especially with refunds or a conditional count.
+#[derive(Default)]
+struct ComparisonGroup<T> {
+    prior: T,
+    seen_prior: bool,
+    seen_current: bool,
+}
+
+// MAX_ROWS signed 64-bit values always fit in i128. Range-check every
+// finished sum, even when the group fails a minimum or falls outside top K.
+fn checked_sum(sum: i128, cols: &Columns) -> Result<i64> {
+    let sum = i64::try_from(sum).context("group sum outside signed 64-bit range")?;
+    ensure!(
+        cols.require_sum
+            .as_ref()
+            .is_none_or(|bounds| bounds.contains(sum)),
+        "jsonl.require_range: group .sum outside required range"
+    );
+    Ok(sum)
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(untagged)]
 enum Total {
-    Count(u32),
-    Sum(i64),
+    Count { count: u32 },
+    Sum { sum: i64 },
+    Both { count: u32, sum: i64 },
+}
+
+impl Total {
+    // Both populations must finish with valid totals. Group bounds
+    // select only current candidates, never the baseline observations.
+    fn meets_bounds(self, cols: &Columns) -> bool {
+        let bounds = cols.bounds();
+        match (self, &cols.aggregate) {
+            (Self::Count { count }, Aggregate::Count { filter, .. }) => {
+                filter
+                    .min_total
+                    .is_none_or(|min| min.matches(i64::from(count)))
+                    && bounds
+                        .max_count
+                        .is_none_or(|max| max.matches(i64::from(count)))
+            }
+            (Self::Sum { sum }, Aggregate::Sum { filter, .. }) => {
+                filter.min_total.is_none_or(|min| min.matches(sum))
+                    && bounds.max_sum.is_none_or(|max| max.matches(sum))
+            }
+            (
+                Self::Both { count, sum },
+                Aggregate::Group {
+                    min_count,
+                    min_sum,
+                    min_mean,
+                    ..
+                },
+            ) => {
+                min_count.is_none_or(|min| min.matches(i64::from(count)))
+                    && min_sum.is_none_or(|min| min.matches(sum))
+                    && bounds
+                        .max_count
+                        .is_none_or(|max| max.matches(i64::from(count)))
+                    && bounds.max_sum.is_none_or(|max| max.matches(sum))
+                    && min_mean.is_none_or(|min| min.matches_mean(sum, count))
+                    && bounds
+                        .max_mean
+                        .is_none_or(|max| max.matches_mean(sum, count))
+            }
+            _ => unreachable!("total matches the selected accumulator"),
+        }
+    }
+
+    fn measure(self, field: GroupField) -> (i64, u32) {
+        match (self, field) {
+            (Self::Count { count } | Self::Both { count, .. }, GroupField::Count) => {
+                (i64::from(count), 1)
+            }
+            (Self::Sum { sum } | Self::Both { sum, .. }, GroupField::Sum) => (sum, 1),
+            (Self::Both { count, sum }, GroupField::Mean) => (sum, count),
+            _ => unreachable!("checked ranking uses a measure present in the group"),
+        }
+    }
+}
+
+// At most one reference for each of count, sum and mean. The scanner checks
+// every selected column exactly once, so no slot can hold a previous row.
+#[derive(Clone, Copy)]
+struct Thresholds<'a> {
+    cols: &'a Columns,
+    values: [i64; 3],
+    denominator: Option<NonZeroU32>,
+    prior_slot: u32,
+    prior_count: Option<u32>,
+}
+
+impl Thresholds<'_> {
+    fn use_prior(&mut self, total: Total) {
+        if self.cols.bounds().min_prior_count.is_some() {
+            self.prior_count = Some(match total {
+                Total::Count { count } | Total::Both { count, .. } => count,
+                Total::Sum { .. } => unreachable!("checked prior count source"),
+            });
+        }
+        for (i, rule) in self.cols.per_group.iter().enumerate() {
+            if rule.prior.is_some() {
+                let (n, d) = total.measure(rule.measure);
+                self.values[i] = n;
+                if rule.measure == GroupField::Mean {
+                    self.denominator = NonZeroU32::new(d);
+                }
+            }
+        }
+    }
+
+    fn check(&self, next: &Self, row: u64) -> Result<()> {
+        ensure!(
+            self.denominator == next.denominator,
+            "row {row}: per_group denominator changed within a group"
+        );
+        if self.values != next.values {
+            for (i, rule) in self.cols.per_group.iter().enumerate() {
+                ensure!(
+                    self.values[i] == next.values[i],
+                    "row {row}: per_group(.{}) changed within a group",
+                    rule.field()
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn bound(&self, slot: usize) -> MeanBound {
+        let numerator = self.values[slot];
+        match (self.cols.per_group[slot].measure, self.denominator) {
+            (GroupField::Mean, Some(denominator)) => MeanBound::Ratio {
+                numerator,
+                denominator,
+            },
+            _ => MeanBound::Integer(numerator),
+        }
+    }
+
+    fn resolved(&self) -> impl Iterator<Item = (&GroupThreshold, MeanBound)> {
+        self.cols
+            .per_group
+            .iter()
+            .enumerate()
+            .map(|(i, rule)| (rule, self.bound(i)))
+    }
+
+    // The ranked reference is tested by scored() from the sign of the
+    // same difference used for ordering. All other references apply here.
+    fn meets_other_bounds(&self, total: Total) -> bool {
+        let ranked = self.cols.rank_source.map(RankSource::index);
+        self.cols.bounds().min_prior_count.is_none_or(|min| {
+            self.prior_count
+                .is_some_and(|count| min.matches(i64::from(count)))
+        }) && self.cols.per_group.iter().enumerate().all(|(i, rule)| {
+            ranked == Some(i) || rule.matches(total.measure(rule.measure), self.bound(i))
+        })
+    }
+
+    fn validate(&self) -> Result<()> {
+        let cols = self.cols;
+        ensure!(
+            cols.bounds().min_prior_count.is_none() || self.prior_count.is_some(),
+            "missing prior group count"
+        );
+        for (i, (rule, n)) in self.resolved().enumerate() {
+            if rule.reference.is_some() {
+                continue; // The report supplied checked observations, including maxima.
+            }
+            if cols.growth_index() == Some(i) {
+                rule.check_growth_base(n)?;
+            }
+            if rule.prior.is_some() {
+                continue; // Observed values can equal the domain maximum.
+            }
+            cols.validate_threshold(rule, n)
+                .with_context(|| format!("per_group threshold .{}", rule.field()))?;
+        }
+        Ok(())
+    }
+}
+
+impl Serialize for Thresholds<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_map(self.resolved().map(|(rule, n)| (rule.measure, n)))
+    }
+}
+
+// Keep the observation next to the current count. Only the selected items
+// need this view, so a ranking still borrows a single pointer per item.
+fn evidence<S: serde::Serializer>(
+    t: &Option<&Thresholds<'_>>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    #[derive(Serialize)]
+    struct Evidence<'a> {
+        thresholds: &'a Thresholds<'a>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        prior_count: Option<u32>,
+    }
+    t.map(|thresholds| Evidence {
+        thresholds,
+        prior_count: thresholds.prior_count,
+    })
+    .serialize(serializer)
+}
+
+// The aggregate table owns each key until the summary has been encoded.
+// Two rankings may refer to the same group without copying the key.
+#[derive(Clone, Copy, Serialize)]
+struct Item<'a, S = ()> {
+    #[serde(serialize_with = "keys::serialize")]
+    key: &'a str,
+    #[serde(flatten)]
+    total: Total,
+    #[serde(
+        flatten,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "evidence"
+    )]
+    thresholds: Option<&'a Thresholds<'a>>,
+    // Ordinary rankings use (). Only derived rankings retain a sort key.
+    #[serde(skip)]
+    score: S,
+}
+
+struct Ranking<'a, S = ()> {
+    items: Vec<Item<'a, S>>,
+    order: SortFields,
+    // RejectSplitTies needs only the existence of an excluded peer.
+    split: bool,
+}
+
+#[derive(Clone, Copy)]
+struct SortFields {
+    primary: SortField,
+    secondary: Option<SortField>,
+    rank_source: Option<RankSource>,
+}
+
+// Subtract the reference from the current value before division. The
+// resulting numerator fits in 96 bits. For a growth rate the denominator
+// can take 95 bits too, so two cross products need not fit in u128.
+type Score = (u128, u128);
+
+fn compare_scores((mut x, mut n): Score, (mut y, mut m): Score) -> Ordering {
+    if n == m {
+        return x.cmp(&y);
+    }
+    if let (Some(left), Some(right)) = (x.checked_mul(m), y.checked_mul(n)) {
+        return left.cmp(&right);
+    }
+    // Compare whole units. If both have a nonzero remainder, taking
+    // reciprocals reverses the order and strictly reduces each divisor.
+    let mut flipped = false;
+    loop {
+        let whole = (x / n).cmp(&(y / m));
+        let (r, s) = (x % n, y % m);
+        if whole != Ordering::Equal || r == 0 || s == 0 {
+            let result = whole.then_with(|| r.cmp(&s));
+            return if flipped { result.reverse() } else { result };
+        }
+        (x, n) = (n, r);
+        (y, m) = (m, s);
+        flipped = !flipped;
+    }
+}
+
+impl<'a> Item<'a> {
+    fn scored(self, cols: &Columns, source: RankSource) -> Option<(Item<'a, Score>, bool)> {
+        let thresholds = self.thresholds.expect("checked per_group ranking");
+        let index = source.index();
+        let rule = &cols.per_group[index];
+        let (actual, count) = self.total.measure(rule.measure);
+        let (base, scale) = thresholds.bound(index).parts();
+        let delta = i128::from(actual) * i128::from(scale) - i128::from(base) * i128::from(count);
+        if !rule.bound.accepts(delta.cmp(&0)) {
+            return None;
+        }
+        // Resolve direction before taking the magnitude. An overspend
+        // must never become positive headroom, even at the i64 endpoints.
+        let increased = delta > 0;
+        let delta = delta.unsigned_abs();
+        let count = u128::from(count);
+        let meets = |minimum: &GroupBound<MeanBound>, score| {
+            let (n, d) = minimum.value().parts();
+            minimum.accepts(compare_scores(score, (n as u128, u128::from(d))))
+        };
+        let distance = (delta, count * u128::from(scale));
+        let minimum = match source {
+            RankSource::Headroom(_) => cols.bounds().min_headroom.as_ref(),
+            _ => cols.bounds().min_excess.as_ref(),
+        };
+        if minimum.is_some_and(|min| !meets(min, distance)) {
+            return None;
+        }
+        let score = match source {
+            RankSource::Changes | RankSource::Excess(_) | RankSource::Headroom(_) => distance,
+            RankSource::GrowthRate(_) => {
+                let rate = (delta, count * base as u128);
+                if cols
+                    .bounds()
+                    .min_growth_rate
+                    .as_ref()
+                    .is_some_and(|min| !meets(min, rate))
+                {
+                    return None;
+                }
+                rate
+            }
+        };
+        Some((
+            Item {
+                key: self.key,
+                total: self.total,
+                thresholds: self.thresholds,
+                score,
+            },
+            increased,
+        ))
+    }
+}
+
+trait SortValue: Copy {
+    fn compare(order: SortFields, a: &Item<Self>, b: &Item<Self>) -> Ordering;
+}
+
+impl SortValue for Score {
+    fn compare(_: SortFields, a: &Item<Self>, b: &Item<Self>) -> Ordering {
+        compare_scores(b.score, a.score)
+    }
+}
+
+impl SortValue for () {
+    fn compare(order: SortFields, a: &Item, b: &Item) -> Ordering {
+        // Change only the comparison of the requested measure. Negating
+        // a sum could overflow, reversing a whole list would reverse keys.
+        let by = |sort: SortField| {
+            let field = sort.field();
+            let cmp = compare_ratios(a.total.measure(field), b.total.measure(field));
+            match sort {
+                SortField::Asc(_) => cmp,
+                SortField::Desc(_) => cmp.reverse(),
+            }
+        };
+        by(order.primary).then_with(|| order.secondary.map_or(Ordering::Equal, by))
+    }
+}
+
+impl SortFields {
+    // A deterministic key order must never change membership of a tie.
+    fn rank<S: SortValue>(self, a: &Item<S>, b: &Item<S>) -> Ordering {
+        S::compare(self, a, b).then_with(|| a.key.cmp(b.key))
+    }
+}
+
+impl<'a, S: SortValue> Ranking<'a, S> {
+    fn new(
+        primary: SortField,
+        secondary: Option<SortField>,
+        source: Option<RankSource>,
+        capacity: usize,
+    ) -> Self {
+        Self {
+            items: Vec::with_capacity(capacity),
+            order: SortFields {
+                primary,
+                secondary,
+                rank_source: source,
+            },
+            split: false,
+        }
+    }
+
+    fn offer(&mut self, item: Item<'a, S>, limit: GroupLimit) {
+        let k = match limit {
+            GroupLimit::All => {
+                self.items.push(item);
+                return;
+            }
+            GroupLimit::Top(k) | GroupLimit::WithTies(k) | GroupLimit::RejectSplitTies(k) => k,
+        };
+        // The sorted prefix is always the ordinary top K. The optional tail
+        // contains only peers of its last entry, in arbitrary key order.
+        if self.items.len() < k {
+            let pos = self
+                .items
+                .partition_point(|prev| self.order.rank(prev, &item).is_lt());
+            self.items.insert(pos, item);
+            return;
+        }
+        // Once full, any strictly worse score can be discarded with one
+        // comparison. A lower key only decides which peer goes in the prefix.
+        let cutoff = self.items[k - 1];
+        let score = S::compare(self.order, &item, &cutoff);
+        if score.is_gt() {
+            return;
+        }
+        let peer = if score.is_eq() && item.key >= cutoff.key {
+            item
+        } else {
+            let pos =
+                self.items[..k - 1].partition_point(|prev| self.order.rank(prev, &item).is_lt());
+            self.items.copy_within(pos..k - 1, pos + 1);
+            self.items[pos] = item;
+            if matches!(limit, GroupLimit::Top(_)) {
+                return;
+            }
+            if score.is_lt()
+                && (pos == k - 1 || S::compare(self.order, &cutoff, &self.items[k - 1]).is_ne())
+            {
+                // All peers of the old cutoff are now strictly below it.
+                self.items.truncate(k);
+                self.split = false;
+                return;
+            }
+            cutoff
+        };
+        match limit {
+            GroupLimit::WithTies(_) => self.items.push(peer),
+            GroupLimit::RejectSplitTies(_) => self.split = true,
+            GroupLimit::Top(_) | GroupLimit::All => {}
+        }
+    }
+
+    fn finish(&mut self, limit: GroupLimit) -> Result<&[Item<'a, S>]> {
+        match limit {
+            GroupLimit::All => self.items.sort_unstable_by(|a, b| self.order.rank(a, b)),
+            // A tie earlier in the scan can move below the final cutoff.
+            GroupLimit::RejectSplitTies(k) if self.split => {
+                return Err(SplitTie {
+                    limit: k,
+                    primary: self.order.primary.field(),
+                    secondary: self.order.secondary.map(SortField::field),
+                    by_excess: matches!(self.order.rank_source, Some(RankSource::Excess(_))),
+                    by_headroom: matches!(self.order.rank_source, Some(RankSource::Headroom(_))),
+                    by_growth_rate: matches!(
+                        self.order.rank_source,
+                        Some(RankSource::GrowthRate(_))
+                    ),
+                }
+                .into());
+            }
+            GroupLimit::WithTies(k) if self.items.len() > k => {
+                self.items[k..].sort_unstable_by(|a, b| a.key.cmp(b.key));
+            }
+            _ => {}
+        }
+        Ok(&self.items)
+    }
 }
 
 #[derive(Serialize)]
-pub(super) struct Item {
-    key: String,
+struct MergedItem<'a> {
     #[serde(flatten)]
-    total: Total,
+    item: &'a Item<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    count_position: Option<NonZeroUsize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sum_position: Option<NonZeroUsize>,
 }
 
-pub(super) fn fold(
-    reader: impl BufRead,
+fn merge_rankings<'a>(
+    count: &'a [Item<'a>],
+    sum: &'a [Item<'a>],
+    groups: usize,
+    max_groups: usize,
+) -> Result<Vec<MergedItem<'a>>> {
+    let mut out = Vec::with_capacity(groups.min(count.len() + sum.len()));
+    for (i, item) in count.iter().enumerate() {
+        out.push(MergedItem {
+            item,
+            count_position: NonZeroUsize::new(i + 1),
+            sum_position: None,
+        });
+    }
+    // Both lists borrow the same checked totals. The finished count order
+    // (including any cutoff peers) already indexes each complete key.
+    let by_count = SortFields {
+        primary: SortField::Desc(GroupField::Count),
+        secondary: None,
+        rank_source: None,
+    };
+    for (i, item) in sum.iter().enumerate() {
+        let sum_position = NonZeroUsize::new(i + 1);
+        match count.binary_search_by(|other| by_count.rank(other, item)) {
+            Ok(j) => out[j].sum_position = sum_position,
+            Err(_) => out.push(MergedItem {
+                item,
+                count_position: None,
+                sum_position,
+            }),
+        }
+    }
+    if out.len() > max_groups {
+        return Err(MergedLimitExceeded {
+            max_groups,
+            selected: out.len(),
+        }
+        .into());
+    }
+    Ok(out)
+}
+
+// Preserve the exact operands for both an individual change and the
+// comparison of pooled means. QuoteWide also covers the wider products.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum ChangeValue {
+    Integer(i128),
+    Ratio { numerator: i128, denominator: i128 },
+}
+
+#[derive(Serialize)]
+struct Overall {
+    groups: usize,
+    current: ChangeValue,
+    reference: ChangeValue,
+    delta: ChangeValue,
+    // Sums and counts are additive. Adding group means would discard
+    // the observation weights and may even reverse the direction.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    increases: Option<i128>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    decreases: Option<i128>,
+}
+
+impl Overall {
+    fn changed(&self) -> bool {
+        match self.delta {
+            ChangeValue::Integer(n) | ChangeValue::Ratio { numerator: n, .. } => n != 0,
+        }
+    }
+}
+
+// At most 2,048 groups of i64 sums and u32 counts. Pooled sums fit in
+// 75 signed bits, pooled counts in 43 unsigned bits and each cross
+// difference in 119 signed bits. No additional key table or input pass.
+#[derive(Default)]
+struct ChangeTotals {
+    groups: usize,
+    current: CountSum<i128, i128>,
+    reference: CountSum<i128, i128>,
+    increases: i128,
+}
+
+impl ChangeTotals {
+    fn add(&mut self, actual: (i64, u32), base: (i64, u32)) {
+        self.groups += 1;
+        self.current.sum += i128::from(actual.0);
+        self.current.count += i128::from(actual.1);
+        self.reference.sum += i128::from(base.0);
+        self.reference.count += i128::from(base.1);
+        self.increases += (i128::from(actual.0) - i128::from(base.0)).max(0);
+    }
+
+    fn finish(self, field: GroupField) -> Result<Overall> {
+        let (now, old) = (self.current, self.reference);
+        if field == GroupField::Mean {
+            ensure!(
+                now.count > 0 && old.count > 0,
+                "overall mean needs observations on both sides after group filters"
+            );
+            let mean = |t: CountSum<i128, i128>| ChangeValue::Ratio {
+                numerator: t.sum,
+                denominator: t.count,
+            };
+            Ok(Overall {
+                groups: self.groups,
+                current: mean(now),
+                reference: mean(old),
+                delta: ChangeValue::Ratio {
+                    numerator: now.sum * old.count - old.sum * now.count,
+                    denominator: now.count * old.count,
+                },
+                increases: None,
+                decreases: None,
+            })
+        } else {
+            let delta = now.sum - old.sum;
+            Ok(Overall {
+                groups: self.groups,
+                current: ChangeValue::Integer(now.sum),
+                reference: ChangeValue::Integer(old.sum),
+                delta: ChangeValue::Integer(delta),
+                increases: Some(self.increases),
+                decreases: Some(delta - self.increases),
+            })
+        }
+    }
+}
+
+// These two lists draw from disjoint populations. The combined group
+// count alone cannot tell the host which side lost entries at the cutoff.
+#[derive(Default, Clone, Copy, Serialize)]
+struct ChangeCounts {
+    increases: usize,
+    decreases: usize,
+}
+
+// Choose the representation once per scan. In particular, the normal
+// top-K path retains neither a second list nor any rational sort keys.
+enum Rankings<'a> {
+    One(Ranking<'a>),
+    ByChange(RankSource, Ranking<'a, Score>),
+    Changes {
+        increases: Ranking<'a, Score>,
+        decreases: Ranking<'a, Score>,
+        counts: ChangeCounts,
+    },
+    Two {
+        count: Ranking<'a>,
+        sum: Ranking<'a>,
+        shared: Option<usize>,
+    },
+}
+
+impl<'a> Rankings<'a> {
+    fn new(order: GroupOrder, source: Option<RankSource>, capacity: usize) -> Self {
+        let rank = |field| Ranking::new(SortField::Desc(field), None, None, capacity);
+        match order {
+            GroupOrder::Changes(field) | GroupOrder::ChangesWithOverall(field) => {
+                // The two directions use the existing exact difference and
+                // cutoff rules, including the direction on a split tie.
+                let list = |by| Ranking::new(SortField::Desc(field), None, Some(by), capacity);
+                Self::Changes {
+                    increases: list(RankSource::Excess(0)),
+                    decreases: list(RankSource::Headroom(0)),
+                    counts: ChangeCounts::default(),
+                }
+            }
+            GroupOrder::Excess(field)
+            | GroupOrder::Headroom(field)
+            | GroupOrder::GrowthRate(field) => Self::ByChange(
+                source.expect("checked per_group ranking"),
+                Ranking::new(SortField::Desc(field), None, source, capacity),
+            ),
+            GroupOrder::Separate | GroupOrder::Merged { .. } => Self::Two {
+                count: rank(GroupField::Count),
+                sum: rank(GroupField::Sum),
+                shared: match order {
+                    GroupOrder::Merged { max_groups } => Some(usize::from(max_groups)),
+                    _ => None,
+                },
+            },
+            _ => {
+                let (primary, secondary) = order.sort_fields().expect("single ranking");
+                Self::One(Ranking::new(primary, secondary, None, capacity))
+            }
+        }
+    }
+
+    // Count each group that met all criteria, including those below K.
+    fn offer(&mut self, item: Item<'a>, cols: &Columns, limit: GroupLimit) -> bool {
+        match self {
+            Self::ByChange(source, ranking) => {
+                let Some((scored, _)) = item.scored(cols, *source) else {
+                    return false;
+                };
+                ranking.offer(scored, limit);
+            }
+            Self::Changes {
+                increases,
+                decreases,
+                counts,
+            } => {
+                let Some((scored, increased)) = item.scored(cols, RankSource::Changes) else {
+                    return false;
+                };
+                if increased {
+                    counts.increases += 1;
+                    increases.offer(scored, limit);
+                } else {
+                    counts.decreases += 1;
+                    decreases.offer(scored, limit);
+                }
+            }
+            Self::One(only) => only.offer(item, limit),
+            Self::Two { count, sum, .. } => {
+                count.offer(item, limit);
+                sum.offer(item, limit);
+            }
+        }
+        true
+    }
+
+    fn finish(&mut self, limit: GroupLimit, groups: usize) -> Result<Ranked<'_>> {
+        Ok(match self {
+            Self::One(r) => Ranked::One(r.finish(limit)?),
+            Self::ByChange(_, r) => Ranked::ByChange(r.finish(limit)?),
+            Self::Changes {
+                increases,
+                decreases,
+                ..
+            } => {
+                let mean = increases.order.primary.field() == GroupField::Mean;
+                Ranked::Changes {
+                    increases: ChangeList {
+                        items: increases.finish(limit).context("changes: increases")?,
+                        mean,
+                        sign: 1,
+                    },
+                    decreases: ChangeList {
+                        items: decreases.finish(limit).context("changes: decreases")?,
+                        mean,
+                        sign: -1,
+                    },
+                }
+            }
+            Self::Two { count, sum, shared } => {
+                let (count, sum) = (count.finish(limit)?, sum.finish(limit)?);
+                match shared {
+                    Some(cap) => Ranked::Merged(merge_rankings(count, sum, groups, *cap)?),
+                    None => Ranked::Separate { count, sum },
+                }
+            }
+        })
+    }
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Ranked<'a> {
+    One(&'a [Item<'a>]),
+    ByChange(&'a [Item<'a, Score>]),
+    Changes {
+        increases: ChangeList<'a>,
+        decreases: ChangeList<'a>,
+    },
+    Separate {
+        count: &'a [Item<'a>],
+        sum: &'a [Item<'a>],
+    },
+    Merged(Vec<MergedItem<'a>>),
+}
+
+// Even two safe JSON integers can differ by more than 2^53. Emit the
+// signed score already used to rank each selected item. For a mean the
+// cross difference fits i128 and the two u32 denominators multiply into u64.
+struct ChangeList<'a> {
+    items: &'a [Item<'a, Score>],
+    mean: bool,
+    sign: i128,
+}
+
+impl Serialize for ChangeList<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Entry<'a> {
+            #[serde(flatten)]
+            item: &'a Item<'a, Score>,
+            delta: ChangeValue,
+        }
+        serializer.collect_seq(self.items.iter().map(|item| {
+            let numerator = self.sign * item.score.0 as i128;
+            let delta = if self.mean {
+                ChangeValue::Ratio {
+                    numerator,
+                    denominator: item.score.1 as i128,
+                }
+            } else {
+                ChangeValue::Integer(numerator)
+            };
+            Entry { item, delta }
+        }))
+    }
+}
+
+// The denominator is common to every candidate. Resolve each endpoint
+// once, keeping the original fractions and total for the host.
+#[derive(Serialize)]
+#[serde(transparent)]
+struct Share {
+    whole: i64,
+    #[serde(skip)]
+    allowed: IntegerBounds,
+}
+
+impl Share {
+    fn new(
+        whole: i64,
+        lower: Option<GroupBound<MeanBound>>,
+        upper: Option<GroupUpperBound<MeanBound>>,
+    ) -> Self {
+        // 0 <= n <= d <= u32::MAX. Even whole * n + d fits in i128.
+        // Strict lower 1 and strict upper 0 were rejected before reading.
+        let scale = |value: MeanBound| {
+            let (n, d) = value.parts();
+            (i128::from(whole) * i128::from(n), i128::from(d))
+        };
+        let min = lower.map_or(0, |bound| {
+            let (n, d) = scale(bound.value());
+            match bound {
+                GroupBound::AtLeast(_) => (n + d - 1) / d,
+                GroupBound::Above(_) => n / d + 1,
+            }
+        });
+        let max = upper.map_or(i128::from(whole), |bound| {
+            let (n, d) = scale(bound.value());
+            match bound {
+                GroupUpperBound::AtMost(_) => n / d,
+                GroupUpperBound::Below(_) => (n - 1) / d,
+            }
+        });
+        // Both endpoints are in 0..=whole. A valid fractional interval
+        // can contain no integer for this input, in which case min > max.
+        Self {
+            whole,
+            allowed: IntegerBounds {
+                min: min as i64,
+                max: max as i64,
+            },
+        }
+    }
+}
+
+// Resolve denominators from finished current groups. This includes groups
+// below other cutoffs and nets refunds inside each group, even across parts.
+#[derive(Serialize)]
+struct ShareTotals {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    total_count: Option<Share>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    total_sum: Option<Share>,
+}
+
+impl ShareTotals {
+    fn collect(cols: &Columns, groups: impl Iterator<Item = Result<Total>>) -> Result<Self> {
+        let bounds = cols.bounds();
+        let mut total_count = bounds.has_count_share().then_some(0_i64);
+        let mut total_sum = bounds.has_sum_share().then_some(0_i64);
+        for group in groups {
+            let group = group?;
+            if let Some(count) = &mut total_count {
+                // At most GROUP_LIMIT groups of u32::MAX observations.
+                *count += group.measure(GroupField::Count).0;
+            }
+            if let Some(sum) = &mut total_sum {
+                let part = group.measure(GroupField::Sum).0;
+                ensure!(
+                    part >= 0,
+                    "share(.sum) needs a nonnegative final sum for every matching group"
+                );
+                *sum = sum
+                    .checked_add(part)
+                    .context("share(.sum) total exceeds the signed 64-bit maximum")?;
+            }
+        }
+        ensure!(
+            total_count != Some(0),
+            "share(.count) needs a positive total count across matching groups"
+        );
+        ensure!(
+            total_sum != Some(0),
+            "share(.sum) needs a positive total sum across matching groups"
+        );
+        Ok(Self {
+            total_count: total_count
+                .map(|n| Share::new(n, bounds.min_count_share, bounds.max_count_share)),
+            total_sum: total_sum.map(|n| Share::new(n, bounds.min_sum_share, bounds.max_sum_share)),
+        })
+    }
+
+    fn accepts(&self, group: Total) -> bool {
+        self.total_count
+            .as_ref()
+            .is_none_or(|s| s.allowed.contains(group.measure(GroupField::Count).0))
+            && self
+                .total_sum
+                .as_ref()
+                .is_none_or(|s| s.allowed.contains(group.measure(GroupField::Sum).0))
+    }
+}
+
+// Reuse the denominator from before filtering. With integer-valued items
+// an inclusive fractional interval may contain no possible integer total.
+fn list_interval(range: TopRange, shares: Option<&ShareTotals>) -> Option<IntegerBounds> {
+    Some(match range {
+        TopRange::Mean(_) => return None, // Its denominator depends on the entries chosen.
+        TopRange::Count(b) | TopRange::Sum(b) => b,
+        TopRange::CountShare(b) | TopRange::SumShare(b) => {
+            let denominator = match range {
+                TopRange::CountShare(_) => shares?.total_count.as_ref()?,
+                _ => shares?.total_sum.as_ref()?,
+            };
+            Share::new(
+                denominator.whole,
+                Some(GroupBound::AtLeast(b.min)),
+                Some(GroupUpperBound::AtMost(b.max)),
+            )
+            .allowed
+        }
+    })
+}
+
+// Fold shares into integer bounds before waiting. A mean still needs
+// the actual count at reply time, even when combined with a share.
+#[derive(Default, Serialize)]
+struct SelectedLimits {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    count: Option<IntegerBounds>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sum: Option<IntegerBounds>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mean: Option<IntegerBounds<MeanBound>>,
+}
+
+impl SelectedLimits {
+    fn resolve(
+        ranges: &[TopRange],
+        shares: Option<&ShareTotals>,
+        available: &ListTotals,
+    ) -> Result<Self> {
+        let mut limits = Self::default();
+        for &range in ranges {
+            let (slot, name) = match range {
+                TopRange::Mean(b) => {
+                    ensure!(
+                        available.reaches_min && available.reaches_max,
+                        "selected(.mean) outside the available range"
+                    );
+                    limits.mean = Some(b);
+                    continue;
+                }
+                TopRange::Count(_) | TopRange::CountShare(_) => {
+                    (&mut limits.count, "selected(.count)")
+                }
+                TopRange::Sum(_) | TopRange::SumShare(_) => (&mut limits.sum, "selected(.sum)"),
+            };
+            let interval = list_interval(range, shares)
+                .with_context(|| format!("{name} share needs a positive total"))?;
+            let bounds = slot.get_or_insert(interval);
+            bounds.min = bounds.min.max(interval.min);
+            bounds.max = bounds.max.min(interval.max);
+            ensure!(
+                bounds.min <= bounds.max,
+                "no integer satisfies the bounds on {name}"
+            );
+        }
+        // Reject impossible extremes before creating a waiting job. No
+        // subset search: the submitted positions still need validation.
+        if let Some(b) = limits.count {
+            ensure!(
+                b.min <= available.count,
+                "selected(.count) exceeds all available counts"
+            );
+            ensure!(
+                limits.mean.is_none() || b.max > 0,
+                "selected(.mean) needs a positive selected(.count)"
+            );
+        }
+        if let Some(b) = limits.sum {
+            ensure!(
+                i128::from(b.min) <= available.positive && i128::from(b.max) >= available.negative,
+                "selected(.sum) outside the available range"
+            );
+        }
+        Ok(limits)
+    }
+}
+
+// Only the final list knows the cutoff peers and the union of two rankings.
+// Keep charges and refunds separate: a subset can exceed the net sum.
+#[derive(Default)]
+struct ListTotals {
+    count: i64,
+    positive: i128,
+    negative: i128,
+    reaches_min: bool,
+    reaches_max: bool,
+}
+
+impl ListTotals {
+    fn collect(top: &Ranked<'_>, selected: &[TopRange]) -> Self {
+        let mut all = Self::default();
+        let mean = selected.iter().find_map(|range| match range {
+            TopRange::Mean(b) => Some(b),
+            _ => None,
+        });
+        let mut add = |total| {
+            if let Total::Count { count: n } | Total::Both { count: n, .. } = total {
+                all.count += i64::from(n);
+            }
+            if let Total::Sum { sum: s } | Total::Both { sum: s, .. } = total {
+                all.positive += i128::from(s.max(0));
+                all.negative += i128::from(s.min(0));
+            }
+            // A weighted mean lies between the individual means. Different
+            // entries can supply the two endpoints, even if none fits alone.
+            if let (Some(b), Total::Both { count, sum }) = (mean, total) {
+                all.reaches_min =
+                    all.reaches_min || GroupBound::AtLeast(b.min).matches_mean(sum, count);
+                all.reaches_max =
+                    all.reaches_max || GroupUpperBound::AtMost(b.max).matches_mean(sum, count);
+            }
+        };
+        match top {
+            Ranked::One(items) => items.iter().for_each(|i| add(i.total)),
+            Ranked::ByChange(items) => items.iter().for_each(|i| add(i.total)),
+            Ranked::Merged(items) => items.iter().for_each(|i| add(i.item.total)),
+            Ranked::Separate { .. } | Ranked::Changes { .. } => {
+                unreachable!("list ranges require one list")
+            }
+        }
+        all
+    }
+}
+
+// Emit only requested measures. An unrequested total may exceed i64.
+#[derive(Default, Serialize)]
+struct TopTotals {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    top_count: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    top_sum: Option<i128>,
+}
+
+impl TopTotals {
+    fn check(all: &ListTotals, ranges: &[TopRange], shares: Option<&ShareTotals>) -> Result<Self> {
+        let mut totals = Self::default();
+        let sum = all.positive + all.negative;
+        for &range in ranges {
+            let value = match range {
+                TopRange::Mean(b) => {
+                    ensure!(all.count > 0, "top(.mean) needs a positive combined count");
+                    ensure!(
+                        b.contains_mean(sum, all.count),
+                        "jsonl.require_range: top(.mean) outside required range"
+                    );
+                    totals.top_count = Some(all.count);
+                    totals.top_sum = Some(sum);
+                    continue;
+                }
+                TopRange::Count(_) | TopRange::CountShare(_) => {
+                    totals.top_count = Some(all.count);
+                    all.count
+                }
+                TopRange::Sum(_) | TopRange::SumShare(_) => {
+                    let amount =
+                        i64::try_from(sum).context("top(.sum) outside signed 64-bit range")?;
+                    totals.top_sum = Some(sum);
+                    amount
+                }
+            };
+            let bounds = list_interval(range, shares).with_context(|| {
+                format!(
+                    "{} needs a positive total across matching groups",
+                    range.name()
+                )
+            })?;
+            ensure!(
+                bounds.contains(value),
+                "jsonl.require_range: {} outside required range",
+                range.name()
+            );
+        }
+        Ok(totals)
+    }
+}
+
+#[derive(Serialize)]
+struct Criteria<'a> {
+    #[serde(flatten)]
+    cols: &'a Columns,
+    #[serde(flatten)]
+    shares: Option<ShareTotals>,
+    #[serde(flatten)]
+    top_totals: Option<TopTotals>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    selected_limits: Option<SelectedLimits>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prior_matched: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    change_counts: Option<ChangeCounts>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    overall: Option<Overall>,
+    // Keep existing top-K summaries byte-for-byte compatible.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    limit: Option<GroupLimit>,
+}
+
+pub(super) fn summarize(
+    reader: &mut dyn Source,
     cols: &Columns,
-    limit: usize,
-) -> Result<Analysis<Item, &Columns>> {
+    plan: &Plan,
+    out: SummaryBytes<'_>,
+) -> Result<super::Outcome> {
     match &cols.aggregate {
         Aggregate::Count { .. } => reduce(
             reader,
             cols,
-            limit,
-            |count: &mut u32, _| *count += 1,
-            |n| Ok(Total::Count(n)),
+            plan,
+            out,
+            |count: &mut u32, _, _| *count += 1,
+            |count| Ok(Total::Count { count }),
         ),
-        // MAX_ROWS signed 64-bit values always fit in i128. Range-check
-        // every final group before ranking, including groups outside top K.
         Aggregate::Sum { .. } => reduce(
             reader,
             cols,
-            limit,
-            |sum: &mut i128, value| *sum += i128::from(value),
+            plan,
+            out,
+            |sum: &mut i128, value, _| *sum += i128::from(value),
             |n| {
-                Ok(Total::Sum(
-                    i64::try_from(n).context("group sum outside signed 64-bit range")?,
-                ))
+                Ok(Total::Sum {
+                    sum: checked_sum(n, cols)?,
+                })
             },
         ),
+        Aggregate::Group { measures, .. } => {
+            let finish = |count, sum| {
+                let sum = checked_sum(sum, cols)?;
+                Ok(Total::Both { count, sum })
+            };
+            // Choose the accumulator once per scan. Both indicator counters
+            // are bounded by MAX_ROWS across all parts, including misses.
+            match measures {
+                Measures::Indicator { .. } => reduce(
+                    reader,
+                    cols,
+                    plan,
+                    out,
+                    |pair: &mut CountSum<u32, u32>, _, hit| {
+                        pair.count += 1;
+                        pair.sum += hit;
+                    },
+                    |pair| finish(pair.count, i128::from(pair.sum)),
+                ),
+                // Even MAX_ROWS partials of u32::MAX observations fit in u64.
+                // Check the combined count before filtering or truncating.
+                Measures::Column { .. } | Measures::Totals { .. } => reduce(
+                    reader,
+                    cols,
+                    plan,
+                    out,
+                    |pair: &mut CountSum<u64, i128>, value, contribution| {
+                        pair.count += u64::from(contribution);
+                        pair.sum += i128::from(value);
+                    },
+                    |pair| {
+                        let count = u32::try_from(pair.count)
+                            .context("combined .count exceeds 4294967295")?;
+                        finish(count, pair.sum)
+                    },
+                ),
+            }
+        }
     }
 }
 
-fn reduce<T: Default>(
-    reader: impl BufRead,
+fn reduce<T: Default + Copy>(
+    reader: &mut dyn Source,
     cols: &Columns,
-    limit: usize,
-    add: impl Fn(&mut T, i64),
+    plan: &Plan,
+    out: SummaryBytes<'_>,
+    add: impl Fn(&mut T, i64, u32),
     finish: impl Fn(T) -> Result<Total>,
-) -> Result<Analysis<Item, &Columns>> {
-    let mut totals = Groups::<T>::default();
+) -> Result<super::Outcome> {
+    let limit = plan.limit;
+    // Each scan uses one key table. Both populations use the same key
+    // and the same group limit, independent of input and part order.
+    let mut fixed = Groups::<T>::default();
+    let mut variable = Groups::<(T, Thresholds<'_>)>::default();
+    let mut comparisons: Vec<ComparisonGroup<T>> = Vec::new();
     let mut matched = 0;
-    let (group, value) = cols.aggregate.fields();
-    let only_key = cols.only_key.as_deref();
-    let mut fields = Fields {
-        group,
-        value,
-        minimums: Checks::new("integer", &cols.filters.at_least),
-        targets: Checks::new("text filter", &cols.filters.equals),
-    };
-    let input = visit(reader, |line, n| {
+    let mut prior_matched = 0;
+    let only_key = cols.named_key().map(|(_, key)| key);
+    let (mut fields, order) = Fields::new(cols);
+    let paired = fields.prior.is_some();
+    let mut scratch = String::new();
+    let input = visit(reader, cols.filters.input_counted, |line, n| {
         let mut de = serde_json::Deserializer::from_slice(line);
-        let (key, keep, amount) = (&mut de)
+        let (parts, population, amount, contribution) = (&mut de)
             .deserialize_map(&mut fields)
             .with_context(|| format!("invalid record at row {n}"))?;
         de.end().with_context(|| format!("extra data at row {n}"))?;
-        if keep && only_key.is_none_or(|wanted| key == wanted) {
-            add(entry(&mut totals, key), amount);
-            matched += 1;
+        let compared = fields.required.end_row(n)?;
+        if population != Population::Skip
+            && compared.keep
+            && only_key.is_none_or(|wanted| matches!(&parts[0], Part::Text(text) if text == wanted))
+        {
+            let key = keys::join(parts, &mut scratch);
+            let count = if compared.hit { contribution } else { 0 };
+            if cols.per_group.is_empty() {
+                add(entry(&mut fixed, key), amount, count);
+                matched += 1;
+            } else {
+                let (total, thresholds) = variable.entry_ref(key.as_ref()).or_insert_with(|| {
+                    let mut thresholds = fields.thresholds;
+                    if paired {
+                        thresholds.prior_slot = comparisons.len() as u32;
+                        comparisons.push(ComparisonGroup::default());
+                    }
+                    (T::default(), thresholds)
+                });
+                if let Some(pairs) = &mut fields.required.pairs {
+                    pairs.observe(n, thresholds.prior_slot, population == Population::Prior)?;
+                }
+                if population == Population::Prior {
+                    let group = &mut comparisons[thresholds.prior_slot as usize];
+                    group.seen_prior = true;
+                    add(&mut group.prior, amount, count);
+                    prior_matched += 1;
+                } else {
+                    if paired {
+                        let group = &mut comparisons[thresholds.prior_slot as usize];
+                        if !group.seen_current {
+                            // A prior row may have created the key. Only
+                            // current rows can set independent column minima.
+                            group.seen_current = true;
+                            thresholds.values = fields.thresholds.values;
+                            thresholds.denominator = fields.thresholds.denominator;
+                        }
+                    }
+                    thresholds.check(&fields.thresholds, n)?;
+                    add(total, amount, count);
+                    matched += 1;
+                }
+            }
             ensure!(
-                totals.len() <= GROUP_LIMIT,
+                fixed.len() + variable.len() <= GROUP_LIMIT,
                 "too many distinct groups (max {GROUP_LIMIT})"
             );
+        } else if let Some(pairs) = &mut fields.required.pairs {
+            pairs.skip();
         }
         Ok(())
     })?;
-    let groups = totals.len();
-    let mut top = totals
-        .into_iter()
-        .map(|(key, n)| {
-            Ok(Item {
-                key,
-                total: finish(n)?,
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
-    keep_best(&mut top, limit, |a, b| {
-        b.total.cmp(&a.total).then_with(|| a.key.cmp(&b.key))
-    });
-    Ok(input.finish(matched, groups, top, cols))
+    fields.required.finish(input.rows)?;
+    if paired {
+        ensure!(
+            matched != 0 && prior_matched != 0,
+            "same_metric needs matching rows for both current and prior values"
+        );
+        for (_, thresholds) in variable.values_mut() {
+            let group = &comparisons[thresholds.prior_slot as usize];
+            ensure!(
+                group.seen_current && group.seen_prior,
+                "same_metric needs identical current and prior group keys"
+            );
+            thresholds.use_prior(finish(group.prior).context("invalid same_metric prior total")?);
+        }
+    }
+    drop(comparisons);
+    // Resolve the slots once per report. A mean, sum and count from the
+    // same argument share one key lookup, including the sample-size test.
+    for (i, rule) in cols.per_group.iter().enumerate() {
+        let Some(reference) = &rule.reference else {
+            continue;
+        };
+        if cols.per_group[..i]
+            .iter()
+            .any(|r| r.field() == rule.field())
+        {
+            continue;
+        }
+        ensure!(
+            variable.len() == reference.groups,
+            "per_group({}): expected {} matching groups, found {}",
+            rule.field(),
+            reference.groups,
+            variable.len()
+        );
+        let slots: SmallVec<[usize; 3]> = (i..cols.per_group.len())
+            .filter(|&j| cols.per_group[j].field() == rule.field())
+            .collect();
+        for (key, (_, thresholds)) in &mut variable {
+            let measures = reference.get(key).with_context(|| {
+                format!(
+                    "per_group({}): no reference for a matching group",
+                    rule.field()
+                )
+            })?;
+            if cols.bounds().min_prior_count.is_some() {
+                thresholds.prior_count = measures.count();
+            }
+            for &j in &slots {
+                let bound = measures
+                    .bound(cols.per_group[j].measure)
+                    .context("missing checked reference measure")?;
+                thresholds.values[j] = bound.parts().0;
+                if let MeanBound::Ratio { denominator, .. } = bound {
+                    thresholds.denominator = Some(denominator);
+                }
+            }
+        }
+    }
+    let capacity = match limit {
+        GroupLimit::Top(k) | GroupLimit::WithTies(k) | GroupLimit::RejectSplitTies(k) => {
+            k.min(fixed.len() + variable.len())
+        }
+        GroupLimit::All => 0,
+    };
+    let mut rankings = Rankings::new(order, cols.rank_source, capacity);
+    let mut overall = match order {
+        GroupOrder::ChangesWithOverall(field) => Some((field, ChangeTotals::default())),
+        _ => None,
+    };
+    let mut groups = 0;
+    let totals = fixed.iter().map(|(key, &n)| (key, n, None)).chain(
+        variable
+            .iter()
+            .map(|(key, (n, thresholds))| (key, *n, Some(thresholds))),
+    );
+    // Only share filters need a second walk over the existing group table.
+    // No input replay or extra per-key storage. Empty input has no shares.
+    let shares = if cols.bounds().has_shares() && matched != 0 {
+        Some(ShareTotals::collect(
+            cols,
+            totals.clone().map(|(_, n, _)| finish(n)),
+        )?)
+    } else {
+        None
+    };
+    // A share check on the finished list needs a denominator, but does
+    // not impose an extra predicate on each candidate.
+    let group_shares = shares.as_ref().filter(|_| cols.bounds().has_group_shares());
+    for (key, n, thresholds) in totals {
+        if let Some(t) = thresholds {
+            t.validate()?;
+        }
+        let total = finish(n)?;
+        if !total.meets_bounds(cols)
+            || thresholds.is_some_and(|t| !t.meets_other_bounds(total))
+            || group_shares.is_some_and(|s| !s.accepts(total))
+        {
+            continue;
+        }
+        // Include both observations of every eligible group before
+        // removing equal scores or applying either list's cutoff.
+        if let Some((field, totals)) = &mut overall {
+            let reference = thresholds
+                .expect("checked changes reference")
+                .bound(RankSource::Changes.index());
+            totals.add(total.measure(*field), reference.parts());
+        }
+        let item = Item {
+            key,
+            total,
+            thresholds,
+            score: (),
+        };
+        if rankings.offer(item, cols, limit) {
+            groups += 1;
+        }
+    }
+    let change_counts = match &rankings {
+        Rankings::Changes { counts, .. } => Some(*counts),
+        _ => None,
+    };
+    let top = rankings.finish(limit, groups)?;
+    let rules = cols.bounds();
+    let mut top_totals = None;
+    let mut selected_limits = None;
+    if !rules.require_top.is_empty() || !rules.require_selected.is_empty() {
+        let all = ListTotals::collect(&top, &rules.require_selected);
+        if !rules.require_top.is_empty() {
+            top_totals = Some(TopTotals::check(&all, &rules.require_top, shares.as_ref())?);
+        }
+        if groups != 0 && !rules.require_selected.is_empty() {
+            let limits = SelectedLimits::resolve(&rules.require_selected, shares.as_ref(), &all)?;
+            if rules
+                .require_selected
+                .iter()
+                .any(|r| matches!(r, TopRange::CountShare(_) | TopRange::SumShare(_)))
+            {
+                selected_limits = Some(limits);
+            }
+        }
+    }
+    let overall = overall.map(|(field, t)| t.finish(field)).transpose()?;
+    let overall_changed = overall.as_ref().is_some_and(Overall::changed);
+    let criteria = Criteria {
+        cols,
+        shares,
+        top_totals,
+        selected_limits,
+        prior_matched: paired.then_some(prior_matched),
+        change_counts,
+        overall,
+        limit: (!matches!(limit, GroupLimit::Top(_))
+            || matches!(
+                order,
+                GroupOrder::Merged { .. }
+                    | GroupOrder::Changes(_)
+                    | GroupOrder::ChangesWithOverall(_)
+            ))
+        .then_some(limit),
+    };
+    input
+        .finish(matched, groups, top, criteria)
+        .encode(plan, out, overall_changed)
 }
 
 #[cfg(test)]
@@ -223,11 +1759,52 @@ mod tests {
 
     fn run(source: &str, data: &str) -> Result<serde_json::Value> {
         let p = compile(source)?;
-        let Query::Records(cols) = p.query else {
+        let Query::Records(_) = &p.query else {
             panic!("expected a records query")
         };
-        let report = fold(data.as_bytes(), &cols, p.limit)?;
-        Ok(serde_json::to_value(report.summary)?)
+        let (json, _) =
+            crate::stream::read_counted(&mut data.as_bytes(), &p, JsonIntegers::Numbers)?;
+        Ok(serde_json::from_str(&json)?)
+    }
+
+    #[test]
+    fn indicator_checks_misses_and_skipped_rows() -> Result<()> {
+        use serde_json::json;
+        let script = r#"jsonl.require_row(.code == 0)
+jsonl.at_least(.code, 0)
+jsonl.group_by(.app, indicator(.code == 1), .mean, with_ties(1))"#;
+        let data = r#"{"app":"c","code":0}
+{"app":"a","code":1}
+{"app":"b","code":0}
+{"app":"a","code":0}
+{"app":"b","code":1}
+{"app":"b","code":1}
+{"app":"b","code":0}
+{"app":"a","code":-1}"#;
+        let report = run(script, data)?;
+        assert_eq!(report["matched"], 7);
+        assert_eq!(report["groups"], 3);
+        assert_eq!(
+            report["top"],
+            json!([
+                {"key":"a","sum":1,"count":2}, {"key":"b","sum":2,"count":4}
+            ])
+        );
+        let check = format!("{script}\njsonl.require_range(.sum, 1, 2)\njsonl.at_least(.mean, 1)");
+        assert!(run(&check, data)
+            .unwrap_err()
+            .to_string()
+            .contains("group .sum"));
+        let filtered =
+            "jsonl.equals(.app, \"a\")\njsonl.group_by(.app, indicator(.code == 1), .mean, all)";
+        for bad in [
+            r#"{"app":"c"}"#,
+            r#"{"app":"c","code":"0"}"#,
+            r#"{"app":"c","code":0,"code":0}"#,
+        ] {
+            assert!(run(filtered, &format!("{data}\n{bad}")).is_err());
+        }
+        Ok(())
     }
 
     #[test]
@@ -306,6 +1883,209 @@ jsonl.sum_by(.tool, .units, 3)"#;
             let err = run(&sum, &format!("{data}\n{bad}")).unwrap_err();
             assert!(err.to_string().contains("row 5"), "{err}");
         }
+    }
+
+    #[test]
+    fn cutoff_changes_discard_only_obsolete_peers() {
+        // Start with a long tie in reverse key order. Improve the cutoff
+        // first on the secondary field, then on the primary one.
+        let keys: Vec<_> = (0..40).rev().map(|n| format!("k{n:02}")).collect();
+        let limit = GroupLimit::WithTies(3);
+        let mut ranking = Ranking {
+            items: Vec::with_capacity(3),
+            split: false,
+            order: SortFields {
+                primary: SortField::Desc(GroupField::Sum),
+                secondary: Some(SortField::Desc(GroupField::Count)),
+                rank_source: None,
+            },
+        };
+        let guarded = GroupLimit::RejectSplitTies(3);
+        let mut fixed = Ranking {
+            items: Vec::with_capacity(3),
+            split: false,
+            order: ranking.order,
+        };
+        let mut reference = Vec::new();
+        for (i, key) in keys.iter().enumerate() {
+            let (sum, count) = match i {
+                0..=26 => (8, 1),
+                27..=31 => (8, 2),
+                32..=36 => (9, 1),
+                37 => (7, 9),
+                _ => (10, 1),
+            };
+            let item = Item {
+                key,
+                total: Total::Both { count, sum },
+                thresholds: None,
+                score: (),
+            };
+            ranking.offer(item, limit);
+            fixed.offer(item, guarded);
+            reference.push((sum, count, key.as_str()));
+            reference.sort_by_key(|&(sum, count, key)| (std::cmp::Reverse((sum, count)), key));
+            let (s, c, _) = reference[2.min(i)];
+            let wanted = reference.iter().take_while(|&&(a, b, _)| (a, b) >= (s, c));
+            assert_eq!(ranking.items.len(), wanted.count(), "after group {i}");
+            assert_eq!(fixed.split, ranking.items.len() > 3, "after group {i}");
+            assert_eq!(fixed.items.capacity(), 3);
+            assert!(fixed
+                .items
+                .iter()
+                .map(|v| v.key)
+                .eq(reference.iter().take(3).map(|v| v.2)));
+            assert!(ranking
+                .items
+                .iter()
+                .take(3)
+                .map(|v| v.key)
+                .eq(reference.iter().take(3).map(|v| v.2)));
+        }
+        assert!(fixed.finish(guarded).is_err());
+        let top = ranking.finish(limit).unwrap();
+        assert_eq!(top.len(), 7);
+        assert!(top
+            .iter()
+            .map(|v| v.key)
+            .eq(reference.iter().take(7).map(|v| v.2)));
+    }
+
+    #[test]
+    fn bounded_ranking_matches_full_sort() -> Result<()> {
+        let mut data = String::new();
+        let mut reference = Vec::new();
+        for i in (0..37).rev() {
+            let key = format!("task-{i}");
+            let n = 1 + i % 5;
+            for _ in 0..n {
+                data.push_str(&format!("{{\"k\":\"{key}\",\"n\":1}}\n"));
+            }
+            reference.push((key, n));
+        }
+        reference.sort_by_key(|(key, n)| (std::cmp::Reverse(*n), key.clone()));
+        for (op, field) in [("count_by(.k", "count"), ("sum_by(.k, .n", "sum")] {
+            for limit in [1, 3, 20] {
+                for minimum in [None, Some(2), Some(5), Some(6)] {
+                    let mut src = format!("jsonl.{op}, {limit})");
+                    if let Some(n) = minimum {
+                        src.push_str(&format!("\njsonl.at_least(.{field}, {n})"));
+                    }
+                    let report = run(&src, &data)?;
+                    let qualifying = reference.iter().filter(|(_, n)| *n >= minimum.unwrap_or(0));
+                    assert_eq!(report["groups"], qualifying.clone().count());
+                    let actual = report["top"].as_array().unwrap().iter().map(|item| {
+                        (
+                            item["key"].as_str().unwrap().to_owned(),
+                            item[field].as_i64().unwrap(),
+                        )
+                    });
+                    assert!(actual.eq(qualifying.take(limit).cloned()), "{src}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn counting_does_not_filter_rows_or_skip_validation() -> Result<()> {
+        let data = r#"{"k":"a","v":5,"m":2,"s":"yes"}
+{"k":"a","v":-1,"m":3,"s":"no"}
+{"k":"z","v":8,"m":1,"s":"no"}"#;
+        let src = "jsonl.at_least(.m, 1)\njsonl.group_by(.k, .v, .count, 2, count_if(.m >= 2))";
+        let report = run(src, data)?;
+        assert_eq!(report["matched"], 3);
+        assert_eq!(report["groups"], 2);
+        assert_eq!(
+            report["top"],
+            serde_json::json!([
+                {"key":"a","count":2,"sum":4},{"key":"z","count":0,"sum":8}
+            ])
+        );
+        let by_sum = src.replace(".count,", ".sum,");
+        assert_eq!(run(&by_sum, data)?["top"][0]["key"], "z");
+        let by_text = src.replace(".m >= 2", r#".s == "yes""#);
+        let one = run(&by_text, data)?;
+        assert_eq!(
+            one["top"][0],
+            serde_json::json!({"key":"a","count":1,"sum":4})
+        );
+        let same = format!("jsonl.equals(.s, \"yes\")\n{by_text}");
+        assert_eq!(run(&same, data)?["matched"], 1);
+        for bad in [
+            r#"{"k":"b","v":0,"m":0}"#,
+            r#"{"k":"b","v":0,"m":0,"s":2}"#,
+            r#"{"k":"b","v":0,"m":0,"s":"no","\u0073":"yes"}"#,
+        ] {
+            let err = run(&by_text, &format!("{data}\n{bad}")).unwrap_err();
+            assert!(err.to_string().contains("row 4"), "{err}");
+        }
+        let overflow = format!("{data}\n{{\"k\":\"z\",\"v\":9223372036854775807,\"m\":1}}");
+        let err = run(&format!("{src}\njsonl.at_least(.count, 1)"), &overflow).unwrap_err();
+        assert!(err.to_string().contains("outside signed 64-bit range"));
+        Ok(())
+    }
+
+    #[test]
+    fn rank_by_one_measure_and_validate_both() -> Result<()> {
+        let data = r#"{"k":"z","v":4}
+{"k":"a","v":3}
+{"k":"z","v":-1}
+{"k":"b","v":4}
+{"k":"b","v":1}
+{"k":"b","v":-3}"#;
+        let by_sum = "jsonl.at_least(.v, -1)\njsonl.group_by(.k, .v, .sum, 2)";
+        let by_count = by_sum.replace(".sum,", ".count,");
+        let report = run(by_sum, data)?;
+        assert_eq!(report["groups"], 3);
+        assert_eq!(report["matched"], 5);
+        // a wins the tie with z despite its smaller count.
+        assert_eq!(
+            report["top"],
+            serde_json::json!([
+                {"key":"b","count":2,"sum":5},{"key":"a","count":1,"sum":3}
+            ])
+        );
+        let report = run(&by_count, data)?;
+        assert_eq!(
+            report["top"],
+            serde_json::json!([
+                {"key":"b","count":2,"sum":5},{"key":"z","count":2,"sum":3}
+            ])
+        );
+        let filtered = "jsonl.group_by(.k, .v, .count, 1)\njsonl.at_least(.count, 3)";
+        let extra = r#"{"k":"x","v":9223372036854775807}
+{"k":"x","v":1}"#;
+        let bad = format!("{data}\n{extra}");
+        let err = run(filtered, &bad).unwrap_err();
+        assert!(err.to_string().contains("outside signed 64-bit range"));
+        let adjusted = format!("{bad}\n{{\"k\":\"x\",\"v\":-1}}");
+        let report = run(filtered, &adjusted)?;
+        assert_eq!(report["groups"], 2);
+        // b wins the count tie with x even though x has the largest possible sum.
+        assert_eq!(
+            report["top"],
+            serde_json::json!([{"key":"b","count":3,"sum":2}])
+        );
+        assert!(run(filtered, &format!("{adjusted}\n{{\"k\":\"x\"}}")).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn validate_even_excluded_totals() {
+        let script = "jsonl.sum_by(.key, .units, 1)\njsonl.at_least(.sum, -2)";
+        let data = r#"{"key":"a","units":-2}
+{"key":"b","units":-4}
+{"key":"b","units":1}"#;
+        let report = run(script, data).unwrap();
+        assert_eq!(report["groups"], 1);
+        assert_eq!(report["top"], serde_json::json!([{"key":"a","sum":-2}]));
+        let extra = r#"{"key":"b","units":-9223372036854775808}"#;
+        let err = run(script, &format!("{data}\n{extra}")).unwrap_err();
+        assert!(err.to_string().contains("outside signed 64-bit range"));
+        let bad = r#"{"key":"b"}"#;
+        let err = run(script, &format!("{data}\n{bad}")).unwrap_err();
+        assert!(err.to_string().contains("row 4"));
     }
 
     #[test]
@@ -399,6 +2179,20 @@ jsonl.sum_value(.name, .n, "a, b")"#;
         assert!(run(script, &max).is_err());
         let restored = max + &row("x", -1);
         assert_eq!(run(script, &restored).unwrap()["top"][0]["sum"], i64::MAX);
+        let net = "jsonl.group_by(.k, .v, .sum, 1, count_if(.v >= 1))\njsonl.at_least(.sum, 1)";
+        let edge = 1_i64 << 53;
+        let charge = row("x", edge + 1);
+        let refund = row("x", -edge);
+        for data in [charge.clone() + &refund, refund + &charge] {
+            assert_eq!(
+                run(net, &data).unwrap()["top"],
+                serde_json::json!([{"key":"x","count":1,"sum":1}])
+            );
+        }
+        assert_eq!(
+            run(net, &restored).unwrap()["top"],
+            serde_json::json!([{"key":"x","count":2,"sum":i64::MAX}])
+        );
         let min = row("x", i64::MIN);
         assert_eq!(run(script, &min).unwrap()["top"][0]["sum"], i64::MIN);
         let hidden = row("b", 1) + &min + &row("x", -1);

@@ -1,0 +1,128 @@
+//! Group components stay typed until the table lookup. The table owns one
+//! string per distinct group. Its byte order is also the tie-break order.
+use crate::plan::{valid_key, Kind, Selected};
+use anyhow::{ensure, Context};
+use serde::{Serialize, Serializer};
+use serde_json::Value;
+use smallvec::SmallVec;
+use std::{borrow::Cow, fmt::Write};
+
+// Decode a delivered key through its checked schema. In particular a
+// decimal string in a text position stays text, even next to a wide ID.
+pub(crate) fn reference_key(key: &Value, columns: &[Selected]) -> anyhow::Result<String> {
+    use crate::integers::WideField;
+    use serde::de::DeserializeSeed;
+    let values = if columns.len() == 1 {
+        std::slice::from_ref(key)
+    } else {
+        key.as_array()
+            .context("expected a composite reference key")?
+            .as_slice()
+    };
+    ensure!(values.len() == columns.len(), "wrong reference key width");
+    let mut parts = Parts::new();
+    for (c, v) in columns.iter().zip(values) {
+        parts.push(match c.kind {
+            Kind::Text => Part::Text(Cow::Borrowed(
+                v.as_str()
+                    .filter(|s| valid_key(s))
+                    .context("invalid text reference key")?,
+            )),
+            Kind::Int => Part::Int(WideField(&c.field).deserialize(v)?),
+        });
+    }
+    Ok(join(parts, &mut String::new()).into_owned())
+}
+
+// Unlike a quote_wide report, an independently chosen key uses native
+// signed integers. A decimal text value never silently becomes an ID.
+pub(crate) fn named_key(key: &Value, columns: &[Selected]) -> anyhow::Result<String> {
+    let fields = key
+        .as_object()
+        .context("expected a key with named fields")?;
+    ensure!(
+        fields.len() == columns.len(),
+        "expected exactly the grouping fields"
+    );
+    let mut parts = Parts::new();
+    for c in columns {
+        let value = fields
+            .get(c.field.as_ref())
+            .with_context(|| format!("missing .{}", c.field))?;
+        parts.push(match c.kind {
+            Kind::Text => Part::Text(Cow::Borrowed(
+                value
+                    .as_str()
+                    .filter(|s| valid_key(s))
+                    .with_context(|| format!("expected text for .{}", c.field))?,
+            )),
+            Kind::Int => Part::Int(
+                value
+                    .as_i64()
+                    .with_context(|| format!("expected a signed integer for .{}", c.field))?,
+            ),
+        });
+    }
+    Ok(join(parts, &mut String::new()).into_owned())
+}
+
+#[derive(Clone)]
+pub(super) enum Part<'a> {
+    Missing,
+    Text(Cow<'a, str>),
+    Int(i64),
+}
+
+pub(super) type Parts<'a> = SmallVec<[Part<'a>; 3]>;
+
+// valid_key rejects control characters. NUL sorts before every allowed
+// text byte, including when one component is a prefix of another. The
+// second marker distinguishes an integer from its quoted JSON rendering.
+const SEPARATOR: char = '\0';
+const INTEGER: char = '\u{1}';
+
+pub(super) fn join<'a>(mut parts: Parts<'a>, scratch: &'a mut String) -> Cow<'a, str> {
+    if let [Part::Text(text)] = parts.as_mut_slice() {
+        return std::mem::take(text);
+    }
+    scratch.clear();
+    for (i, part) in parts.iter().enumerate() {
+        if i > 0 {
+            scratch.push(SEPARATOR);
+        }
+        match part {
+            Part::Text(s) => scratch.push_str(s),
+            Part::Int(n) => {
+                // Flipping the sign bit and writing a fixed width maps signed
+                // order to lexical order, including MIN, zero and MAX.
+                let ordered = (n ^ i64::MIN) as u64;
+                write!(scratch, "{INTEGER}{ordered:016x}").expect("write to string");
+            }
+            Part::Missing => unreachable!("the reader checked all key components"),
+        }
+    }
+    Cow::Borrowed(scratch.as_str())
+}
+
+struct Component<'a>(&'a str);
+
+impl Serialize for Component<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if let Some(hex) = self.0.strip_prefix(INTEGER) {
+            let ordered = u64::from_str_radix(hex, 16).map_err(serde::ser::Error::custom)?;
+            serializer.serialize_i64(ordered as i64 ^ i64::MIN)
+        } else {
+            serializer.serialize_str(self.0)
+        }
+    }
+}
+
+// Decode only delivered keys. The caller's integer formatter also applies
+// to each component in a mixed key.
+pub(super) fn serialize<S: Serializer>(key: &str, serializer: S) -> Result<S::Ok, S::Error> {
+    if key.contains(SEPARATOR) {
+        serializer.collect_seq(key.split(SEPARATOR).map(Component))
+    } else {
+        Component(key).serialize(serializer)
+    }
+}

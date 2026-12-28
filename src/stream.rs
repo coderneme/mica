@@ -1,26 +1,70 @@
 //! Only the operator supplies the data directory. Scripts get a logical run.
-use crate::plan::{valid_key, Order, Plan, Query, Ranking};
+use crate::plan::{
+    valid_key, GroupLimit, Order, Plan, Query, Ranking, GROUP_LIMIT, MAX_ROWS, MAX_SUMMARY,
+};
+use crate::{
+    input::{self, Parts, Source},
+    plan::Local,
+    InputPart, InputSha256, JsonIntegers, ReportCounts,
+};
+mod keys;
+pub(crate) use keys::{named_key, reference_key};
 mod records;
+mod required;
 mod select;
+mod unique;
 use anyhow::{ensure, Context, Result};
 use hashbrown::HashMap;
-pub use select::select;
+use select::select;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::{
     borrow::Cow,
     cmp::Ordering,
     fs::{self, OpenOptions},
-    io::{BufRead, BufReader, Read},
+    io::{self, BufRead, BufReader, Read, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::Path,
     time::{Duration, Instant},
 };
 
+// Resolve the operator and bound operand before reading any rows.
+// A selected column and a report apply the same exact integer comparisons.
+#[derive(Clone, Copy)]
+enum IntTest {
+    AtLeast(i64),
+    Above(i64),
+    Equals(i64),
+}
+
+impl IntTest {
+    fn matches(self, n: i64) -> bool {
+        match self {
+            Self::AtLeast(min) => n >= min,
+            Self::Above(min) => n > min,
+            Self::Equals(value) => n == value,
+        }
+    }
+
+    fn filters(row: &crate::RowRequirement) -> impl Iterator<Item = (&str, Self)> {
+        row.at_least
+            .iter()
+            .map(|c| (c.field.as_str(), Self::AtLeast(c.value)))
+            .chain(
+                row.above
+                    .iter()
+                    .map(|c| (c.field.as_str(), Self::Above(c.value))),
+            )
+            .chain(
+                row.equals_int
+                    .iter()
+                    .map(|c| (c.field.as_str(), Self::Equals(c.value))),
+            )
+    }
+}
+
 pub const MAX_INPUT: u64 = 32 * 1024 * 1024;
 const ROW_LIMIT: usize = 16384;
-const GROUP_LIMIT: usize = 2048;
-const MAX_ROWS: u32 = 500_000;
+const COUNT_TAG: &str = "rows";
 
 #[derive(Deserialize)]
 struct Text<'a>(#[serde(borrow)] Cow<'a, str>);
@@ -102,31 +146,34 @@ pub struct Bucket {
     pub attempts: Option<u32>,
 }
 #[derive(Debug, Serialize, Deserialize, PartialEq)]
-struct Summary<T = Bucket, Q = Ranking> {
+struct Summary<T = Vec<Bucket>, Q = Ranking> {
     pub rows: u64,
     pub matched: u64,
     pub groups: usize,
-    pub top: Vec<T>,
+    pub top: T,
     #[serde(flatten)]
     criteria: Q,
+    #[serde(default, skip_serializing_if = "JsonIntegers::is_numbers")]
+    output_integers: JsonIntegers,
     pub input_bytes: u64,
 }
-struct Analysis<T = Bucket, Q = Ranking> {
-    summary: Summary<T, Q>,
-    digest: String,
-}
-
 // Every job sharing this scan still gets its own request key and answer.
 pub struct Evidence {
     pub summary: String,
-    pub input_digest: String,
+    pub input_digest: InputSha256,
     pub waiting: bool,
+}
+
+// A shift in the mix can change the pooled mean with no changes to
+// individual means. Keep the review decision independent of the group count.
+pub(crate) struct Outcome {
+    counts: ReportCounts,
+    pub(crate) waiting: bool,
 }
 
 struct Input {
     rows: u64,
     bytes: u64,
-    digest: String,
 }
 
 pub fn valid_id(s: &str) -> bool {
@@ -136,11 +183,15 @@ pub fn valid_id(s: &str) -> bool {
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
 }
-pub fn open_input(home: &Path, name: &str) -> Result<fs::File> {
+pub(crate) fn validate_name(name: &str) -> Result<()> {
     ensure!(
         valid_id(name) && name.ends_with(".jsonl"),
         "only a flat .jsonl name in inputs is allowed"
     );
+    Ok(())
+}
+pub fn open_input(home: &Path, name: &str) -> Result<fs::File> {
+    validate_name(name)?;
     let dir = home.join("inputs");
     ensure!(
         fs::symlink_metadata(&dir)?.is_dir(),
@@ -158,52 +209,183 @@ pub fn open_input(home: &Path, name: &str) -> Result<fs::File> {
     );
     Ok(file)
 }
-pub fn scan(home: &Path, name: &str, plan: &Plan) -> Result<Evidence> {
-    read_evidence(&mut open_input(home, name)?, plan)
+pub fn scan(home: &Path, name: &str, plan: &Plan, integers: JsonIntegers) -> Result<Evidence> {
+    let ((summary, outcome), input_digest) =
+        input::hashed(&mut open_input(home, name)?, |mut reader| {
+            summarize(&mut reader, plan, integers)
+        })?;
+    Ok(Evidence {
+        summary,
+        input_digest,
+        waiting: outcome.waiting,
+    })
 }
 
-// Keep one scanner for managed files and caller-supplied standard input.
-// The reader abstraction sits below the buffer, outside the per-row loop.
-pub fn read_evidence(input: &mut dyn Read, plan: &Plan) -> Result<Evidence> {
-    read_counted(input, plan).map(|(evidence, _)| evidence)
-}
-
-// Keep the native count alongside the encoded report until the caller chooses
-// what it needs. The full validation path is identical for both consumers.
-pub(super) fn read_counted(input: &mut dyn Read, plan: &Plan) -> Result<(Evidence, u64)> {
-    let reader = BufReader::with_capacity(32768, input);
-    match &plan.query {
-        Query::Ci(ranking) => fold_ci(reader, *ranking, plan.limit)?.encode(plan.wait),
-        Query::Records(cols) => records::fold(reader, cols, plan.limit)?.encode(plan.wait),
+// Both embedded and CLI executions publish only complete, checked output.
+pub fn run_local(
+    input: &mut dyn Read,
+    local: &Local,
+    integers: JsonIntegers,
+    expected: Option<&InputSha256>,
+) -> Result<Vec<u8>> {
+    let run = |mut reader: &mut dyn Read| run_source(&mut reader, local, integers);
+    match expected {
+        Some(digest) => input::verified(input, digest, run),
+        None => run(input),
     }
 }
 
-impl<T: Serialize, Q: Serialize> Analysis<T, Q> {
-    fn encode(self, wait: bool) -> Result<(Evidence, u64)> {
-        let summary = serde_json::to_string(&self.summary)?;
-        ensure!(summary.len() <= 8192, "summary over 8 KiB");
-        let matched = self.summary.matched;
-        let evidence = Evidence {
-            summary,
-            input_digest: self.digest,
-            waiting: wait && matched > 0,
-        };
-        Ok((evidence, matched))
+fn run_source(reader: &mut dyn Source, local: &Local, integers: JsonIntegers) -> Result<Vec<u8>> {
+    match local {
+        Local::Rows(rows) => select(reader, rows, integers),
+        Local::Report(plan) => {
+            ensure!(!plan.wait, "use submit for scripts with await");
+            let mut bytes = Vec::with_capacity(128);
+            write_summary(reader, plan, integers, Some(&mut bytes))?;
+            bytes.push(b'\n');
+            Ok(bytes)
+        }
+    }
+}
+
+pub fn run_parts<R: Read>(
+    inputs: impl Iterator<Item = Result<InputPart<R>>>,
+    local: &Local,
+    integers: JsonIntegers,
+) -> Result<Vec<u8>> {
+    run_source(
+        &mut Parts {
+            inputs,
+            receipts: None,
+        },
+        local,
+        integers,
+    )
+}
+
+pub fn scan_parts<R: Read>(
+    inputs: impl Iterator<Item = Result<InputPart<R>>>,
+    plan: &Plan,
+) -> Result<(String, bool, Vec<InputSha256>)> {
+    let mut receipts = Vec::new();
+    let mut source = Parts {
+        inputs,
+        receipts: Some(&mut receipts),
+    };
+    let (summary, outcome) = summarize(&mut source, plan, JsonIntegers::Numbers)?;
+    Ok((summary, outcome.waiting, receipts))
+}
+
+// Keep native counts alongside the encoded report until the caller chooses
+// what it needs. The full validation path is identical for both consumers.
+pub fn read_counted(
+    mut input: &mut dyn Read,
+    plan: &Plan,
+    integers: JsonIntegers,
+) -> Result<(String, ReportCounts)> {
+    let (summary, outcome) = summarize(&mut input, plan, integers)?;
+    Ok((summary, outcome.counts))
+}
+
+pub(crate) fn summarize(
+    reader: &mut dyn Source,
+    plan: &Plan,
+    integers: JsonIntegers,
+) -> Result<(String, Outcome)> {
+    let mut bytes = Vec::with_capacity(128);
+    let outcome = write_summary(reader, plan, integers, Some(&mut bytes))?;
+    Ok((String::from_utf8(bytes)?, outcome))
+}
+
+// For native counts, run the same ranking and serializer against the same
+// byte budget without allocating a JSON buffer.
+pub(crate) fn counts(
+    reader: &mut dyn Source,
+    plan: &Plan,
+    integers: JsonIntegers,
+) -> Result<ReportCounts> {
+    Ok(write_summary(reader, plan, integers, None)?.counts)
+}
+
+fn write_summary(
+    reader: &mut dyn Source,
+    plan: &Plan,
+    integers: JsonIntegers,
+    bytes: Option<&mut Vec<u8>>,
+) -> Result<Outcome> {
+    ensure!(
+        !plan.needs_partial_receipts() || reader.approved_partials(),
+        "comparison against the original producer requires approved partial receipts"
+    );
+    let out = SummaryBytes {
+        bytes,
+        integers,
+        remaining: MAX_SUMMARY,
+    };
+    match &plan.query {
+        Query::Ci(ranking) => fold_ci(reader, *ranking, plan.limit)?.encode(plan, out, false),
+        Query::Records(cols) => records::summarize(reader, cols, plan, out),
+    }
+}
+
+// An all-groups list can be much larger than a checkpoint. Stop writing at
+// the byte budget, including escapes, criteria and quotes on wide integers.
+struct SummaryBytes<'a> {
+    bytes: Option<&'a mut Vec<u8>>,
+    integers: JsonIntegers,
+    remaining: usize,
+}
+
+impl Write for SummaryBytes<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.len() > self.remaining {
+            return Err(io::Error::other("summary over 8 KiB"));
+        }
+        self.remaining -= buf.len();
+        if let Some(bytes) = &mut self.bytes {
+            bytes.extend_from_slice(buf);
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<T: Serialize, Q: Serialize> Summary<T, Q> {
+    fn encode(
+        mut self,
+        plan: &Plan,
+        out: SummaryBytes<'_>,
+        overall_changed: bool,
+    ) -> Result<Outcome> {
+        // Persist the script's requirement even when the submitting client
+        // uses numbers. A per-reader preference never changes an old job.
+        self.output_integers = plan.output_integers;
+        let integers = self.output_integers.with_request(out.integers);
+        let mut serializer = serde_json::Serializer::with_formatter(out, integers);
+        self.serialize(&mut serializer)?;
+        Ok(Outcome {
+            counts: ReportCounts {
+                matched: self.matched,
+                groups: self.groups,
+            },
+            waiting: plan.wait && (self.groups > 0 || overall_changed),
+        })
     }
 }
 
 impl Input {
-    fn finish<T, Q>(self, matched: u64, groups: usize, top: Vec<T>, criteria: Q) -> Analysis<T, Q> {
-        Analysis {
-            digest: self.digest,
-            summary: Summary {
-                rows: self.rows,
-                matched,
-                groups,
-                top,
-                criteria,
-                input_bytes: self.bytes,
-            },
+    fn finish<T, Q>(self, matched: u64, groups: usize, top: T, criteria: Q) -> Summary<T, Q> {
+        Summary {
+            rows: self.rows,
+            matched,
+            groups,
+            top,
+            criteria,
+            output_integers: JsonIntegers::Numbers,
+            input_bytes: self.bytes,
         }
     }
 }
@@ -225,47 +407,81 @@ fn keep_best<T>(items: &mut Vec<T>, limit: usize, cmp: impl Fn(&T, &T) -> Orderi
     items.sort_unstable_by(cmp);
 }
 
-// All sources share the same input accounting and byte-for-byte digest.
-fn visit(mut reader: impl BufRead, mut row: impl FnMut(&[u8], u64) -> Result<()>) -> Result<Input> {
+// All sources share the same input accounting. Only saved jobs and callers
+// checking a particular input need to hash the original bytes.
+fn visit(
+    source: &mut dyn Source,
+    counted: bool,
+    mut row: impl FnMut(&[u8], u64) -> Result<()>,
+) -> Result<Input> {
     let start = Instant::now();
     let (mut rows, mut bytes) = (0u64, 0u64);
-    let mut hasher = Sha256::new();
     let mut line = Vec::new();
-    loop {
-        line.clear();
-        let n = reader
-            .by_ref()
-            .take((ROW_LIMIT + 1) as u64)
-            .read_until(b'\n', &mut line)?;
-        if n == 0 {
-            break;
+    source.each(&mut |input| {
+        let before = rows;
+        let mut ended = false;
+        let mut reader = BufReader::with_capacity(32768, input);
+        loop {
+            line.clear();
+            let n = reader
+                .by_ref()
+                .take((ROW_LIMIT + 1) as u64)
+                .read_until(b'\n', &mut line)?;
+            if n == 0 {
+                break;
+            }
+            bytes += n as u64;
+            ensure!(
+                n <= ROW_LIMIT && bytes <= MAX_INPUT,
+                "input budget exceeded on row {}",
+                rows + 1
+            );
+            ensure!(
+                start.elapsed() < Duration::from_secs(30),
+                "scan deadline exceeded"
+            );
+            if counted {
+                ensure!(!ended, "unexpected data after final row count");
+                // A data row is always an object. The final array belongs to
+                // this source alone, even when groups span several files.
+                if line.trim_ascii_start().starts_with(b"[") {
+                    let (tag, expected): (String, u64) =
+                        serde_json::from_slice(&line).context("invalid final row count")?;
+                    ensure!(tag == COUNT_TAG, "invalid final row count tag");
+                    let actual = rows - before;
+                    ensure!(
+                        actual == expected,
+                        "row count mismatch: final count {expected}, read {actual}"
+                    );
+                    ended = true;
+                    continue;
+                }
+            }
+            rows += 1;
+            ensure!(
+                rows <= u64::from(MAX_ROWS),
+                "input budget exceeded on row {rows}"
+            );
+            row(&line, rows)?;
         }
-        bytes += n as u64;
-        rows += 1;
-        ensure!(
-            n <= ROW_LIMIT && bytes <= MAX_INPUT && rows <= u64::from(MAX_ROWS),
-            "input budget exceeded on row {rows}"
-        );
-        ensure!(
-            start.elapsed() < Duration::from_secs(30),
-            "scan deadline exceeded"
-        );
-        hasher.update(&line);
-        row(&line, rows)?;
-    }
-    ensure!(rows > 0, "empty input");
-    Ok(Input {
-        rows,
-        bytes,
-        digest: format!("{:x}", hasher.finalize()),
-    })
+        if counted {
+            ensure!(ended, "missing final row count");
+        } else {
+            ensure!(rows > before, "empty input");
+        }
+        Ok(())
+    })?;
+    Ok(Input { rows, bytes })
 }
 
-fn fold_ci(reader: impl BufRead, ranking: Ranking, limit: usize) -> Result<Analysis> {
+fn fold_ci(reader: &mut dyn Source, ranking: Ranking, limit: GroupLimit) -> Result<Summary> {
+    let GroupLimit::Top(limit) = limit else {
+        anyhow::bail!("CI rankings require a numeric limit");
+    };
     let Ranking { order, filter } = ranking;
     let mut counts = Groups::<Totals>::default();
     let minimum = filter.min_duration_ms.map_or(0, |ms| ms.get());
-    let input = visit(reader, |line, rows| {
+    let input = visit(reader, false, |line, rows| {
         let row: Event<'_> = serde_json::from_slice(line)
             .with_context(|| format!("invalid CI JSON at row {rows}"))?;
         ensure!(valid_key(&row.signature), "invalid signature on row {rows}");
@@ -319,11 +535,20 @@ fn fold_ci(reader: impl BufRead, ranking: Ranking, limit: usize) -> Result<Analy
 }
 
 #[cfg(test)]
-fn fold(reader: impl BufRead, plan: &Plan) -> Result<Analysis> {
+struct Analysis {
+    summary: Summary,
+    digest: InputSha256,
+}
+
+#[cfg(test)]
+fn fold(mut reader: impl BufRead, plan: &Plan) -> Result<Analysis> {
     let Query::Ci(ranking) = plan.query else {
         panic!("expected CI fixture")
     };
-    fold_ci(reader, ranking, plan.limit)
+    let (summary, digest) = input::hashed(&mut reader, |mut input| {
+        fold_ci(&mut input, ranking, plan.limit)
+    })?;
+    Ok(Analysis { summary, digest })
 }
 
 #[cfg(test)]

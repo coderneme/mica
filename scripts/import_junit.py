@@ -94,7 +94,7 @@ def input_budget(home, directory):
         raise ValueError("invalid database file")
     db = sqlite3.connect(dbpath.resolve().as_uri()+"?mode=ro", uri=True)
     try:
-        if db.execute("PRAGMA user_version").fetchone()[0] != 3:
+        if db.execute("PRAGMA user_version").fetchone()[0] not in (3, 4):
             raise ValueError("run mica init with the current binary first")
         limit = db.execute("SELECT input_bytes FROM storage_policy WHERE id=1").fetchone()[0]
     finally:

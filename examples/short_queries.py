@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 import tempfile
 
-from check_answer import check
+from check_answer import fixed_answers, varied_samples
 from tasks import SOLUTIONS, cases
 
 
@@ -22,10 +22,13 @@ def query(task):
 
 
 def report(folder):
+    tasks = [(task, source, full, query(task)) for task, source, full, _ in cases()]
+    reports = fixed_answers(folder, (
+        (task, source, short, varied_samples(task, source.read_bytes()))
+        for task, source, _, short in tasks))
     results = []
-    for task, source, full, _ in cases():
-        short = query(task)
-        checks = check(folder, task, source, short, vary=True)["differences"]
+    for task, source, full, short in tasks:
+        checks = reports[task]["differences"]
         if any(checks.values()):
             raise ValueError((task, checks))
         results.append(dict(id=task, input=source.name, script=short, verified=list(checks),
