@@ -175,6 +175,7 @@ case "$mode" in
             stream::select::tests::inline_and_wider_selections \
             plan::tests::short_queries plan::tests::combined_filters stream::records::tests::combined_filters \
             stream::records::tests::missing_fields plan::tests::sum_value_is_one_group stream::records::tests::sum_value_before_ranking \
+            stream::records::tests::group_keys_stay_local_to_each_row \
             plan::tests::sum_columns_have_types stream::records::tests::sum_by_size stream::records::tests::sum_range_and_ties \
             plan::tests::columns_have_types plan::tests::count_value_is_one_group plan::tests::text_literals stream::records::tests::counts_before_limit \
             stream::records::tests::count_value_before_ranking stream::records::tests::selected_columns_only stream::records::tests::text_matches \
@@ -185,6 +186,7 @@ case "$mode" in
             stream::tests::failure_rates stream::tests::close_rates \
             stream::tests::duration_filter_precedes_grouping stream::tests::signature_storage \
             tests::plain_invocations_match_clap protocol::tests::batch_bounds storage::sqlite_job_features \
+            tests::script_session_switches_match_clap \
             program::tests::pinned_program_matches_rust_and_reuses_the_binding \
             program::tests::pin_partial_bindings_match_rust \
             program::tests::reuse_only_the_last_checked_source store::tests::reads_follow_state_changes store::tests::deadline_lookup \

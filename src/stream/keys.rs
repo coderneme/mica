@@ -31,7 +31,7 @@ pub(crate) fn reference_key(key: &Value, columns: &[Selected]) -> anyhow::Result
             Kind::Int => Part::Int(WideField(&c.field).deserialize(v)?),
         });
     }
-    Ok(join(parts, &mut String::new()).into_owned())
+    Ok(join(&mut parts, &mut String::new()).into_owned())
 }
 
 // Unlike a quote_wide report, an independently chosen key uses native
@@ -63,7 +63,7 @@ pub(crate) fn named_key(key: &Value, columns: &[Selected]) -> anyhow::Result<Str
             ),
         });
     }
-    Ok(join(parts, &mut String::new()).into_owned())
+    Ok(join(&mut parts, &mut String::new()).into_owned())
 }
 
 #[derive(Clone)]
@@ -81,8 +81,8 @@ pub(super) type Parts<'a> = SmallVec<[Part<'a>; 3]>;
 const SEPARATOR: char = '\0';
 const INTEGER: char = '\u{1}';
 
-pub(super) fn join<'a>(mut parts: Parts<'a>, scratch: &'a mut String) -> Cow<'a, str> {
-    if let [Part::Text(text)] = parts.as_mut_slice() {
+pub(super) fn join<'a>(parts: &mut [Part<'a>], scratch: &'a mut String) -> Cow<'a, str> {
+    if let [Part::Text(text)] = parts {
         return std::mem::take(text);
     }
     scratch.clear();

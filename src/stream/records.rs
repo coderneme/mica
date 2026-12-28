@@ -261,16 +261,23 @@ impl Population {
     }
 }
 
-impl<'de> Visitor<'de> for &mut Fields<'_> {
-    type Value = (Parts<'de>, Population, i64, u32);
+// The reader supplies just the key slots this row needs. Borrowed text
+// stays tied to the input line, not to the lifetime of the scan.
+struct Row<'a, 'plan, 'de> {
+    fields: &'a mut Fields<'plan>,
+    key: &'a mut [Part<'de>],
+}
+
+impl<'de> Visitor<'de> for Row<'_, '_, 'de> {
+    type Value = (Population, i64, u32);
 
     fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.write_str("an object with the fields selected by the script")
     }
 
     fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
-        let columns = self.group.columns();
-        let mut key = Parts::from_elem(Part::Missing, columns.len());
+        let Self { fields, key } = self;
+        let columns = fields.group.columns();
         let mut amount = None;
         let mut population = Population {
             period: Period::Current,
@@ -280,27 +287,27 @@ impl<'de> Visitor<'de> for &mut Fields<'_> {
         // partial supplies the number of observations behind its sum.
         let mut contribution = 1;
         while let Some(Text(name)) = map.next_key()? {
-            let group = self.group.position(&name);
+            let group = fields.group.position(&name);
             if group.is_some_and(|i| !matches!(key[i], Part::Missing)) {
                 return Err(M::Error::custom(format_args!(
                     "duplicate grouping field .{name}"
                 )));
             }
-            let addend = self.value == Some(name.as_ref());
-            let numeric = self.numbers.read::<M::Error>(&name)?;
+            let addend = fields.value == Some(name.as_ref());
+            let numeric = fields.numbers.read::<M::Error>(&name)?;
             if numeric.is_some() || addend || group.is_some_and(|i| columns[i].kind == Kind::Int) {
-                let n = self.integers.read(&mut map, &name)?;
+                let n = fields.integers.read(&mut map, &name)?;
                 if let Some(i) = group {
                     key[i] = Part::Int(n);
                 }
                 if let Some(test) = numeric {
                     let mut mask = test.thresholds;
                     while mask != 0 {
-                        self.thresholds.values[mask.trailing_zeros() as usize] = n;
+                        fields.thresholds.values[mask.trailing_zeros() as usize] = n;
                         mask &= mask - 1;
                     }
                     if test.denominator {
-                        self.thresholds.denominator =
+                        fields.thresholds.denominator =
                             Some(u32::try_from(n).ok().and_then(NonZeroU32::new).ok_or_else(
                                 || {
                                     M::Error::custom(format_args!(
@@ -311,13 +318,13 @@ impl<'de> Visitor<'de> for &mut Fields<'_> {
                             )?);
                     }
                     if let Some(slot) = test.required {
-                        self.required.observe::<M::Error>(slot, Value::Int(n))?;
+                        fields.required.observe::<M::Error>(slot, Value::Int(n))?;
                     }
                     if let Some(filter) = test.row {
                         if !filter.matches(n) {
                             population.mismatch(
                                 test.paired,
-                                || matches!(self.prior, Some(PriorValue::Int(p)) if n == *p),
+                                || matches!(fields.prior, Some(PriorValue::Int(p)) if n == *p),
                             );
                         }
                     }
@@ -337,12 +344,12 @@ impl<'de> Visitor<'de> for &mut Fields<'_> {
                 if addend && amount.replace(n).is_some() {
                     return Err(M::Error::custom(format_args!(
                         "duplicate {} field",
-                        self.value_role()
+                        fields.value_role()
                     )));
                 }
                 continue;
             }
-            let target = self.targets.read::<M::Error>(&name)?;
+            let target = fields.targets.read::<M::Error>(&name)?;
             if target.is_none() && group.is_none() {
                 map.next_value::<IgnoredAny>()?;
                 continue;
@@ -350,13 +357,14 @@ impl<'de> Visitor<'de> for &mut Fields<'_> {
             let Text(text) = map.next_value()?;
             if let Some(test) = target {
                 if let Some(slot) = test.required {
-                    self.required
+                    fields
+                        .required
                         .observe::<M::Error>(slot, Value::Text(&text))?;
                 }
                 if let Some(wanted) = test.row {
                     if text != wanted {
                         population.mismatch(test.paired, || {
-                            matches!(self.prior, Some(PriorValue::Text(p)) if text == p.as_str())
+                            matches!(fields.prior, Some(PriorValue::Text(p)) if text == p.as_str())
                         });
                     }
                 }
@@ -378,13 +386,13 @@ impl<'de> Visitor<'de> for &mut Fields<'_> {
         if let Some(i) = key.iter().position(|part| matches!(part, Part::Missing)) {
             return Err(missing("grouping", &columns[i].field));
         }
-        self.numbers.finish::<M::Error>()?;
-        self.targets.finish::<M::Error>()?;
-        let amount = match self.value {
-            Some(field) => amount.ok_or_else(|| missing(self.value_role(), field))?,
+        fields.numbers.finish::<M::Error>()?;
+        fields.targets.finish::<M::Error>()?;
+        let amount = match fields.value {
+            Some(field) => amount.ok_or_else(|| missing(fields.value_role(), field))?,
             None => 1,
         };
-        Ok((key, population, amount, contribution))
+        Ok((population, amount, contribution))
     }
 }
 
@@ -1670,8 +1678,21 @@ fn reduce<T: Default + Copy>(
     let mut scratch = String::new();
     let input = visit(reader, cols.filters.input_counted, |line, n| {
         let mut de = serde_json::Deserializer::from_slice(line);
-        let (parts, population, amount, contribution) = (&mut de)
-            .deserialize_map(&mut fields)
+        // Only composite keys need a variable number of components.
+        let mut single = [Part::Missing];
+        let mut tuple;
+        let parts = match fields.group {
+            GroupColumns::Single(_) => &mut single[..],
+            GroupColumns::Many(_) => {
+                tuple = Parts::from_elem(Part::Missing, fields.group.columns().len());
+                tuple.as_mut_slice()
+            }
+        };
+        let (population, amount, contribution) = (&mut de)
+            .deserialize_map(Row {
+                fields: &mut fields,
+                key: parts,
+            })
             .with_context(|| format!("invalid record at row {n}"))?;
         de.end().with_context(|| format!("extra data at row {n}"))?;
         let compared = fields.required.end_row(n)?;
@@ -2023,6 +2044,40 @@ jsonl.group_by(.app, indicator(.code == 1), .mean, with_ties(1))"#;
             r#"{"app":"c","code":0,"code":0}"#,
         ] {
             assert!(run(filtered, &format!("{data}\n{bad}")).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn group_keys_stay_local_to_each_row() -> Result<()> {
+        use serde_json::json;
+        let data = r#"{"tool":"a\u002cb","id":-4,"team":"dev","zone":"x","n":5}
+{"zone":"x","n":-2,"team":"dev","tool":"a,b","id":-4}
+{"n":1,"team":"dev","tool":"b","id":0,"zone":"x"}"#;
+        for (fields, key) in [
+            (".tool", json!("a,b")),
+            (".id:int", json!(-4)),
+            ("[.tool,.id:int]", json!(["a,b", -4])),
+            (
+                "[.team,.tool,.id:int,.zone]",
+                json!(["dev", "a,b", -4, "x"]),
+            ),
+        ] {
+            let source = format!("jsonl.sum_by({fields},.n,1)");
+            let report = run(&source, data)?;
+            assert_eq!(report["groups"], 2);
+            assert_eq!(report["top"], json!([{"key":key,"sum":3}]));
+            for (bad, reason) in [
+                (r#"{"n":0}"#, "missing grouping field"),
+                (
+                    r#"{"n":0,"tool":"a","\u0074ool":"b","id":1,"id":2}"#,
+                    "duplicate grouping field",
+                ),
+            ] {
+                let message = run(&source, &format!("{data}\n{bad}")).unwrap_err();
+                let expected = format!("invalid record at row 4: {reason}");
+                assert!(format!("{message:#}").contains(&expected), "{message:#}");
+            }
         }
         Ok(())
     }

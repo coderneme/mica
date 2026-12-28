@@ -992,9 +992,40 @@ fn execute(cli: Cli, integers: JsonIntegers) -> Result<Option<Value>> {
     }))
 }
 
+impl Run {
+    // Script sessions on stdio have only switches after the two selectors.
+    // Let clap handle duplicate, conflicting or unfamiliar switches.
+    fn script_session(flags: &[OsString]) -> Option<Self> {
+        let mut run = Self {
+            script: Script {
+                scripts: true,
+                ..Default::default()
+            },
+            session: true,
+            ..Default::default()
+        };
+        for flag in flags {
+            let slot = match flag.to_str()? {
+                "--receipts" => &mut run.receipts,
+                "--allow-select" => &mut run.allow_select,
+                "--summary-text" => &mut run.summary_text,
+                "--rankings" => &mut run.rankings,
+                _ => return None,
+            };
+            if std::mem::replace(slot, true) {
+                return None;
+            }
+        }
+        if run.rankings && (run.allow_select || run.summary_text) {
+            return None;
+        }
+        Some(run)
+    }
+}
+
 impl Cli {
-    // Recognize a script with at most its usual output flag. Keep all
-    // diagnostics, extra options and ambiguous forms in clap.
+    // Recognize simple script calls with their output flags. Leave all
+    // diagnostics, extra options and ambiguous forms to clap.
     fn plain(args: &[OsString]) -> Option<Self> {
         fn value(s: &OsStr) -> bool {
             !s.is_empty() && !s.as_encoded_bytes().starts_with(b"-")
@@ -1004,10 +1035,29 @@ impl Cli {
             [key, path, tail @ ..] if key == "--home" && value(path) => (path.as_os_str(), tail),
             tail => (OsStr::new(DEFAULT_HOME), tail),
         };
-        let (name, args) = tail.split_first()?;
-        let flag = match name.to_str()? {
-            "check" => "--pin",
-            "run" => "--top-only",
+        let (name, args, quote_wide_ints) = match tail {
+            [flag, name, args @ ..] | [name, flag, args @ ..] | [name, args @ .., flag]
+                if flag == "--quote-wide-ints" =>
+            {
+                (name, args, true)
+            }
+            [name, args @ ..] => (name, args, false),
+            [] => return None,
+        };
+        let cli = |command| Self {
+            home: home.into(),
+            slot_wait_ms: DEFAULT_WAIT_MS,
+            quote_wide_ints,
+            command,
+        };
+        let flag = match (name.to_str()?, args) {
+            ("run", [scripts, session, flags @ ..])
+                if scripts == "--scripts" && session == "--session" =>
+            {
+                return Some(cli(Command::Run(Run::script_session(flags)?)));
+            }
+            ("check", _) => "--pin",
+            ("run", _) => "--top-only",
             _ => return None,
         };
         let (project, args) = match args {
@@ -1043,12 +1093,7 @@ impl Cli {
                 ..Default::default()
             })
         };
-        Some(Self {
-            home: home.into(),
-            slot_wait_ms: DEFAULT_WAIT_MS,
-            quote_wide_ints: false,
-            command,
-        })
+        Some(cli(command))
     }
 }
 
@@ -1082,6 +1127,48 @@ mod tests {
     use std::os::unix::ffi::OsStringExt;
 
     #[test]
+    fn script_session_switches_match_clap() {
+        let flags = [
+            "--allow-select",
+            "--summary-text",
+            "--rankings",
+            "--receipts",
+        ];
+        let argv = |options: &[&str]| {
+            ["mica", "run", "--scripts", "--session"]
+                .iter()
+                .chain(options)
+                .map(OsString::from)
+                .collect::<Vec<_>>()
+        };
+        for mask in 0..1 << flags.len() {
+            let mut options = Vec::new();
+            for (i, flag) in flags.iter().enumerate() {
+                if mask & (1 << i) != 0 {
+                    options.push(*flag);
+                }
+            }
+            for wide in [false, true] {
+                let mut args = argv(&options);
+                if wide {
+                    args.insert(1, "--quote-wide-ints".into());
+                }
+                let expected = Cli::try_parse_from(&args).ok();
+                assert_eq!(Cli::plain(&args), expected, "{args:?}");
+                options.reverse();
+            }
+        }
+        for flag in flags {
+            let args = argv(&[flag, flag]);
+            assert!(Cli::plain(&args).is_none());
+            assert!(Cli::try_parse_from(&args).is_err());
+        }
+        for flag in ["--top-only", "--inputs", "--session", "--help", "--extra"] {
+            assert!(Cli::plain(&argv(&[flag])).is_none());
+        }
+    }
+
+    #[test]
     fn plain_invocations_match_clap() {
         let path = OsString::from_vec(vec![b'x', 0xff]);
         for name in ["check", "run"] {
@@ -1113,6 +1200,15 @@ mod tests {
                 ] {
                     let plain = Cli::plain(&argv).unwrap();
                     assert_eq!(plain, Cli::try_parse_from(&argv).unwrap());
+                    // Global flags before and after the command must agree,
+                    // including when a projection or a pin is requested.
+                    for at in [prefix.len() - 1, prefix.len(), argv.len()] {
+                        let mut wide = argv.clone();
+                        wide.insert(at, "--quote-wide-ints".into());
+                        let parsed = Cli::plain(&wide).unwrap();
+                        assert!(parsed.quote_wide_ints);
+                        assert_eq!(parsed, Cli::try_parse_from(&wide).unwrap());
+                    }
                 }
 
                 for argv in [args(&[flag, "--scripts"]), args(&["--scripts", flag])] {
@@ -1140,7 +1236,10 @@ mod tests {
                     args(&["-e", "--scripts"]),
                     args(&["--", "-file"]),
                     args(&["one", "two"]),
-                    args(&["one", "--quote-wide-ints"]),
+                    args(&["-e", "--quote-wide-ints"]),
+                    args(&["--quote-wide-ints", "one", "--quote-wide-ints"]),
+                    args(&["--quote-wide-ints", "--scripts", "one"]),
+                    args(&["--quote-wide-ints", wrong, "one"]),
                     args(&["one", "--program-sha256", "abc"]),
                     args(&["-e", "one", "--arg", "x=1"]),
                 ] {
