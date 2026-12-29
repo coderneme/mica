@@ -131,12 +131,15 @@ fn check_filtered_rows_and_group_names() -> Result<()> {
         "a\t",
         "a\u{7f}",
         "\u{3000}",
+        " \u{3000} ",
+        "a\u{85}b",
+        "a\t甲",
         "甲\u{85}",
         &"a".repeat(129),
     ] {
         assert!(program.run(row(key).as_bytes()).is_err(), "{key:?}");
     }
-    for key in [" a ", " 甲 ", &"a".repeat(128)] {
+    for key in [" a ", " 甲 ", "a\u{3000}", &"a".repeat(128)] {
         let bytes = program.run(row(key).as_bytes())?;
         let report: serde_json::Value = serde_json::from_slice(&bytes)?;
         assert_eq!(report["top"][0]["key"], key);
@@ -8129,6 +8132,7 @@ fn rank_integer_keys_by_value_across_parts() -> Result<()> {
     use JsonIntegers::{Numbers, QuoteWide};
     let ids = [
         i64::MIN,
+        -0x0123_4567_89ab_cdef,
         -9007199254740993,
         -10,
         -2,
@@ -8138,6 +8142,7 @@ fn rank_integer_keys_by_value_across_parts() -> Result<()> {
         10,
         9007199254740992,
         9007199254740993,
+        0x0123_4567_89ab_cdef,
         i64::MAX,
     ];
     let data = ids
@@ -8323,6 +8328,7 @@ jsonl.at_least(.count, $n)"#;
 
 #[test]
 fn validate_every_group_component() -> Result<()> {
+    use serde_json::{json, Value};
     let sender = Program::compile("jsonl.select(.tool: text, .units: int, .stage: text)")?;
     for bad in [
         "jsonl.count_by([.tool], 1)",
@@ -8339,6 +8345,26 @@ fn validate_every_group_component() -> Result<()> {
     for field in ["units", "typo"] {
         let script = format!("jsonl.count_by([.stage, .{field}], 1)");
         assert!(Program::compile_after(&script, &sender, JsonIntegers::Numbers).is_err());
+    }
+    // Both lookup paths must keep declaration order and distinguish
+    // adjacent wide IDs, even when the previous field has escaped text.
+    let input = br#"{"a":-1,"b":"x","c":9007199254740993,"d":"a","e":"z"}
+{"d":"\u0061","c":9007199254740992,"a":-1,"e":"z","b":"x"}"#;
+    for (fields, first) in [
+        (
+            "[.d,.c:int,.b,.a:int]",
+            json!(["a", "9007199254740992", "x", -1]),
+        ),
+        (
+            "[.d,.c:int,.b,.a:int,.e]",
+            json!(["a", "9007199254740992", "x", -1, "z"]),
+        ),
+    ] {
+        let rule = Program::compile(&format!("jsonl.count_by({fields},1)"))?;
+        let bytes = rule.run_with_integers(&input[..], JsonIntegers::QuoteWide)?;
+        let report: Value = serde_json::from_slice(&bytes)?;
+        assert_eq!(report["groups"], 2);
+        assert_eq!(report["top"], json!([{"key":first,"count":1}]));
     }
     let p = Program::compile(
         r#"jsonl.equals(.stage, "check")

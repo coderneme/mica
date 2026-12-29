@@ -1176,6 +1176,10 @@ pub struct GroupIndex {
 }
 
 impl GroupColumns {
+    // Short keys fit in the reader's local slots. For them a direct
+    // comparison in declaration order avoids an indirect sorted lookup.
+    pub(crate) const INLINE: usize = 4;
+
     // Reuse one field order for parsing rows and writing named inventories.
     // Source declarations and decoded partial layouts validate duplicates.
     fn indexed(mut columns: Vec<Selected>) -> Self {
@@ -1204,6 +1208,9 @@ impl GroupColumns {
     pub fn position(&self, name: &str) -> Option<usize> {
         match self {
             Self::Single(col) => (col.field.as_ref() == name).then_some(0),
+            Self::Many(index) if index.columns.len() <= Self::INLINE => {
+                index.columns.iter().position(|c| c.field.as_ref() == name)
+            }
             Self::Many(index) => index
                 .by_name
                 .binary_search_by(|&i| index.columns[i].field.as_ref().cmp(name))
@@ -1803,10 +1810,19 @@ pub fn valid_key(name: &str) -> bool {
     if name.len() > TEXT_LIMIT {
         return false;
     }
-    if name.is_ascii() {
-        return !name.trim_ascii().is_empty() && !name.as_bytes().iter().any(u8::is_ascii_control);
+    // After excluding control bytes the only ASCII whitespace left is
+    // space. A non-ASCII byte needs the Unicode rules for the whole key.
+    let mut nonblank = false;
+    for b in name.bytes() {
+        if !b.is_ascii() {
+            return !name.trim().is_empty() && !name.chars().any(char::is_control);
+        }
+        if b.is_ascii_control() {
+            return false;
+        }
+        nonblank |= b != b' ';
     }
-    !name.trim().is_empty() && !name.chars().any(char::is_control)
+    nonblank
 }
 
 fn text_literal(literal: &str, line: usize) -> Result<String> {

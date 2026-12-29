@@ -5,7 +5,7 @@ use anyhow::{ensure, Context};
 use serde::{Serialize, Serializer};
 use serde_json::Value;
 use smallvec::SmallVec;
-use std::{borrow::Cow, fmt::Write};
+use std::borrow::Cow;
 
 // Decode a delivered key through its checked schema. In particular a
 // decimal string in a text position stays text, even next to a wide ID.
@@ -73,7 +73,7 @@ pub(super) enum Part<'a> {
     Int(i64),
 }
 
-pub(super) type Parts<'a> = SmallVec<[Part<'a>; 3]>;
+type Parts<'a> = SmallVec<[Part<'a>; 3]>;
 
 // valid_key rejects control characters. NUL sorts before every allowed
 // text byte, including when one component is a prefix of another. The
@@ -93,10 +93,18 @@ pub(super) fn join<'a>(parts: &mut [Part<'a>], scratch: &'a mut String) -> Cow<'
         match part {
             Part::Text(s) => scratch.push_str(s),
             Part::Int(n) => {
-                // Flipping the sign bit and writing a fixed width maps signed
-                // order to lexical order, including MIN, zero and MAX.
-                let ordered = (n ^ i64::MIN) as u64;
-                write!(scratch, "{INTEGER}{ordered:016x}").expect("write to string");
+                // Sign flip and big-endian hex preserve signed order. Write
+                // both digits of each byte, including leading zeroes.
+                const HEX: &[u8; 16] = b"0123456789abcdef";
+                let mut key = [INTEGER as u8; 17];
+                for (pair, byte) in key[1..]
+                    .chunks_exact_mut(2)
+                    .zip((n ^ i64::MIN).to_be_bytes())
+                {
+                    pair[0] = HEX[(byte >> 4) as usize];
+                    pair[1] = HEX[(byte & 15) as usize];
+                }
+                scratch.push_str(std::str::from_utf8(&key).expect("ASCII group key"));
             }
             Part::Missing => unreachable!("the reader checked all key components"),
         }

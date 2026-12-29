@@ -1,6 +1,6 @@
 //! Project only the columns named by the script. An unselected value never
 //! becomes a JSON tree, and a group key is borrowed whenever possible.
-use super::keys::{self, Part, Parts};
+use super::keys::{self, Part};
 use super::required::{RequiredRows, Value};
 use super::{entry, valid_key, visit, Groups, IntTest, Source, SummaryBytes, Text, GROUP_LIMIT};
 use crate::plan::{
@@ -1680,15 +1680,16 @@ fn reduce<T: Default + Copy>(
     let mut scratch = String::new();
     let input = visit(reader, cols.filters.input_counted, |line, n| {
         let mut de = serde_json::Deserializer::from_str(line);
-        // Only composite keys need a variable number of components.
-        let mut single = [Part::Missing];
-        let mut tuple;
-        let parts = match fields.group {
-            GroupColumns::Single(_) => &mut single[..],
-            GroupColumns::Many(_) => {
-                tuple = Parts::from_elem(Part::Missing, fields.group.columns().len());
-                tuple.as_mut_slice()
-            }
+        // Keep short tuples on the stack. Only the active slots take part
+        // in missing-field checks and in the key sent to the group table.
+        let width = fields.group.columns().len();
+        let mut local = [const { Part::Missing }; GroupColumns::INLINE];
+        let mut wide;
+        let parts = if width <= local.len() {
+            &mut local[..width]
+        } else {
+            wide = vec![Part::Missing; width];
+            wide.as_mut_slice()
         };
         let (population, amount, contribution) = (&mut de)
             .deserialize_map(Row {
