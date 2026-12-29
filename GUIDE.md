@@ -109,7 +109,7 @@ The result is `[{"key":"lint","count":1,"sum":9}]`. The two charges for `build` 
 
 * Keep the opening parenthesis on the same line as the call name. Inside the call you can wrap arguments, field lists, `count_if` and `indicator` conditions. Omit the trailing comma. Start the next statement on a new line.
 * Write `#` comments on their own lines. Inside a JSON string, `#`, commas and parentheses are ordinary text. Use `\n` for a newline in the string.
-* `mica check` locates fields and arguments by source line, counting blank lines and comments. In the full form, the stream counts as the first argument. Whitespace and comments count toward the 4,096-byte UTF-8 limit. Retry a stored job with the original script, including its line breaks, and the original argument values.
+* `mica check` locates fields and arguments by source line, counting blank lines and comments. Both LF and CRLF advance the line number by one. In the full form, the stream counts as the first argument. Whitespace and comments count toward the 4,096-byte UTF-8 limit. Retry a stored job with the original script, including its line breaks, and the original argument values.
 
 ### Reject duplicate identities
 

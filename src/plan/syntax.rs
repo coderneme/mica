@@ -23,6 +23,17 @@ pub(super) fn without_comments(source: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
+// Count physical lines as we consume leading whitespace. LF advances
+// the line once in both LF and CRLF input.
+fn skip_space<'a>(s: &'a str, line: &mut usize) -> &'a str {
+    s.trim_start_matches(|ch: char| {
+        if ch == '\n' {
+            *line += 1;
+        }
+        ch.is_whitespace()
+    })
+}
+
 fn breaks(s: &str) -> usize {
     s.bytes().filter(|&b| b == b'\n').count()
 }
@@ -34,9 +45,8 @@ pub(super) struct Arg<'a> {
 }
 
 impl<'a> Arg<'a> {
-    pub fn new(s: &'a str, line: usize) -> Self {
-        let text = s.trim_start();
-        let line = line + breaks(&s[..s.len() - text.len()]);
+    pub fn new(s: &'a str, mut line: usize) -> Self {
+        let text = skip_space(s, &mut line);
         Self {
             text: text.trim_end(),
             line,
@@ -59,15 +69,12 @@ impl<'a> Arg<'a> {
     // Parse nested arguments with the same quote, delimiter and physical
     // line rules as the outer call. A single operand cannot hold two calls.
     pub fn call(self) -> Result<Call<'a>> {
-        let mut calls = Calls {
-            rest: self.text,
-            line: self.line,
-        };
+        let mut calls = Calls::new(self.text, self.line);
         let call = calls
             .next()?
             .with_context(|| format!("line {}: expected a call", self.line))?;
         ensure!(
-            calls.rest.trim().is_empty(),
+            calls.rest.is_empty(),
             "line {}: expected one call",
             self.line
         );
@@ -92,24 +99,28 @@ pub(super) struct Call<'a> {
 }
 
 pub(super) struct Calls<'a> {
+    // Always positioned at the next statement or the end of the script.
     rest: &'a str,
     line: usize,
 }
 
 impl<'a> Calls<'a> {
-    pub fn new(source: &'a str) -> Self {
+    pub fn new(source: &'a str, mut line: usize) -> Self {
         Self {
-            rest: source,
-            line: 1,
+            rest: skip_space(source, &mut line),
+            line,
         }
     }
 
+    pub fn starts_with(&self, prefix: &str) -> bool {
+        self.rest.starts_with(prefix)
+    }
+
     pub fn next(&mut self) -> Result<Option<Call<'a>>> {
-        let text = self.rest.trim_start();
+        let text = self.rest;
         if text.is_empty() {
             return Ok(None);
         }
-        self.line += breaks(&self.rest[..self.rest.len() - text.len()]);
         let line = self.line;
         let first = text.split('\n').next().unwrap_or_default();
         let open = first
@@ -164,8 +175,7 @@ impl<'a> Calls<'a> {
                             "line {}: unexpected text after call",
                             self.line
                         );
-                        self.rest = rest;
-                        self.line += 1;
+                        *self = Self::new(rest, self.line + 1);
                         return Ok(Some(Call { line, head, args }));
                     }
                     start = i + 1;

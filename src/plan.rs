@@ -3327,10 +3327,10 @@ fn pipeline(source: &str, lookup: Lookup<'_>, params: &mut Parameters) -> Result
     const REVIEW: &str = "await llm.analyze";
     ensure!(source.len() <= LIMIT, "script exceeds 4096 bytes");
     let source = syntax::without_comments(source);
-    let mut lines = Calls::new(&source);
+    let mut lines = Calls::new(&source, 1);
     // No valid binding starts with "jsonl.". A bare query consumes the input
     // directly and ends at a single aggregation or projection.
-    if source.trim_start().starts_with("jsonl.") {
+    if lines.starts_with("jsonl.") {
         let first = 1;
         let mut filters = Predicates::default();
         let mut at_start = true;
@@ -3701,6 +3701,17 @@ return report(run, t)"#;
     #[test]
     fn multiline_calls_keep_physical_locations() -> Result<()> {
         let fields = Some(".tool: text, .stage: text, .units: int");
+        let bare = "\u{2003}\r\n\t# cost\r\n\u{3000}jsonl.sum_by(\r\n .tool,\n\t\n \u{a0}.units,\r\n 1\r\n)\n \t";
+        assert_eq!(
+            check(bare, fields)?.into_report()?,
+            compile("jsonl.sum_by(.tool,.units,1)")?
+        );
+        let err = check(&bare.replace(".units", ".cost"), fields).unwrap_err();
+        let field = err.downcast_ref::<FieldError>().unwrap();
+        assert_eq!(
+            (field.line, field.argument, field.name.as_str()),
+            (6, 2, "cost")
+        );
         let src = r#"# choose the next group
 rows = jsonl.read(run)
 g = jsonl.group_by(
@@ -3793,6 +3804,10 @@ return report(
             (
                 "jsonl.select(\n .x: text)\n# note\njsonl.read(run)",
                 "line 4: statement after",
+            ),
+            (
+                " \t\n \r\njsonl.select(.x: text)\r\n \t\n \u{3000}# note\r\n   jsonl.read(run)",
+                "line 6: statement after",
             ),
             (
                 "jsonl.group_by(.x,.n,.sum,1,\n count_if(.n >= 1),\n count_if(.n >= 10))",
