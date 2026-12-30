@@ -129,37 +129,49 @@ impl Script {
     }
 }
 
-#[derive(Serialize)]
-struct Output<T> {
-    scripts_compiled: usize,
-    items: Vec<T>,
-}
-
-impl<T: Serialize> Output<T> {
-    fn encode(self) -> Result<Vec<u8>> {
-        let mut bytes = serde_json::to_vec(&self)?;
-        bytes.push(b'\n');
-        Ok(bytes)
-    }
-}
-
 /// Check 1..=100 independent `{id,script,args?,fields?,same_plan?,same_args?}` entries from a JSON
 /// array of at most 256 KiB. With `pin` each plan also carries its effective
 /// integer encoding and program digest. No input data or saved jobs are read.
 pub fn check_scripts(input: impl Read, integers: JsonIntegers, pin: bool) -> Result<Vec<u8>> {
+    check_jobs(read(input, None)?, integers, pin)
+}
+
+fn check_jobs(
+    jobs: Vec<plan::Named<Script>>,
+    integers: JsonIntegers,
+    pin: bool,
+) -> Result<Vec<u8>> {
     #[derive(Serialize)]
     struct Checked<'a> {
         id: &'a str,
-        plan: Box<RawValue>,
+        plan: serde_json::Value,
         #[serde(skip_serializing_if = "Option::is_none")]
         output_integers: Option<JsonIntegers>,
         #[serde(skip_serializing_if = "Option::is_none")]
         program_sha256: Option<String>,
     }
 
-    let jobs = read(input, None)?;
-    let mut templates = Templates::new();
-    let mut items = Vec::with_capacity(jobs.len());
+    // Count both sides before binding. Cache only a template with a
+    // later use. The current arguments and approval never enter it.
+    #[derive(Default)]
+    struct Uses {
+        remaining: usize,
+        cached: Option<Box<plan::SharedTemplate>>,
+    }
+    let mut templates = HashMap::<_, Uses>::with_capacity(jobs.len());
+    for plan::Named(job) in &jobs {
+        for source in std::iter::once(&job.script).chain(&job.same_plan) {
+            let key = (source.as_str(), job.fields.as_deref());
+            templates.entry(key).or_default().remaining += 1;
+        }
+    }
+    let mut bytes = Vec::with_capacity(256);
+    write!(
+        bytes,
+        "{{\"scripts_compiled\":{},\"items\":[",
+        templates.len()
+    )?;
+    let mut items = Reports { bytes, first: true };
     for plan::Named(job) in &jobs {
         ensure!(
             job.jsonl.is_none() && job.input_sha256.is_none() && job.program_sha256.is_none(),
@@ -175,14 +187,29 @@ pub fn check_scripts(input: impl Read, integers: JsonIntegers, pin: bool) -> Res
         let trusted =
             plan::trusted_arguments(job.same_args.as_deref().unwrap_or_default(), &mut args)
                 .with_context(|| format!("script {}: invalid same_plan script", job.id))?;
-        let local = job
-            .template(&job.script, &mut templates)
-            .and_then(|compiled| compiled.template.bind(&args))
-            .with_context(|| format!("script {}", job.id))?;
+        let mut bind = |source, args: &plan::Arguments<'_>| {
+            let fields = job.fields.as_deref();
+            let slot = templates
+                .get_mut(&(source, fields))
+                .context("missing script template")?;
+            slot.remaining -= 1;
+            if let Some(template) = &slot.cached {
+                let local = template.bind(args)?;
+                if slot.remaining == 0 {
+                    slot.cached = None;
+                }
+                return Ok(local);
+            }
+            let prepared = plan::prepare(source, fields)?;
+            if slot.remaining == 0 {
+                return Ok(Rc::new(prepared.finish(args)?));
+            }
+            slot.cached.insert(Box::new(prepared.shared())).bind(args)
+        };
+        let local =
+            bind(job.script.as_str(), &args).with_context(|| format!("script {}", job.id))?;
         if let Some(source) = &job.same_plan {
-            let approved = job
-                .template(source, &mut templates)
-                .and_then(|t| t.template.bind(&trusted))
+            let approved = bind(source.as_str(), &trusted)
                 .with_context(|| format!("script {}: invalid same_plan script", job.id))?;
             local
                 .require_same_plan(&approved)
@@ -190,21 +217,21 @@ pub fn check_scripts(input: impl Read, integers: JsonIntegers, pin: bool) -> Res
         }
         let output = local.output_integers(integers);
         // Match the object key order of a standalone CLI check.
-        let plan = serde_json::value::to_raw_value(&plan::display_plan(&*local, output)?)?;
-        items.push(Checked {
-            id: &job.id,
-            plan,
-            output_integers: pin.then_some(output),
-            program_sha256: pin
-                .then(|| local.program_sha256(&job.script, &args, integers))
-                .transpose()?,
-        });
+        let plan = plan::display_plan(&*local, output)?;
+        items.separate();
+        serde_json::to_writer(
+            &mut items.bytes,
+            &Checked {
+                id: &job.id,
+                plan,
+                output_integers: pin.then_some(output),
+                program_sha256: pin
+                    .then(|| local.program_sha256(&job.script, &args, integers))
+                    .transpose()?,
+            },
+        )?;
     }
-    Output {
-        scripts_compiled: templates.len(),
-        items,
-    }
-    .encode()
+    Ok(items.finish())
 }
 
 /// Run independent synchronous reports, one per entry in [check_scripts],

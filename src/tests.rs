@@ -967,6 +967,23 @@ fn compare_script_plans_with_independent_bindings() -> Result<()> {
     let result: Value = serde_json::from_slice(&check(&jobs)?)?;
     assert_eq!(result["scripts_compiled"], 2);
     assert_eq!(result["items"][0]["plan"], result["items"][1]["plan"]);
+    // One source is first a reference, then a candidate with a different
+    // argument. A field declaration creates a distinct template.
+    let mut mixed = json!([
+        {"id":"audit","script":approved,"same_plan":template,"same_args":["id=9007199254740993"]},
+        {"id":"typed","script":template,"fields":".account:int,.tool:text","args":["id=9007199254740993"]},
+        {"id":"next","script":template,"args":["id=9007199254740992"]}
+    ]);
+    let checked: Value = serde_json::from_slice(&check(&mixed)?)?;
+    assert_eq!(checked["scripts_compiled"], 3);
+    let items = &checked["items"];
+    assert_eq!(items[0]["plan"], items[1]["plan"]);
+    assert_ne!(items[0]["plan"], items[2]["plan"]);
+    assert_ne!(items[1]["program_sha256"], items[2]["program_sha256"]);
+    mixed[1]["fields"] = json!(".account:text,.tool:text");
+    let error = format!("{:#}", check(&mixed).unwrap_err());
+    assert!(error.contains("script typed") && error.contains("account"));
+
     jobs[1]["args"] = json!(["id=9007199254740992"]);
     let error = format!("{:#}", check(&jobs).unwrap_err());
     assert!(error.contains("script second: plan differs") && !error.contains("900719925474099"));
