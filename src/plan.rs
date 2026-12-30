@@ -1790,6 +1790,12 @@ fn valid_name(name: &str) -> bool {
     identifier(name) && !matches!(name, "await" | "return" | "run" | "ci" | "llm" | "report")
 }
 
+#[cold]
+fn valid_unicode_key(name: &str) -> bool {
+    !name.trim().is_empty() && !name.chars().any(char::is_control)
+}
+
+#[inline]
 pub fn valid_key(name: &str) -> bool {
     if name.len() > TEXT_LIMIT {
         return false;
@@ -1798,11 +1804,8 @@ pub fn valid_key(name: &str) -> bool {
     // space. A non-ASCII byte needs the Unicode rules for the whole key.
     let mut nonblank = false;
     for b in name.bytes() {
-        if !b.is_ascii() {
-            return !name.trim().is_empty() && !name.chars().any(char::is_control);
-        }
-        if b.is_ascii_control() {
-            return false;
+        if !(b' '..=b'~').contains(&b) {
+            return !b.is_ascii() && valid_unicode_key(name);
         }
         nonblank |= b != b' ';
     }
@@ -2187,7 +2190,7 @@ impl Columns {
 
     // Zero counted rows can still have a nonzero sum. A share of counts,
     // however, always needs at least one counted row across the input.
-    fn conflicting_count(&self) -> Option<(&str, &'static str)> {
+    fn conflicting_count(&self, params: Option<&Parameters>) -> Option<(&str, &'static str)> {
         let Aggregate::Group {
             measures:
                 Measures::Column {
@@ -2203,20 +2206,22 @@ impl Columns {
         if !self.bounds().has_count_share() && min_count.is_none_or(|min| min.matches(0)) {
             return None;
         }
-        self.excluded_test(test)
-    }
-
-    fn excluded_test<'a>(&self, test: &'a CountIf) -> Option<(&'a str, &'static str)> {
-        self.excluded_on(&self.filters.row, test)
+        self.excluded_on(&self.filters.row, test, params)
     }
 
     fn excluded_on<'a>(
         &self,
         row: &RowRequirement,
         test: &'a CountIf,
+        params: Option<&Parameters>,
     ) -> Option<(&'a str, &'static str)> {
         let comparison = match test {
-            CountIf::CompareInt(_) => self.filters.excluded_measure(),
+            CountIf::CompareInt(_) => {
+                // A parameter on either operand or any intermediate column
+                // can change the proof. Use only fixed relations until binding.
+                let known = !params.is_some_and(Parameters::dynamic_rows);
+                self.filters.excluded_measure(known.then_some(row))
+            }
             CountIf::Equals(c) if row.excludes(&c.field, &c.value) => Some("jsonl.equals"),
             CountIf::Above(c) if c.value == i64::MAX => Some("signed 64-bit maximum"),
             CountIf::Above(c)
@@ -2332,7 +2337,7 @@ impl Columns {
         if self.bounds().has_maxima() {
             self.check_maxima(params)?;
         }
-        if let Some((name, op)) = self.conflicting_count() {
+        if let Some((name, op)) = self.conflicting_count(params) {
             ensure!(
                 params.is_some_and(|p| p.dynamic_test(name, GroupField::Count)),
                 ".count cannot be positive: {op} and count_if disagree on .{name}"
@@ -2356,27 +2361,25 @@ impl Columns {
             return Ok(());
         };
         self.check_share(params)?;
-        if let Some((name, op)) = self.excluded_test(indicator) {
-            let needs_hits = self
+        let positive_sum = self.bounds().has_sum_share() || min_sum.is_some_and(|s| !s.matches(0));
+        let positive_mean = min_mean.is_some_and(|m| !m.matches_mean(0, 1))
+            || self
                 .bounds()
                 .require_top
                 .iter()
                 .chain(&self.bounds().require_selected)
                 .any(|range| matches!(range, TopRange::Mean(b) if b.min.parts().0 > 0));
-            for (field, required) in [
-                (
-                    GroupField::Sum,
-                    self.bounds().has_sum_share() || min_sum.is_some_and(|s| !s.matches(0)),
-                ),
-                (
-                    GroupField::Mean,
-                    needs_hits || min_mean.is_some_and(|m| !m.matches_mean(0, 1)),
-                ),
-            ] {
-                ensure!(
-                    !required || params.is_some_and(|p| p.dynamic_test(name, field)),
-                    "indicator cannot be positive: {op} and indicator disagree on .{name}"
-                );
+        if positive_sum || positive_mean {
+            if let Some((name, op)) = self.excluded_on(&self.filters.row, indicator, params) {
+                for (field, required) in [
+                    (GroupField::Sum, positive_sum),
+                    (GroupField::Mean, positive_mean),
+                ] {
+                    ensure!(
+                        !required || params.is_some_and(|p| p.dynamic_test(name, field)),
+                        "indicator cannot be positive: {op} and indicator disagree on .{name}"
+                    );
+                }
             }
         }
         Ok(())

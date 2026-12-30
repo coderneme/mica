@@ -95,6 +95,14 @@ impl<'a, T> Checks<'a, T> {
                 }
                 slot
             }
+            // Short lists fit a few comparisons. Keep binary search
+            // for rules that check many fields on every row.
+            slots if slots.len() <= 8 => {
+                let Some(slot) = slots.iter_mut().find(|s| s.field == name) else {
+                    return Ok(None);
+                };
+                slot
+            }
             slots => {
                 let Ok(i) = slots.binary_search_by(|slot| slot.field.cmp(name)) else {
                     return Ok(None);
@@ -603,7 +611,7 @@ impl Thresholds<'_> {
         })
     }
 
-    fn validate(&self) -> Result<()> {
+    fn validate(&self, hit_checked: &mut bool) -> Result<()> {
         let cols = self.cols;
         ensure!(
             cols.bounds().min_prior_count.is_none() || self.prior_count.is_some(),
@@ -619,7 +627,7 @@ impl Thresholds<'_> {
             if rule.prior.is_some() {
                 continue; // Observed values can equal the domain maximum.
             }
-            cols.validate_threshold(rule, n)
+            cols.validate_threshold(rule, n, hit_checked)
                 .with_context(|| format!("per_group threshold .{}", rule.field()))?;
         }
         Ok(())
@@ -1862,9 +1870,12 @@ fn reduce<T: Default + Copy>(
     } else {
         None
     };
-    let mut items = totals.map(|(key, n, thresholds)| {
+    // Groups can have different thresholds but share one bound hit
+    // predicate. Check its feasibility only when a group requires a hit.
+    let mut hit_checked = false;
+    let mut items = totals.map(move |(key, n, thresholds)| {
         if let Some(t) = thresholds {
-            t.validate()?;
+            t.validate(&mut hit_checked)?;
         }
         Ok(Item {
             key,

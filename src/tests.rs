@@ -1815,6 +1815,35 @@ fn pair_checks_keep_all_observations() -> Result<()> {
     let source = "jsonl.above(.ms,.budget)\njsonl.at_least(.budget,.min)\njsonl.group_by(.k,indicator(.min == .ms),.mean,all)";
     Program::compile(source)?;
     assert!(Program::compile(&format!("{source}\njsonl.above(.mean,0)")).is_err());
+
+    // The placeholder on a third column must neither approve nor reject
+    // the hit. Reuse this template across both sides of the cutoff.
+    let rule = "jsonl.equals(.paid,80)\njsonl.at_least(.due,.minimum)\njsonl.at_least(.minimum,$floor)\njsonl.group_by(.supplier,.paid,.sum,all,count_if(.paid > .due))";
+    let counts = Template::compile(&format!("{rule}\njsonl.above(.count,0)"))?;
+    let invoice = br#"{"supplier":"A","paid":80,"due":80,"minimum":80}"#.as_slice();
+    assert!(counts.bind(&["floor=80"]).is_err());
+    assert_eq!(counts.bind(&["floor=79"])?.counts(invoice)?.groups, 0);
+    assert!(counts.bind(&["floor=81"]).is_err());
+    let zero = Template::compile(rule)?.bind(&["floor=80"])?.run(invoice)?;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&zero)?["top"],
+        json!([{"key":"A","count":0,"sum":80}])
+    );
+
+    // A positive sum does not prove a conditional count is possible.
+    // A zero threshold in one group must not exempt another group.
+    let rule = format!(
+        "{rule}\njsonl.at_least(.sum,per_group(.price))\njsonl.at_least(.count,per_group(.need))"
+    );
+    let p = Template::compile(&rule)?.bind(&["floor=80"])?;
+    let ok = r#"{"supplier":"A","paid":80,"due":80,"minimum":80,"price":1,"need":0}"#;
+    let other = r#"{"supplier":"B","paid":80,"due":80,"minimum":80,"price":1,"need":1}"#;
+    assert_eq!(p.counts(ok.as_bytes())?.groups, 1);
+    let err = p.run(format!("{ok}\n{other}").as_bytes()).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("per_group threshold .need: a positive result is impossible")
+    );
+    assert_eq!(p.counts(ok.as_bytes())?.groups, 1);
     Ok(())
 }
 
@@ -3792,6 +3821,22 @@ jsonl.at_least(.prior_count,1)";
         .replace("$n", "1");
     assert!(Template::compile(&base).is_err());
     assert!(Template::compile(&base.replace(".period == 2", ".period > 1")).is_err());
+
+    // Comparing counts can require a current hit even without a fixed
+    // count floor. The prior period uses its own equality in the proof.
+    let src = "jsonl.equals(.period,$now:int)\njsonl.at_least(.limit,2)\njsonl.group_by(.k,.n,.count,1,count_if(.period > .limit))";
+    let growing = Template::compile(&format!(
+        "{src}\njsonl.above(.count,same_metric(.period == $old:int))"
+    ))?;
+    let prior = Template::compile(&format!(
+        "{src}\njsonl.above(.sum,same_metric(.period == $old:int))\njsonl.at_least(.prior_count,1)"
+    ))?;
+    let months = ["now=3", "old=2"];
+    let reversed = ["now=2", "old=3"];
+    growing.bind(&months)?;
+    assert!(growing.bind(&reversed).is_err());
+    prior.bind(&reversed)?;
+    assert!(prior.bind(&months).is_err());
     Ok(())
 }
 
@@ -5682,6 +5727,23 @@ jsonl.equals(.stage, "check")
 jsonl.count_value(.tool, "format,\u0020lint")"#;
     assert_eq!(Program::compile(repeated)?.matched(usage)?, 1);
     assert!(Program::compile(&repeated.replace("0020lint", "0020Lint")).is_err());
+    let names = Program::compile("jsonl.count_by(.name,1)")?;
+    for name in [
+        "",
+        " ",
+        "~",
+        " ! ",
+        "\x1f",
+        "\x7f",
+        "中",
+        "\u{a0}",
+        "中\u{85}",
+        "\x7f中",
+    ] {
+        let data = serde_json::to_vec(&serde_json::json!({"name":name}))?;
+        let valid = !name.trim().is_empty() && !name.chars().any(char::is_control);
+        assert_eq!(names.counts(data.as_slice()).is_ok(), valid, "{name:?}");
+    }
     Ok(())
 }
 
@@ -7961,6 +8023,28 @@ fn required_fields_are_checked_even_after_a_match() -> Result<()> {
             let err = p.run(format!("{first}\n{bad}").as_bytes()).unwrap_err();
             assert!(format!("{err:#}").contains("row 2"), "{err:#}");
         }
+    }
+    // Short and long field lists must detect the same decoded name,
+    // including on a row that will not contribute to the result.
+    for n in [8, 9] {
+        let mut rule = String::new();
+        let mut fields = String::new();
+        for i in (0..n).rev() {
+            rule.push_str(&format!("jsonl.at_least(.n{i},0)\n"));
+            fields.push_str(&format!(r#","n{i}":0"#));
+        }
+        let p = Program::compile(&format!("{rule}jsonl.count_by(.tool,1)"))?;
+        let row = format!(r#"{{"tool":"a"{fields}}}"#);
+        assert_eq!(p.counts(row.as_bytes())?.groups, 1);
+        let bad = format!(
+            r#"{{"tool":"a"{},"n\u0030":0}}"#,
+            fields.replacen(":0", ":-1", 1)
+        );
+        let err = p.run(format!("{row}\n{bad}").as_bytes()).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("duplicate integer field .n0"),
+            "{err:#}"
+        );
     }
     for guard in [
         "jsonl.require_row()",

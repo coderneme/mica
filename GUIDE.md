@@ -1241,6 +1241,8 @@ await llm.analyze()
 * Integer bounds can also rule out a match without a loop. With `jsonl.require_range(.duration_ms,0,130)` and `jsonl.require_range(.budget_ms,130,300)`, the filter `jsonl.above(.duration_ms,.budget_ms)` needs at least 131 ms. The upper bound is 130 ms. Each strict step needs one more integer, even near the signed 64-bit limits. Mica checks bound values again when arguments are supplied. If a tie should count, `jsonl.at_least(.duration_ms,.budget_ms)` admits 130 against 130.
 * A zero-hit `count_if` can still have a sum, and a zero-hit `indicator` keeps its denominator. A conflicting comparison matters when the rule requires positive hits. This check does not prove that matching input exists.
 
+For example, an input ceiling of 100 ms from `jsonl.require_range(.ms,0,100)` and a filter `jsonl.at_least(.limit,100)` make an overrun impossible. Mica still counts the calls in the denominator. Adding `jsonl.above(.sum,0)` after `jsonl.group_by(.service,indicator(.ms > .limit),.mean,all)` would require an overrun, so the check fails. The proof uses the bound filter values for the relevant period. A threshold supplied by an input column is checked during the scan.
+
 ### Rank by two measures
 
 Which extension has the most files in the [inventory](examples/files.jsonl)? When counts tie, review the larger total first. Both `css` and `js` have two files. With `.count` alone, `css` wins by key. With `.sum` alone, `map` wins with just one file. To put the 6,144 bytes of `js` ahead of the 1,984 bytes of `css`, list both measures in priority order.

@@ -686,12 +686,17 @@ impl Columns {
         }
         if let Some(test) = conditional.filter(|_| previous > 0) {
             let rows = self.prior_rows()?.context("missing prior rows")?;
-            if let Some((name, op)) = self.excluded_on(&rows, test) {
+            if let Some((name, op)) = self.excluded_on(&rows, test, None) {
                 bail!(".prior_count cannot be positive, {op} and count_if disagree on .{name} in the prior period");
             }
         }
         if self.paired_counts() {
             current = current.max(previous);
+        }
+        if let Some(test) = conditional.filter(|_| current > 0) {
+            if let Some((name, op)) = self.excluded_on(&self.filters.row, test, None) {
+                bail!(".count cannot be positive: {op} and count_if disagree on .{name}");
+            }
         }
         // A comparison can raise either period's minimum even without
         // an explicit lower bound on that count.
@@ -1068,7 +1073,12 @@ impl Columns {
     // A group's own reference can be at the domain maximum, just like
     // an observation from a prior report. Validate the value inclusively.
     // The original strictness still decides whether this group qualifies.
-    pub(crate) fn validate_threshold(&self, rule: &GroupThreshold, value: MeanBound) -> Result<()> {
+    pub(crate) fn validate_threshold(
+        &self,
+        rule: &GroupThreshold,
+        value: MeanBound,
+        hit_checked: &mut bool,
+    ) -> Result<()> {
         let measure = rule.measure;
         let indicator = matches!(
             self.aggregate,
@@ -1100,10 +1110,12 @@ impl Columns {
         }
         // Only a lower bound can demand a positive hit. Equality to zero
         // in changes(...) simply leaves this group out of both lists.
-        if matches!(
-            rule.bound,
-            ReferenceBound::Above(_) | ReferenceBound::AtLeast(_)
-        ) && !rule.matches((0, 1), value)
+        if !*hit_checked
+            && matches!(
+                rule.bound,
+                ReferenceBound::Above(_) | ReferenceBound::AtLeast(_)
+            )
+            && !rule.matches((0, 1), value)
         {
             let test = match (&self.aggregate, measure) {
                 (_, GroupField::Count) => self.aggregate.count_if(),
@@ -1116,8 +1128,13 @@ impl Columns {
                 ) => Some(indicator.as_ref()),
                 _ => None,
             };
-            if let Some((name, op)) = test.and_then(|t| self.excluded_test(t)) {
-                bail!("a positive result is impossible: {op} and the measure disagree on .{name}");
+            if let Some(test) = test {
+                if let Some((name, op)) = self.excluded_on(&self.filters.row, test, None) {
+                    bail!(
+                        "a positive result is impossible: {op} and the measure disagree on .{name}"
+                    );
+                }
+                *hit_checked = true;
             }
         }
         Ok(())

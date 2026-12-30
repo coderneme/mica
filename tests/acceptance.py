@@ -6014,6 +6014,27 @@ jsonl.require_group_keys(.decreases,$down)"""
         self.assertIn("job not found", self.cli("show", "wide", code=1)["error"])
         self.assertEqual(client.tool("check", script=rule, args=values, pin=True), plain)
 
+        # The input ceiling and the filtered minimum rule out every overrun.
+        # Keep the denominator when the host has not required a positive hit.
+        base = """jsonl.require_range(.ms,0,100)
+jsonl.at_least(.limit,100)
+jsonl.group_by(.service,indicator(.ms > .limit),.mean,all)"""
+        bad = base + "\njsonl.above(.sum,0)\nawait llm.analyze()"
+        message = "line 4, argument 2: indicator cannot be positive: jsonl.require_range and indicator disagree on .ms"
+        self.assertEqual(self.cli("check", "--pin", "-e", bad, code=1)["error"], message)
+        (self.inputs / "over.jsonl").write_bytes(b'{"service":"build","ms":100,"limit":100}\n')
+        ticket = dict(id="over", input="over.jsonl")
+        for call_name, fields in (("check", dict(pin=True)), ("submit", ticket)):
+            with self.assertRaises(ValueError) as error:
+                client.tool(call_name, script=bad, **fields)
+            self.assertEqual(str(error.exception), message)
+        with self.assertRaisesRegex(ValueError, "job not found"):
+            client.tool("show", id="over")
+        job = client.tool("submit", script=base + "\nawait llm.analyze()", **ticket)
+        self.assertTrue(job["created"])
+        self.assertEqual(job["state"], "waiting")
+        self.assertEqual(job["summary"]["top"], [dict(key="build", count=1, sum=0)])
+
         # A syntactically valid selector can still be absent from the supplied rows.
         short = (ROOT / "examples/size-short.mica").read_text().replace(".bytes, 3", ".byte, 3")
         self.assertEqual(self.cli("check", "-e", short)["value"], "byte")

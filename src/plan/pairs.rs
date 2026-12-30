@@ -350,13 +350,11 @@ impl Local {
 impl Predicates {
     // Only the existing positive-hit checks use this fact. A zero-hit
     // count or share can still have a valid total or denominator.
-    pub(super) fn excluded_measure(&self) -> Option<&'static str> {
+    pub(super) fn excluded_measure(&self, row: Option<&RowRequirement>) -> Option<&'static str> {
         let r = self.required.as_ref()?;
-        // The input ranges apply to both periods. Scalar row arguments can
-        // still be placeholders here. Do not use them as proof of a miss.
         let problem = r
             .layout
-            .conflict(Purpose::Measure, None, &r.require_ranges)?;
+            .conflict(Purpose::Measure, row, &r.require_ranges)?;
         if !problem.path.iter().any(|c| c.purpose == Purpose::Measure) {
             return None;
         }

@@ -1241,6 +1241,8 @@ await llm.analyze()
 * 即使没有闭环，整数范围也可能让条件无法成立。若已声明 `jsonl.require_range(.duration_ms,0,130)` 和 `jsonl.require_range(.budget_ms,130,300)`，筛选 `jsonl.above(.duration_ms,.budget_ms)` 至少需要 131 毫秒，超过了 130 毫秒的上限。每一步严格比较都至少相差 1，接近有符号 64 位整数边界时也一样。使用参数时，Mica 会在绑定后再核对。若业务上刚好达到预算也要复核，`jsonl.at_least(.duration_ms,.budget_ms)` 允许两列都为 130。
 * `count_if` 零命中时仍可有合计，`indicator` 零命中时仍保留分母。只有规则要求正命中时，指标中的冲突才影响交付。通过这项检查不能保证实际存在匹配数据。
 
+例如，`jsonl.require_range(.ms,0,100)` 规定耗时最多 100 毫秒，`jsonl.at_least(.limit,100)` 又要求时限至少 100 毫秒，就不可能出现超时。用 `jsonl.group_by(.service,indicator(.ms > .limit),.mean,all)` 仍会保留调用次数作为分母。再加 `jsonl.above(.sum,0)` 就要求至少超时一次，检查会失败。比较两期时分别使用各期绑定后的筛选值。门槛由输入列给出时，在扫描期间按组核对。
+
 ### 按两项排序
 
 [文件清单](examples/files.jsonl)中，哪种扩展名的文件最多？数量相同时，优先复核总字节数较大的那种。`css` 和 `js` 都有两个文件。单按 `.count` 排名，`css` 因为键名靠前胜出。单按 `.sum` 排名，只有一个文件的 `map` 胜出。要让 `js` 的 6,144 字节排在 `css` 的 1,984 字节前面，把两项按优先级写在一起。
