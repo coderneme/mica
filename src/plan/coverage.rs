@@ -47,12 +47,35 @@ impl RowRequirement {
     }
 
     fn implies_pair(&self, need: &ColumnTest) -> bool {
-        self.compare_int.iter().any(|test| {
-            let same = test.field == need.field && test.other == need.other;
-            let reversed = test.field == need.other && test.other == need.field;
-            (same && (test.op == need.op || need.op == ColumnOp::AtLeast))
-                || (reversed && test.op == ColumnOp::Equals && need.op != ColumnOp::Above)
-        })
+        // Traverse only comparisons on this row. A strict path proves
+        // both > and >=. Revisit a field if we only knew >= before.
+        let reaches = |from: &str, to: &str, strict: bool| {
+            let mut paths = vec![(from, false)];
+            let mut i = 0;
+            while let Some(&(field, greater)) = paths.get(i) {
+                i += 1;
+                for test in &self.compare_int {
+                    let next = if test.field == field {
+                        test.other.as_str()
+                    } else if test.op == ColumnOp::Equals && test.other == field {
+                        test.field.as_str()
+                    } else {
+                        continue;
+                    };
+                    let greater = greater || test.op == ColumnOp::Above;
+                    if next == to && (!strict || greater) {
+                        return true;
+                    }
+                    if !paths.contains(&(next, greater)) {
+                        paths.push((next, greater));
+                    }
+                }
+            }
+            false
+        };
+        !self.compare_int.is_empty()
+            && reaches(&need.field, &need.other, need.op == ColumnOp::Above)
+            && (need.op != ColumnOp::Equals || reaches(&need.other, &need.field, false))
     }
 
     // The downstream conjunction must imply every upstream predicate.

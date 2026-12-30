@@ -2177,6 +2177,7 @@ jsonl.group_by(.tool, .duration_ms, .mean, 1)' --arg ms=80
 | [单个文件](examples/files-grown.jsonl)至少 4,096 字节 | 同一扩展名合计至少 9,000 字节就送审 | `js` 的 8,192 和 2,048 必须相加，筛掉后者会漏审 |
 
 * 下游的行筛选和 `count_value`、`sum_value` 指定的键必须保证匹配行通过上游的**每个**条件。条件可以更严格，例如下游精确匹配构建号 42，上游只要求至少 40。下游按 `.used > .cap` 筛行足以保证上游的 `.used >= .cap`，反过来会漏掉相等的行。合计门槛、排名、`indicator` 和 `count_if` 都不能证明哪些行可删除。
+* 同一行的整数列可以连起来核对。上游只保留 `.duration > .budget` 时，下游可用 `jsonl.above(.duration,.warning)` 和 `jsonl.at_least(.warning,.budget)` 筛行。若把第一项改成 `at_least`，三列可能相等，上游就会漏掉这行。相等关系可双向使用。要证明两列相等，须能证明它们分别不小于对方。
 * 每条下游 `require_row` 单独核对。下游若有 `require_unique`，上游一旦可能删行，就要在筛选前对同一组字段检查唯一性。下游如果还要求[清单摘要](#核对预先批准的标识清单)，上游必须保留所有行。跨文件时把整份输入交给上游[一次检查](#多份文件合计一次)。分开检查各份文件可能漏掉跨文件的重复。
 * 下游若对原始列使用普通的 [`require_range`](#交付前检查整数范围)，可能删行的上游必须在筛选前对同一列检查相同或更窄的范围。上游范围更窄会拒绝更多输入，宿主须批准这个差异。下游的合计范围只在计算出合计后检查。
 * `mica_check` 在 `from_select` 对象中传 `"preserve_matches":true`。Rust 用 `Program::compile_preserving_matches(source, &sender, format)` 或 `Template::compile_preserving_matches`。每次绑定都按实际值核对。与 [`--pin`](#运行宿主核准的程序) 合用时，保存两份程序摘要并核准这对计划。更换脚本、参数或对应的发送端时重新检查。

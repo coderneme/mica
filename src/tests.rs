@@ -1974,6 +1974,31 @@ fn column_filter_coverage_and_errors() -> Result<()> {
     assert!(!covers("jsonl.equals(.x,.y)", &gt));
     assert!(!covers("jsonl.above(.y,.x)", &ge));
     assert!(!covers("jsonl.above(.x,.z)", &ge));
+    // A strict step anywhere in a chain suffices. Equalities can be
+    // traversed either way, but a non-strict chain still permits ties.
+    let chain = "jsonl.at_least(.x,.z)\njsonl.above(.z,.y)";
+    assert!(covers(chain, &gt));
+    let tied = "jsonl.at_least(.x,.z)\njsonl.at_least(.z,.y)";
+    assert!(covers(tied, &ge));
+    assert!(!covers(tied, &gt));
+    assert!(covers("jsonl.equals(.y,.z)\njsonl.above(.x,.z)", &gt));
+    assert!(!covers("jsonl.at_least(.y,.z)\njsonl.above(.x,.z)", &ge));
+    let eq = sender("equals")?;
+    let cycle = format!("{tied}\njsonl.at_least(.y,.x)");
+    assert!(covers(&cycle, &eq));
+    assert!(!covers(&cycle, &gt));
+    assert!(!covers(tied, &eq));
+    // A presence check may use a different witness. Neither it nor a
+    // measure can supply a missing step to the main filter.
+    let need = "jsonl.require_row(.x >= .z,.z > .y)";
+    assert!(covers(&format!("{need}\n{chain}"), &gt));
+    assert!(!covers(&format!("{need}\njsonl.at_least(.x,.z)"), &gt));
+    assert!(!covers(
+        &format!("jsonl.require_row(.x >= .z)\n{chain}"),
+        &gt
+    ));
+    let missing = "jsonl.at_least(.x,.z)\njsonl.group_by(.k,indicator(.z > .y),.mean,1)";
+    assert!(Program::compile_preserving_matches(missing, &gt, Numbers).is_err());
     assert!(!covers(
         "jsonl.require_row(.k == \"a\")\njsonl.above(.x,.y)",
         &gt

@@ -1719,6 +1719,28 @@ return report(run, hits, reply)"""
         client = MCP(self.args)
         self.addCleanup(client.close)
         sender = self.home/"sender.mica"
+        # The producer may drop ties only when a strict step is guaranteed.
+        src = """jsonl.above(.duration,.budget)
+jsonl.select(.team:text,.duration:int,.warning:int,.budget:int)"""
+        sender.write_text(src)
+        downstream = """jsonl.above(.duration,.warning)
+jsonl.at_least(.warning,.budget)
+jsonl.count_by(.team,all)
+await llm.analyze()"""
+        cli = ["check", "--from-select", sender, "--pin", "-e"]
+        checked = self.cli(*cli, downstream)
+        upstream = dict(script=src, preserve_matches=True)
+        guarded = self.cli(*cli, downstream, "--preserve-matches")
+        self.assertEqual(guarded, dict(checked, preserves_matches=True))
+        self.assertEqual(client.tool("check", script=downstream, from_select=upstream, pin=True),
+                         guarded)
+        ties = downstream.replace("above", "at_least")
+        err = self.cli(*cli, ties, "--preserve-matches", code=1)["error"]
+        self.assertIn("may discard downstream matches", err)
+        with self.assertRaises(ValueError) as failure:
+            client.tool("check", script=ties, from_select=upstream, pin=True)
+        self.assertIn(err, str(failure.exception))
+
         cases = [
             ("usage", "units", "tool", 1,
              "g = jsonl.group_by(rows, .tool, .units, .sum, 1, count_if(.units >= 1))\n"
