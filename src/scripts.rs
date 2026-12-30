@@ -43,11 +43,12 @@ fn read(input: impl Read, expected: Option<&InputSha256>) -> Result<Vec<plan::Na
     let bytes = parts::inline_bytes(input, expected)?;
     let jobs: Vec<plan::Named<Script>> =
         serde_json::from_slice(&bytes).context("expected an array of named scripts")?;
+    drop(bytes);
     ensure!(
         (1..=MAX_PARTS).contains(&jobs.len()),
         "expected 1..{MAX_PARTS} scripts"
     );
-    let mut ids = HashSet::new();
+    let mut ids = HashSet::with_capacity(jobs.len());
     for plan::Named(job) in &jobs {
         ensure!(stream::valid_id(&job.id), "invalid script id");
         ensure!(ids.insert(&job.id), "duplicate script id {}", job.id);
@@ -343,10 +344,14 @@ pub(crate) fn batch_receipt(
     array: &InputSha256,
     program: Option<&str>,
 ) -> Result<Vec<u8>> {
-    let mut bytes = serde_json::to_vec(&BatchReceipt {
+    let receipt = BatchReceipt {
         batch_sha256: batch_digest(array, program, &output)?.to_string(),
         batch_text: String::from_utf8(output)?,
-    })?;
+    };
+    // The complete report is nested as text. Let serde grow the buffer
+    // if escaping the report needs more than its original capacity.
+    let mut bytes = Vec::with_capacity(receipt.batch_text.capacity());
+    serde_json::to_writer(&mut bytes, &receipt)?;
     bytes.push(b'\n');
     Ok(bytes)
 }

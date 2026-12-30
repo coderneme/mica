@@ -691,7 +691,20 @@ class Acceptance(unittest.TestCase):
 
     def test_forward_report_bytes(self):
         from hashlib import sha256
-        from report_session import read_report, report_session
+        from report_session import RequestNotSent, _reserve_request, read_report, report_session
+
+        sent = {f"item-{i}" for i in range(99)}
+        limit = 256 * 1024
+        for bad in ("", "-bad", "a" * 81, "a\n", "名", None):
+            with self.assertRaisesRegex(RequestNotSent, "invalid"):
+                _reserve_request(sent, bad, 1)
+        with self.assertRaisesRegex(RequestNotSent, "over 256 KiB"):
+            _reserve_request(sent, "last", limit + 1)
+        self.assertEqual(len(sent), 99)
+        _reserve_request(sent, "a" * 80, limit)
+        with self.assertRaisesRegex(RequestNotSent, "100 session requests"):
+            _reserve_request(sent, "extra", 1)
+        self.assertEqual(len(sent), 100)
 
         # The input integers fit in binary64. Only the sum crosses the boundary.
         limit = 2**53
@@ -741,6 +754,10 @@ class Acceptance(unittest.TestCase):
                             summary_text=True, allow_select=True) as run:
             selected = run("rows", raw, script=select, program_sha256=sender, select=True)
             self.assertEqual(selected, raw)
+            # A duplicate must never reach Mica. The next approved request
+            # can still use the same session.
+            with self.assertRaisesRegex(RequestNotSent, "duplicate session id"):
+                run("rows", raw, script=select, program_sha256=sender, select=True)
             self.assertEqual(run("bill", selected, script=src, program_sha256=digest), expected)
         proc = sp.run([*self.args, "run", "--summary-text", "-e", src], input=raw, capture_output=True)
         self.assertEqual((proc.returncode, proc.stdout), (2, b""))

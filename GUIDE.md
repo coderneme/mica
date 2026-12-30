@@ -2747,6 +2747,8 @@ python3 examples/report_session.py
 
 The first command returns `initial` with `summary.matched` equal to 0, then `grown` with 1. The [Python host](examples/report_session.py) checks two limits up front and visits the lower one only after the grown build needs review. Expect `["clear", "review", "split"]`. A host that already has a function for this decision can call it directly.
 
+The Python host checks each encoded request before writing it. An invalid or reused ID, a line over 256 KiB including the newline, or a full session of 100 requests raises `RequestNotSent` (a subclass of `ValueError`) locally. These requests never reach Mica. Count every request sent, including those that returned an error. The helper does not restart the session or retry.
+
 The Python host rejects duplicate object fields before using a reply, including inside a ranking. A message containing both `"groups":4` and `"groups":3` cannot tell the host whether three review slots suffice. For a batch, verify the receipt with `read_batch` and decode its original bytes with `decode_reply`.
 
 Mica emits integers as JSON numbers or decimal strings. The Python reader decodes UTF-8 and rejects fractional or exponent notation and nonfinite numbers before converting them to floats. A relay that writes `9007199254740993.0` can make a peak above `9007199254740992` look equal to the limit. Keep the original integer token or use [quoted wide integers](#passing-large-integers-between-languages). If a relay already rounded the value and wrote a different integer, the reader cannot recover it.

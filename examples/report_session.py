@@ -103,6 +103,24 @@ def read_report(line, request_id, expected=None, *, select=False, summary_text=F
     return reply["summary"]
 
 
+class RequestNotSent(ValueError):
+    """The host rejected the frame before writing to Mica."""
+
+
+_SESSION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}")
+
+
+def _reserve_request(sent, request_id, size):
+    # A framing error would end the session without an individual reply.
+    if len(sent) >= 100:
+        raise RequestNotSent("at most 100 session requests")
+    if not isinstance(request_id, str) or not _SESSION_ID.fullmatch(request_id) or request_id in sent:
+        raise RequestNotSent("invalid or duplicate session id")
+    if size > 256 * 1024:
+        raise RequestNotSent("session line over 256 KiB")
+    sent.add(request_id)
+
+
 @contextmanager
 def report_session(command, *, approvals=None, allow_select=False, summary_text=False, rankings=False,
                    popen=sp.Popen):
@@ -119,6 +137,8 @@ def report_session(command, *, approvals=None, allow_select=False, summary_text=
     if approvals is not None:
         options.append("--receipts")
     with popen([*command, *options], stdin=sp.PIPE, stdout=sp.PIPE) as proc:
+        sent = set()
+
         def report(request_id, raw, *, select=False, **rule):
             if select and not allow_select:
                 raise ValueError("selection requires allow_select")
@@ -130,6 +150,7 @@ def report_session(command, *, approvals=None, allow_select=False, summary_text=
                     raise ValueError("unapproved Mica input or rule")
             item = dict(id=request_id, jsonl=raw.decode("utf-8"), input_sha256=digest, **rule)
             wire = json.dumps(item, ensure_ascii=False, separators=(",", ":")).encode() + b"\n"
+            _reserve_request(sent, request_id, len(wire))
             proc.stdin.write(wire)
             proc.stdin.flush()
             return read_report(proc.stdout.readline(), request_id, expected,

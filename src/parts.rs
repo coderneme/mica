@@ -63,7 +63,7 @@ pub fn run_inputs(
         (1..=MAX_PARTS).contains(&inputs.len()),
         "expected 1..{MAX_PARTS} inputs"
     );
-    let mut ids = HashSet::new();
+    let mut ids = HashSet::with_capacity(inputs.len());
     let mut unique = HashMap::new();
     let mut ready = Vec::with_capacity(inputs.len());
     for plan::Named(item) in &inputs {

@@ -1243,6 +1243,18 @@ fn batch_receipts_bind_program_array_and_reply() -> Result<()> {
     );
     assert!(verify_batch_receipt(&envelope, &digest, Some(&pin)).is_err());
     assert!(run_scripts_with_receipt(&wire[..], &digest, QuoteWide).is_err());
+    // Escaping the nested report can outgrow its original capacity.
+    let key = "\\\"".repeat(40);
+    let row = json!({"tool": key, "units": 9007199254740993_i64}).to_string();
+    scripts[1]["jsonl"] = json!(row);
+    let escaped = serde_json::to_vec(&scripts)?;
+    let array = InputSha256::of(&escaped);
+    let receipt = run_scripts_with_receipt(&escaped[..], &array, Numbers)?;
+    let recovered = verify_batch_receipt(&receipt, &array, None)?;
+    assert_eq!(recovered, run_scripts(&escaped[..], None, Numbers)?);
+    let result: Value = serde_json::from_slice(&recovered)?;
+    assert_eq!(result["items"][1]["summary"]["top"][0]["key"], key);
+
     scripts[0]["jsonl"] = json!("invalid");
     scripts[1].as_object_mut().unwrap().remove("program_sha256");
     let bad = serde_json::to_vec(&scripts)?;
