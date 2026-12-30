@@ -1325,7 +1325,7 @@ struct ShareTotals {
 }
 
 impl ShareTotals {
-    fn collect(cols: &Columns, groups: impl Iterator<Item = Result<Total>>) -> Result<Self> {
+    fn collect(cols: &Columns, groups: &mut dyn Iterator<Item = Result<Total>>) -> Result<Self> {
         let bounds = cols.bounds();
         let mut total_count = bounds.has_count_share().then_some(0_i64);
         let mut total_sum = bounds.has_sum_share().then_some(0_i64);
@@ -1665,7 +1665,6 @@ fn reduce<T: Default + Copy>(
     add: impl Fn(&mut T, i64, u32),
     finish: impl Fn(T) -> Result<Total>,
 ) -> Result<super::Outcome> {
-    let limit = plan.limit;
     // Each scan uses one key table. Both populations use the same key
     // and the same group limit, independent of input and part order.
     let mut fixed = Groups::<T>::default();
@@ -1848,9 +1847,76 @@ fn reduce<T: Default + Copy>(
             }
         }
     }
+    let totals = fixed.iter().map(|(key, &n)| (key, n, None)).chain(
+        variable
+            .iter()
+            .map(|(key, (n, thresholds))| (key, *n, Some(thresholds))),
+    );
+    // Only share filters need a second walk over the existing group table.
+    // No input replay or extra per-key storage. Empty input has no shares.
+    let shares = if cols.bounds().has_shares() && matched != 0 {
+        Some(ShareTotals::collect(
+            cols,
+            &mut totals.clone().map(|(_, n, _)| finish(n)),
+        )?)
+    } else {
+        None
+    };
+    let mut items = totals.map(|(key, n, thresholds)| {
+        if let Some(t) = thresholds {
+            t.validate()?;
+        }
+        Ok(Item {
+            key,
+            total: finish(n)?,
+            thresholds,
+            score: (),
+        })
+    });
+    let scan = Scan {
+        input,
+        matched,
+        prior_matched: paired.then_some(prior_matched),
+        input_pairs,
+        order,
+        shares,
+        distinct: fixed.len() + variable.len(),
+    };
+    rank(cols, plan, out, scan, &mut items)
+}
+
+struct Scan {
+    input: super::Input,
+    matched: u64,
+    prior_matched: Option<u32>,
+    input_pairs: Option<usize>,
+    order: GroupOrder,
+    shares: Option<ShareTotals>,
+    distinct: usize,
+}
+
+// Keep the row loop specialized for its accumulator. From here on all
+// rankings consume checked totals and borrow keys from the original table.
+fn rank<'a>(
+    cols: &Columns,
+    plan: &Plan,
+    out: SummaryBytes<'_>,
+    scan: Scan,
+    totals: &mut dyn Iterator<Item = Result<Item<'a>>>,
+) -> Result<super::Outcome> {
+    let Scan {
+        input,
+        matched,
+        prior_matched,
+        input_pairs,
+        order,
+        shares,
+        distinct,
+    } = scan;
+    let limit = plan.limit;
     let capacity = match limit {
         GroupLimit::Top(k) | GroupLimit::WithTies(k) | GroupLimit::RejectSplitTies(k) => {
-            k.min(fixed.len() + variable.len())
+            k.min(distinct)
         }
         GroupLimit::All => 0,
     };
@@ -1877,29 +1943,17 @@ fn reduce<T: Default + Copy>(
     let mut falling = sides
         .and_then(|s| s.decreases.as_ref())
         .map(|pin| (pin, Vec::new()));
-    let totals = fixed.iter().map(|(key, &n)| (key, n, None)).chain(
-        variable
-            .iter()
-            .map(|(key, (n, thresholds))| (key, *n, Some(thresholds))),
-    );
-    // Only share filters need a second walk over the existing group table.
-    // No input replay or extra per-key storage. Empty input has no shares.
-    let shares = if cols.bounds().has_shares() && matched != 0 {
-        Some(ShareTotals::collect(
-            cols,
-            totals.clone().map(|(_, n, _)| finish(n)),
-        )?)
-    } else {
-        None
-    };
     // A share check on the finished list needs a denominator, but does
     // not impose an extra predicate on each candidate.
     let group_shares = shares.as_ref().filter(|_| cols.bounds().has_group_shares());
-    for (key, n, thresholds) in totals {
-        if let Some(t) = thresholds {
-            t.validate()?;
-        }
-        let total = finish(n)?;
+    for item in totals {
+        let item = item?;
+        let Item {
+            key,
+            total,
+            thresholds,
+            ..
+        } = item;
         if !total.meets_bounds(cols)
             || thresholds.is_some_and(|t| !t.meets_other_bounds(total))
             || group_shares.is_some_and(|s| !s.accepts(total))
@@ -1917,16 +1971,10 @@ fn reduce<T: Default + Copy>(
                 thresholds.presence,
             );
         }
-        let item = Item {
-            key,
-            total,
-            thresholds,
-            score: (),
-        };
         if let Some(candidate) = rankings.offer(item, cols, limit) {
             groups += 1;
             if let Some(keys) = &mut qualifying {
-                keys.push(key.as_str());
+                keys.push(key);
             }
             // Use the exact comparison already made for the ranking.
             let side = match candidate {
@@ -1935,7 +1983,7 @@ fn reduce<T: Default + Copy>(
                 Candidate::Ordinary => continue,
             };
             if let Some((_, keys)) = side {
-                keys.push(key.as_str());
+                keys.push(key);
             }
         }
     }
@@ -1981,7 +2029,7 @@ fn reduce<T: Default + Copy>(
         shares,
         top_totals,
         selected_limits,
-        prior_matched: paired.then_some(prior_matched),
+        prior_matched,
         input_pairs,
         change_counts,
         overall,
