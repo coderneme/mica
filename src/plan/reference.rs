@@ -379,35 +379,59 @@ struct Report<'a> {
 const BAD_SUM: &str = "reference sum is inconsistent with the row filters and matched rows";
 
 // The number of rows is missing from sum_by and from conditional counts.
-// With a cutoff on the summand, reserve the known hits first. Otherwise
-// all rows contribute in the same interval and count is just a lower bound.
+// If the test reads the summand, reserve the contribution of the known
+// hits. Misses lie outside the hit interval. For equality they can be on
+// either side, so keep the outer bounds rather than picking a side.
 fn rows_for_sum(
     count: u32,
     sum: i64,
     bounds: IntegerBounds,
-    first_hit: Option<i128>,
+    hit: Option<IntegerBounds>,
+    group_size: Option<u32>,
 ) -> Result<(i128, i128)> {
-    let low = i128::from(bounds.min);
-    let high = i128::from(bounds.max);
-    let total = i128::from(sum);
-    let (hits, first, last, error) = match first_hit {
-        Some(cutoff) => (
-            i128::from(count),
-            low.max(cutoff),
-            high.min(cutoff - 1),
-            "reference count_if is inconsistent with the group sum",
-        ),
-        None => (0, low, high, BAD_SUM),
+    let mut low = i128::from(bounds.min);
+    let mut high = i128::from(bounds.max);
+    let mut residual_max = i128::from(sum);
+    let mut residual_min = residual_max;
+    let (hits, error) = if let Some(hit) = hit {
+        let n = i128::from(count);
+        let first = low.max(i128::from(hit.min));
+        let last = high.min(i128::from(hit.max));
+        let reason = "reference count_if is inconsistent with the group sum";
+        ensure!(n == 0 || first <= last, reason);
+        residual_max -= n * first;
+        residual_min -= n * last;
+        if let Some(rows) = group_size.filter(|_| low < first && last < high) {
+            // Missing an equality leaves two disjoint integer intervals.
+            // Put as many misses as possible above the excluded value,
+            // then check that even this split can reach the required sum.
+            let misses = i128::from(rows) - n;
+            let above = (residual_max - misses * low)
+                .div_euclid(last + 1 - low)
+                .min(misses);
+            ensure!(
+                above >= 0 && residual_min <= above * high + (misses - above) * (first - 1),
+                reason
+            );
+        }
+        if hit.contains(bounds.min) {
+            low = last + 1;
+        }
+        if hit.contains(bounds.max) {
+            high = first - 1;
+        }
+        (n, reason)
+    } else {
+        (0, BAD_SUM)
     };
-    ensure!(hits == 0 || first <= high, error);
     // Even a key with no hits and a zero sum needs one matching row.
     let mut least = i128::from(count.max(1)) - hits;
-    let mut most = if last < low { 0 } else { i128::from(MAX_ROWS) };
+    let mut most = if high < low { 0 } else { i128::from(MAX_ROWS) };
 
     // Each inequality is factor * remaining_rows <= limit. Euclidean
     // division rounds down for a positive factor and up for a negative
     // factor. Widen before multiplying or negating either signed endpoint.
-    for (factor, limit) in [(low, total - hits * first), (-last, hits * high - total)] {
+    for (factor, limit) in [(low, residual_max), (-high, -residual_min)] {
         match factor.cmp(&0) {
             std::cmp::Ordering::Greater => most = most.min(limit.div_euclid(factor)),
             std::cmp::Ordering::Less => least = least.max(limit.div_euclid(factor)),
@@ -418,32 +442,74 @@ fn rows_for_sum(
     Ok((hits + least, hits + most))
 }
 
+const UNBOUNDED: IntegerBounds = IntegerBounds {
+    min: i64::MIN,
+    max: i64::MAX,
+};
+
 impl CountIf {
-    // A test on key columns alone is constant throughout one group.
-    // A non-key operand can vary independently on each contributing row.
-    fn key_match(&self, group: &GroupColumns, key: &ReferenceKey<'_>) -> Result<Option<bool>> {
-        let Some(i) = group.position(self.field()) else {
-            return Ok(None);
+    // Only prove a hit or miss if every contributing row agrees.
+    fn outcome(
+        &self,
+        group: &GroupColumns,
+        key: &ReferenceKey<'_>,
+        checks: &RowChecks,
+        value: Option<&str>,
+        amount: IntegerBounds,
+    ) -> Result<Option<bool>> {
+        let limits = |name: &str, fallback: IntegerBounds| -> Result<IntegerBounds> {
+            if value == Some(name) {
+                return Ok(amount);
+            }
+            let Some(i) = group.position(name) else {
+                return Ok(fallback);
+            };
+            let n = key.integer(i)?;
+            Ok(IntegerBounds { min: n, max: n })
         };
-        Ok(Some(match self {
-            Self::Equals(c) => key.text(i)? == c.value,
-            Self::CompareInt(c) => {
-                let Some(j) = group.position(&c.other) else {
-                    return Ok(None);
-                };
-                c.op.matches(key.integer(i)?, key.integer(j)?)
-            }
-            Self::AtLeast(_) | Self::Above(_) | Self::EqualsInt(_) => {
-                let n = key.integer(i)?;
-                self.hit_bounds().is_some_and(|range| range.contains(n))
-            }
-        }))
+        if let Some(hit) = checks.fixed_hit {
+            return Ok(Some(hit));
+        }
+        if let Self::Equals(c) = self {
+            return group
+                .position(&c.field)
+                .map(|i| Ok(key.text(i)? == c.value))
+                .transpose();
+        }
+        let left = limits(self.field(), checks.left)?;
+        let Self::CompareInt(c) = self else {
+            let Some(hit) = self.hit_bounds() else {
+                return Ok(Some(false));
+            };
+            return Ok(if hit.min <= left.min && left.max <= hit.max {
+                Some(true)
+            } else if hit.max < left.min || hit.min > left.max {
+                Some(false)
+            } else {
+                None
+            });
+        };
+        let right = limits(&c.other, checks.right)?;
+        if c.op == ColumnOp::Equals {
+            return Ok(if left.max < right.min || right.max < left.min {
+                Some(false)
+            } else if left.min == left.max && right.min == right.max {
+                Some(true)
+            } else {
+                None
+            });
+        }
+        let all = c.op.matches(left.min, right.max);
+        Ok((all == c.op.matches(left.max, right.min)).then_some(all))
     }
 }
 
 // Compile the prior report's row constraints once. Fixed value limits
 // apply to all groups. Only tests that depend on the key need replay.
 struct RowChecks {
+    fixed_hit: Option<bool>,
+    left: IntegerBounds,
+    right: IntegerBounds,
     limits: IntegerBounds,
     tests: Vec<KeyTest>,
     complete: Vec<usize>,
@@ -515,10 +581,10 @@ impl Report<'_> {
         let original = cols.original_metric();
         let group = original.map_or(cols.aggregate.fields().0, |m| &m.group_by);
         let mut checks = RowChecks {
-            limits: IntegerBounds {
-                min: i64::MIN,
-                max: i64::MAX,
-            },
+            limits: UNBOUNDED,
+            left: UNBOUNDED,
+            right: UNBOUNDED,
+            fixed_hit: None,
             tests: Vec::new(),
             complete: Vec::new(),
         };
@@ -527,15 +593,37 @@ impl Report<'_> {
         // Use the historical summand even for a cross-metric comparison.
         // An unrelated column can vary freely within the group.
         let value = self.value.as_deref();
+        let test = self.indicator.as_ref().or(self.count_if.as_ref());
+        let pair = match test {
+            Some(CountIf::CompareInt(c)) => Some(c),
+            _ => None,
+        };
+        let mut relations = Vec::new();
         let restrict = |checks: &mut RowChecks, field: &str, limits: IntegerBounds| {
+            let narrow = |bounds: &mut IntegerBounds| {
+                bounds.min = bounds.min.max(limits.min);
+                bounds.max = bounds.max.min(limits.max);
+            };
+            if test.is_some_and(|t| t.field() == field) {
+                narrow(&mut checks.left);
+            }
+            if pair.is_some_and(|c| c.other == field) {
+                narrow(&mut checks.right);
+            }
             if let Some(i) = group.position(field) {
                 checks.tests.push(KeyTest::Range(i, limits));
             } else if value == Some(field) {
-                checks.limits.min = checks.limits.min.max(limits.min);
-                checks.limits.max = checks.limits.max.min(limits.max);
+                narrow(&mut checks.limits);
             }
         };
-        let compare = |checks: &mut RowChecks, left: &str, op, right: &str| {
+        let mut compare = |checks: &mut RowChecks, left: &str, op, right: &str| {
+            if pair.is_some() {
+                relations.push(ColumnTest {
+                    field: left.to_owned(),
+                    op,
+                    other: right.to_owned(),
+                });
+            }
             let test = match (group.position(left), group.position(right)) {
                 (Some(i), Some(j)) => KeyTest::Compare(i, op, j),
                 (None, Some(i)) if value == Some(left) => KeyTest::Lower(i, op),
@@ -581,6 +669,11 @@ impl Report<'_> {
             |c| {
                 if !identifier(&c.field) || c.value.len() > TEXT_LIMIT {
                     return false;
+                }
+                if let Some(CountIf::Equals(t)) = test {
+                    if t.field == c.field {
+                        checks.fixed_hit = Some(t.value == c.value);
+                    }
                 }
                 if let Some(i) = group.position(&c.field) {
                     checks.tests.push(KeyTest::Text(i, c.value));
@@ -653,6 +746,21 @@ impl Report<'_> {
                     "invalid or duplicate reference range field"
                 );
             }
+        }
+        if let Some(c) = pair.filter(|_| !relations.is_empty()) {
+            // Both the historical filters and the historical input ranges
+            // hold for every row counted in this group.
+            let ge = |a: &str, b: &str, strict| coverage::reaches(&relations, a, b, strict);
+            let (a, b) = (c.field.as_str(), c.other.as_str());
+            checks.fixed_hit = match c.op {
+                ColumnOp::Above if ge(a, b, true) => Some(true),
+                ColumnOp::Above if ge(b, a, false) => Some(false),
+                ColumnOp::AtLeast if ge(a, b, false) => Some(true),
+                ColumnOp::AtLeast if ge(b, a, true) => Some(false),
+                ColumnOp::Equals if ge(a, b, true) || ge(b, a, true) => Some(false),
+                ColumnOp::Equals if ge(a, b, false) && ge(b, a, false) => Some(true),
+                _ => None,
+            };
         }
         Ok(checks)
     }
@@ -774,20 +882,23 @@ impl Report<'_> {
             .growth_index()
             .map(|i| &cols.per_group[i])
             .filter(|rule| rule.field() == name);
-        // Only a constant cutoff on the reference's own summand bounds its sum.
-        let first_hit = match &self.count_if {
-            Some(CountIf::AtLeast(c)) if self.value.as_ref() == Some(&c.field) => {
-                Some(i128::from(c.value))
-            }
-            Some(CountIf::Above(c)) if self.value.as_ref() == Some(&c.field) => {
-                Some(i128::from(c.value) + 1)
-            }
-            _ => None,
-        };
+        // Only a test on the historical summand constrains its contribution.
+        let hit_range = self
+            .count_if
+            .as_ref()
+            .filter(|test| self.value.as_deref() == Some(test.field()))
+            .and_then(CountIf::hit_bounds);
         // A cross-metric comparison can use a different summand today.
         // Only the reference's own value column fixes a historical amount.
         let value_key = self.value.as_deref().and_then(|v| group.position(v));
         let test = self.indicator.as_ref().or(self.count_if.as_ref());
+        let group_size = if self.groups == 1 {
+            Some(self.matched)
+        } else if self.groups == self.matched as usize {
+            Some(1)
+        } else {
+            None
+        };
         let (mut minimum_rows, mut maximum_rows) = (0i128, 0i128);
         let mut values = BTreeMap::new();
         for Named(Item {
@@ -810,13 +921,23 @@ impl Report<'_> {
             let bounds = checks.group_bounds(&key, value_key)?;
             let restricted = bounds.min != i64::MIN || bounds.max != i64::MAX;
             let hit = match test {
-                Some(t) => t.key_match(group, &key)?,
+                Some(t) => {
+                    // With one matched row per group its sum is the row value.
+                    // An indicator's sum is a hit count, never a row value.
+                    let amount = if conditional && group_size == Some(1) {
+                        let n = sum.context("missing reference sum")?;
+                        IntegerBounds { min: n, max: n }
+                    } else {
+                        bounds
+                    };
+                    t.outcome(group, &key, &checks, self.value.as_deref(), amount)?
+                }
                 None => None,
             };
             if let (true, Some(hit)) = (conditional, hit) {
                 ensure!(
                     (count != Some(0)) == hit,
-                    "reference count_if contradicts the group key"
+                    "reference count_if contradicts the group key or row constraints"
                 );
             }
             if let Some(peak) = max {
@@ -838,7 +959,7 @@ impl Report<'_> {
                     if let Some(hit) = hit {
                         ensure!(
                             sum == Some(if hit { i64::from(n) } else { 0 }),
-                            "reference indicator contradicts the group key"
+                            "reference indicator contradicts the group key or row constraints"
                         );
                     }
                 } else if let Some(s) = sum.filter(|_| restricted) {
@@ -848,8 +969,8 @@ impl Report<'_> {
                 }
             } else if let Some(s) = sum {
                 let n = count.unwrap_or(0);
-                let (min, max) = if restricted || first_hit.is_some() {
-                    rows_for_sum(n, s, bounds, first_hit)?
+                let (min, max) = if restricted || hit_range.is_some() {
+                    rows_for_sum(n, s, bounds, hit_range, group_size)?
                 } else {
                     (i128::from(n.max(1)), i128::from(MAX_ROWS))
                 };

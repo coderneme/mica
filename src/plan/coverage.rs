@@ -10,6 +10,33 @@ pub(super) fn value<'a, T>(terms: &'a [Condition<T>], field: &str) -> Option<&'a
     Some(&terms[i].value)
 }
 
+// Traverse only comparisons on this row. A strict path proves
+// both > and >=. Revisit a field if we only knew >= before.
+pub(super) fn reaches(tests: &[ColumnTest], from: &str, to: &str, strict: bool) -> bool {
+    let mut paths = vec![(from, false)];
+    let mut i = 0;
+    while let Some(&(field, greater)) = paths.get(i) {
+        i += 1;
+        for test in tests {
+            let next = if test.field == field {
+                test.other.as_str()
+            } else if test.op == ColumnOp::Equals && test.other == field {
+                test.field.as_str()
+            } else {
+                continue;
+            };
+            let greater = greater || test.op == ColumnOp::Above;
+            if next == to && (!strict || greater) {
+                return true;
+            }
+            if !paths.contains(&(next, greater)) {
+                paths.push((next, greater));
+            }
+        }
+    }
+    false
+}
+
 impl RowRequirement {
     pub(super) fn unrestricted(&self) -> bool {
         self.equals.is_empty()
@@ -73,35 +100,15 @@ impl RowRequirement {
     }
 
     fn implies_pair(&self, need: &ColumnTest) -> bool {
-        // Traverse only comparisons on this row. A strict path proves
-        // both > and >=. Revisit a field if we only knew >= before.
-        let reaches = |from: &str, to: &str, strict: bool| {
-            let mut paths = vec![(from, false)];
-            let mut i = 0;
-            while let Some(&(field, greater)) = paths.get(i) {
-                i += 1;
-                for test in &self.compare_int {
-                    let next = if test.field == field {
-                        test.other.as_str()
-                    } else if test.op == ColumnOp::Equals && test.other == field {
-                        test.field.as_str()
-                    } else {
-                        continue;
-                    };
-                    let greater = greater || test.op == ColumnOp::Above;
-                    if next == to && (!strict || greater) {
-                        return true;
-                    }
-                    if !paths.contains(&(next, greater)) {
-                        paths.push((next, greater));
-                    }
-                }
-            }
-            false
-        };
         !self.compare_int.is_empty()
-            && reaches(&need.field, &need.other, need.op == ColumnOp::Above)
-            && (need.op != ColumnOp::Equals || reaches(&need.other, &need.field, false))
+            && reaches(
+                &self.compare_int,
+                &need.field,
+                &need.other,
+                need.op == ColumnOp::Above,
+            )
+            && (need.op != ColumnOp::Equals
+                || reaches(&self.compare_int, &need.other, &need.field, false))
     }
 
     // The downstream conjunction must imply every upstream predicate.

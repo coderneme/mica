@@ -4490,6 +4490,85 @@ fn reference_measures_follow_typed_keys() -> Result<()> {
         json!(i64::MAX.to_string()),
     )?;
 
+    // A non-key test can be decided by the prior rows alone. A new
+    // selection need not carry the same limits as the old one.
+    for (filters, group, change, field, bad) in [
+        (
+            "jsonl.require_range(.ms,0,50)",
+            "jsonl.group_by(.k,indicator(.ms > 50),.mean,all)",
+            "mean",
+            "sum",
+            1,
+        ),
+        (
+            "jsonl.require_range(.paid,0,.approved)\njsonl.at_least(.cap,.approved)",
+            "jsonl.group_by(.k,indicator(.paid > .cap),.sum,all)",
+            "sum",
+            "sum",
+            1,
+        ),
+        (
+            "jsonl.equals(.kind,\"paid\")",
+            "jsonl.group_by(.k,.paid,.sum,all,count_if(.kind == \"refund\"))",
+            "count",
+            "count",
+            1,
+        ),
+        (
+            "jsonl.equals(.ms,.approved)",
+            "jsonl.group_by(.k,.paid,.count,all,count_if(.approved >= .ms))",
+            "count",
+            "count",
+            0,
+        ),
+        (
+            "jsonl.require_range(.ms,0,50)\njsonl.above(.cap,50)",
+            "jsonl.group_by(.k,indicator(.cap == .ms),.sum,all)",
+            "sum",
+            "sum",
+            1,
+        ),
+    ] {
+        let row = r#"{"k":"x","ms":45,"cap":60,"approved":45,"paid":1,"kind":"paid"}"#;
+        let producer =
+            Program::compile(&format!("{filters}\n{group}\njsonl.report(\"quote_wide\")"))?;
+        let good: Value = serde_json::from_slice(&producer.run(row.as_bytes())?)?;
+        let mut wrong = good.clone();
+        assert_ne!(good["top"][0][field], bad);
+        wrong["top"][0][field] = json!(bad);
+        let consumer =
+            Template::compile(&format!("{group}\njsonl.above(.{change},per_group($old))"))?;
+        let bind = |r: &Value| consumer.bind(&[&format!("old={r}")]);
+        bind(&good)?;
+        assert!(bind(&wrong).is_err(), "{wrong}");
+        bind(&good)?;
+    }
+
+    // Two nonzero adjustments of +/-1 can cancel, but cannot add up
+    // to one. Enumerate all possible sums and counts independently.
+    let group = "jsonl.group_by(.account,.delta,.count,all,count_if(.delta == 0))";
+    let producer = Program::compile(&format!(
+        "jsonl.require_range(.delta,-1,1)\n{group}\njsonl.report(\"quote_wide\")"
+    ))?;
+    let rows = b"{\"account\":\"x\",\"delta\":1}\n{\"account\":\"x\",\"delta\":-1}";
+    let mut prior: Value = serde_json::from_slice(&producer.run(rows.as_slice())?)?;
+    let rule = Template::compile(&format!("{group}\njsonl.above(.count,same_metric($old))"))?;
+    for total in -2..=2 {
+        for hits in 0..=2 {
+            let possible = (-1..=1).any(|a| {
+                let b = total - a;
+                (-1..=1).contains(&b) && i32::from(a == 0) + i32::from(b == 0) == hits
+            });
+            prior["top"][0]["count"] = json!(hits);
+            prior["top"][0]["sum"] = json!(total);
+            assert_eq!(
+                rule.bind(&[&format!("old={prior}")]).is_ok(),
+                possible,
+                "{prior}"
+            );
+        }
+    }
+
     // One operand outside the key allows a partial hit. A different
     // current summand must not constrain the prior report.
     let rows = b"{\"ms\":7,\"limit\":5,\"fee\":3}\n{\"ms\":7,\"limit\":9,\"fee\":4}";

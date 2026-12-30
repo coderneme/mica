@@ -187,12 +187,15 @@ fn check_jobs(
         let trusted =
             plan::trusted_arguments(job.same_args.as_deref().unwrap_or_default(), &mut args)
                 .with_context(|| format!("script {}: invalid same_plan script", job.id))?;
+        // Matching arguments are independent evidence even when both
+        // sides can use one binding. Account for both template uses.
+        let shared = job.same_plan.as_ref() == Some(&job.script) && args == trusted;
         let mut bind = |source, args: &plan::Arguments<'_>| {
             let fields = job.fields.as_deref();
             let slot = templates
                 .get_mut(&(source, fields))
                 .context("missing script template")?;
-            slot.remaining -= 1;
+            slot.remaining -= if shared { 2 } else { 1 };
             if let Some(template) = &slot.cached {
                 let local = template.bind(args)?;
                 if slot.remaining == 0 {
@@ -208,7 +211,7 @@ fn check_jobs(
         };
         let local =
             bind(job.script.as_str(), &args).with_context(|| format!("script {}", job.id))?;
-        if let Some(source) = &job.same_plan {
+        if let Some(source) = job.same_plan.as_ref().filter(|_| !shared) {
             let approved = bind(source.as_str(), &trusted)
                 .with_context(|| format!("script {}: invalid same_plan script", job.id))?;
             local

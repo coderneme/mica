@@ -3043,6 +3043,36 @@ return report(run, review, reply)"""
         self.assertEqual(m.tool("check", script=source, args=[arg(original)], pin=True), pin)
         self.assertEqual(m.tool("submit", **job, program_sha256=pin["program_sha256"])["summary"]["top"], [])
 
+        # The prior ceiling rules out any late calls, even though duration
+        # is neither the key nor a subtotal. A false hit would hide today's
+        # only late call and let the job complete without review.
+        share = "jsonl.group_by(.service,indicator(.ms > 50),.mean,all)"
+        history = baseline("jsonl.require_range(.ms,0,50)\n" + share,
+                           b'{"service":"db","ms":40}')
+        item, = history["top"]
+        self.assertEqual(item, dict(key="db", sum=0, count=1))
+        wrong = dict(history, top=[dict(item, sum=1)])
+        rule = share + "\njsonl.above(.mean,per_group($prior))\nawait llm.analyze()"
+        raw = arg(history)
+        trusted = "prior@digest=" + sha256(raw.removeprefix("prior=").encode()).hexdigest()
+        pin = m.tool("check", script=rule, pin=True, args=[raw],
+                     same_plan=rule, same_args=[trusted])
+        self.assertEqual(pin, self.cli("check", "-e", rule, "--pin", "--arg", raw))
+        why = "reference indicator contradicts"
+        self.assertIn(why, self.cli("check", "-e", rule, "--arg", arg(wrong), code=1)["error"])
+        with self.assertRaisesRegex(ValueError, why):
+            m.tool("check", script=rule, pin=True, args=[arg(wrong)])
+        (self.inputs / "late.jsonl").write_bytes(b'{"service":"db","ms":51}')
+        submit = dict(id="late", input="late.jsonl", program_sha256=pin["program_sha256"])
+        with self.assertRaisesRegex(ValueError, "no matching pinned report"):
+            m.tool("submit", **submit)
+        self.assertIn("job not found", self.cli("show", "late", code=1)["error"])
+        self.assertEqual(m.tool("check", script=rule, pin=True, args=[raw]), pin)
+        job = m.tool("submit", **submit)
+        self.assertEqual(job["state"], "waiting")
+        self.assertEqual(job["summary"]["top"][0]["key"], "db")
+        self.assertTrue(m.tool("resolve", id="late", request=job["request"], answer="review db")["committed"])
+
         # A host attached counts in key order to groups still ranked by sum.
         # The roster, hit total and all sums survive, but lint has net 9 with no charges.
         charges = "jsonl.group_by(.tool,.units,.sum,all,count_if(.units > 0))"

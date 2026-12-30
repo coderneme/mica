@@ -59,11 +59,12 @@ pub fn check_plan(
     retain: bool,
 ) -> Result<(plan::Local, Option<plan::Prepared>)> {
     let template = prepare(source)?;
-    // Reuse a common template, never the candidate's argument list. An
-    // unchanged literal has already compiled in the exact same context.
+    // Both argument lists have been verified independently. One binding
+    // suffices only for the very same template and resolved values.
+    let shared = reference.is_some_and(|r| r.source == source && args == r.args);
     let approved = match reference {
         None => None,
-        Some(r) if r.source == source && args.is_empty() && r.args.is_empty() => None,
+        Some(_) if shared => None,
         Some(r) => Some(
             if r.source == source {
                 template.bind(r.args)
@@ -73,10 +74,16 @@ pub fn check_plan(
             .context("invalid same_plan script")?,
         ),
     };
-    let (local, template) = if retain {
-        (template.bind(args)?, Some(template))
+    let (bound, template) = if retain {
+        (template.bind(args), Some(template))
     } else {
-        (template.finish(args)?, None)
+        (template.finish(args), None)
+    };
+    // Preserve the original error location for a failed trusted binding.
+    let local = if shared && !args.is_empty() {
+        bound.context("invalid same_plan script")?
+    } else {
+        bound?
     };
     if let Some(approved) = approved {
         local.require_same_plan(&approved)?;

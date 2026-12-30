@@ -31,6 +31,26 @@ pub struct Argument<'a> {
     saved: Option<Box<Saved<'a>>>,
 }
 
+// Inline bytes already passed any requested digest check. For saved
+// arguments equal receipt text alone is insufficient: only paired loads
+// sharing the same snapshot in this check have the same meaning.
+impl PartialEq for Argument<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.text == other.text
+            && match (&self.saved, &other.saved) {
+                (None, None) => true,
+                (Some(a), Some(b)) => {
+                    std::ptr::eq(self, other)
+                        || a.shared
+                            .as_ref()
+                            .zip(b.shared.as_ref())
+                            .is_some_and(|(x, y)| Rc::ptr_eq(x, y))
+                }
+                _ => false,
+            }
+    }
+}
+
 impl Argument<'_> {
     fn verify(&mut self, name: &str, expected: &str) -> Result<()> {
         ensure!(
@@ -102,7 +122,7 @@ pub fn arguments_with_reports<'a>(
 
 // A saved report's parameter name is visible in the delivered plan. Require
 // both sides to name the same receipts before allowing either binding to
-// consult the store. Scalars and inline reports still bind independently.
+// consult the store. Both lists must pass their own argument checks.
 pub fn checked_arguments<'a, S: AsRef<str>>(
     values: &'a [S],
     approved: Option<&'a [S]>,
@@ -984,7 +1004,9 @@ impl Prepared {
     ) -> Result<(Local, Arguments<'a>)> {
         let (args, trusted) = checked_arguments(values, Some(approved_values), load)?;
         let candidate = self.bind(&args)?;
-        candidate.require_same_plan(&approved.bind(&trusted)?)?;
+        if !std::ptr::eq(self, approved) || args != trusted {
+            candidate.require_same_plan(&approved.bind(&trusted)?)?;
+        }
         Ok((candidate, args))
     }
 
