@@ -244,6 +244,51 @@ impl Keys {
     }
 }
 
+// A column endpoint is meaningful only on the original input. Keep
+// the constant side of a mixed range without guessing the other value.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RequiredRange<'a> {
+    #[serde(default, deserialize_with = "present")]
+    field: Option<String>,
+    #[serde(borrow)]
+    min: &'a RawValue,
+    #[serde(borrow)]
+    max: &'a RawValue,
+    #[serde(default, deserialize_with = "present")]
+    complete: Option<bool>,
+}
+
+impl RequiredRange<'_> {
+    fn constants(&self) -> Result<IntegerBounds> {
+        let column = self
+            .field
+            .as_deref()
+            .filter(|_| self.complete != Some(true));
+        let min = endpoint(self.min, "min", column, i64::MIN)?;
+        let max = endpoint(self.max, "max", column, i64::MAX)?;
+        ensure!(min <= max, "reference range minimum exceeds maximum");
+        Ok(IntegerBounds { min, max })
+    }
+}
+
+fn endpoint(raw: &RawValue, side: &'static str, column: Option<&str>, open: i64) -> Result<i64> {
+    if let Some(owner) = column.filter(|_| raw.get().starts_with('{')) {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Field {
+            field: String,
+        }
+        let Named(other) = serde_json::from_str::<Named<Field>>(raw.get())?;
+        ensure!(
+            identifier(&other.field) && other.field != owner,
+            "invalid reference range column"
+        );
+        return Ok(open);
+    }
+    Ok(WideField(side).deserialize(&mut serde_json::Deserializer::from_str(raw.get()))?)
+}
+
 #[derive(Deserialize)]
 struct Report<'a> {
     rows: u32,
@@ -284,6 +329,10 @@ struct Report<'a> {
     equals_int: Option<&'a RawValue>,
     #[serde(default, borrow, deserialize_with = "present")]
     compare_int: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "present")]
+    require_sum: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "present")]
+    require_ranges: Option<&'a RawValue>,
     #[serde(flatten)]
     extra: BTreeMap<String, serde::de::IgnoredAny>,
 }
@@ -416,6 +465,33 @@ impl Report<'_> {
                 );
             }
         }
+        if let Some(raw) = self.require_ranges {
+            let ranges = serde_json::from_str::<Vec<&RawValue>>(raw.get())?;
+            ensure!(!ranges.is_empty(), "empty reference require_ranges");
+            let mut seen = std::collections::HashSet::new();
+            for item in ranges {
+                let Named(range) = serde_json::from_str::<Named<RequiredRange>>(item.get())?;
+                let field = range
+                    .field
+                    .as_deref()
+                    .context("reference input range needs a field")?;
+                let limits = range.constants()?;
+                ensure!(
+                    range.complete != Some(true)
+                        || limits.min.abs_diff(limits.max).checked_add(1)
+                            == Some(u64::from(self.rows)),
+                    "reference complete range on .{field} disagrees with input rows"
+                );
+                if self.value.as_deref() == Some(field) {
+                    bounds.min = bounds.min.max(limits.min);
+                    bounds.max = bounds.max.min(limits.max);
+                }
+                ensure!(
+                    identifier(field) && seen.insert(range.field),
+                    "invalid or duplicate reference range field"
+                );
+            }
+        }
         Ok(bounds)
     }
 
@@ -446,8 +522,7 @@ impl Report<'_> {
         for field in self.extra.keys() {
             ensure!(
                 matches!(field.as_str(), "input_counted" | "input_integers" | "require_unique"
-                    | "inventory_sha256" | "require_rows" | "require_ranges" | "require_selection")
-                    || (field == "require_sum" && (self.sum_by.is_some() || self.group_by.is_some())),
+                    | "inventory_sha256" | "require_rows" | "require_selection"),
                 "unsupported reference field {field}, use a single ranking without group filters or totals"
             );
         }
@@ -480,6 +555,16 @@ impl Report<'_> {
                 (k, true, true, false)
             }
             _ => bail!("expected a complete count_by, sum_by, max_by or group_by reference"),
+        };
+        let sum_range = if let Some(raw) = self.require_sum {
+            let Named(range) = serde_json::from_str::<Named<RequiredRange>>(raw.get())?;
+            ensure!(
+                has_sum && range.field.is_none() && range.complete.is_none(),
+                "reference require_sum needs group sums and fixed bounds"
+            );
+            Some(range.constants()?)
+        } else {
+            None
         };
         let original = cols.original_metric();
         let group = original.map_or(cols.aggregate.fields().0, |m| &m.group_by);
@@ -554,6 +639,9 @@ impl Report<'_> {
                     && max.is_some() == has_max,
                 "reference item does not match report measures"
             );
+            if let (Some(range), Some(total)) = (sum_range, sum) {
+                ensure!(range.contains(total), "reference sum outside require_sum");
+            }
             if let Some(peak) = max {
                 ensure!(
                     bounds.contains(peak),

@@ -675,6 +675,8 @@ Keep each `top` item as an object with named fields. Both `[key, sum, count]` an
 
 If two payments each meet a minimum of 100, a forwarded total of 100 would make this period’s 150 look like an increase. Both forms of reference check sums and maxima against the **prior report’s own** integer `at_least`, `above` and `equals` filters on the value column. For `sum_by` and `count_if`, Mica checks whether the possible group sizes can add up to `matched`. A hit count can be zero. A different but plausible total can still pass. Verify the approved original before forwarding.
 
+The reference may also record `require_range` checks. A ceiling of `9007199254740995` on the prior observations rules out a forwarded peak of `9007199254740996`, even if that would hide an increase of one. Mica uses each fixed endpoint on the value column. A bound supplied by another column needs the original rows. A `complete` interval must cover `rows` before filtering. A range on `.sum` applies to each finished group, including groups that would miss the current cutoff. The current period can have different limits.
+
 Applying JavaScript `String(Number(sum))` to the budgets alone changes which account needs review. Here the rule is strictly greater than the budget.
 
 | Account | Usage | Budget | Converted budget | Review with original | Review after conversion |

@@ -3116,6 +3116,21 @@ return report(run,larger,answer)"""
             args = ["prior@" + sha256(text.encode()).hexdigest() + "=" + text]
             return host.tool("check", script=rule, args=args, requests=[job], pin=True)
 
+        # The old period declared a hard ceiling. Rounding its peak up
+        # to the new observation would otherwise hide a real increase.
+        ceiling = 2**53 + 3
+        limited = run(f"jsonl.require_range(.units,0,{ceiling})\n" + base, events(ceiling))
+        peak, other = limited["top"]
+        rounded = str(int(float(peak["max"])))
+        self.assertEqual(rounded, str(ceiling + 1))
+        damaged = dict(limited, top=[dict(peak, max=rounded), other])
+        approved = check(limited)
+        with self.assertRaisesRegex(ValueError, "reference max"):
+            check(damaged)
+        bad = "prior=" + json.dumps(damaged)
+        self.assertIn("reference max", self.cli("check", "-e", rule, "--arg", bad, code=1)["error"])
+        self.assertEqual(check(limited), approved)
+
         one, two = previous["top"]
         for stale in [run(base.replace("max_by", "sum_by"), events(a)),
                       dict(previous, value="refund"), dict(previous, max_by="account"),

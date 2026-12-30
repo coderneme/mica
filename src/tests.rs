@@ -4293,6 +4293,68 @@ jsonl.at_least(.count,same_metric($old))";
 }
 
 #[test]
+fn reference_ranges_cover_every_group() -> Result<()> {
+    use serde_json::{json, Value};
+    let rows = br#"{"k":"a","seq":1,"n":0,"floor":0}
+{"k":"a","seq":2,"n":4,"floor":2}
+{"k":"a","seq":3,"n":3,"floor":0}
+{"k":"b","seq":4,"n":-2,"floor":-3}"#;
+    let consumer = Template::compile("jsonl.sum_by(.k,.now,1)\njsonl.above(.sum,per_group($old))")?;
+    let bind = |report: &Value| consumer.bind(&[&format!("old={report}")]);
+    for group in ["jsonl.sum_by(.k,.n,all)", "jsonl.group_by(.k,.n,.sum,all)"] {
+        let source = format!(
+            r#"jsonl.require_range(.seq,1,4,"complete")
+jsonl.require_range(.n,.floor,$cap)
+jsonl.above(.seq,1)
+{group}
+jsonl.require_range(.sum,-2,9)
+jsonl.report("quote_wide")"#
+        );
+        let template = Template::compile(&source)?;
+        let prior = |cap| -> Result<Value> {
+            let program = template.bind(&[&format!("cap={cap}")])?;
+            Ok(serde_json::from_slice(&program.run(rows.as_slice())?)?)
+        };
+        let report = prior(4)?;
+        assert_eq!(report["matched"], 3);
+        bind(&report)?;
+        // Two rows can supply at most 8. Even without explicit counts
+        // the other key needs one of the three matched rows.
+        let mut changed = report.clone();
+        changed["top"][0]["sum"] = json!(9);
+        assert!(bind(&changed).is_err());
+        changed["require_ranges"] = prior(5)?["require_ranges"].clone();
+        bind(&changed)?;
+
+        // A plausible refund can still violate the final sum contract.
+        let mut changed = report.clone();
+        changed["top"][1]["sum"] = json!(-3);
+        let error = bind(&changed).err().unwrap();
+        assert!(format!("{error:#}").contains("require_sum"));
+        changed["top"][1]["sum"] = json!(-2);
+        for bad in [
+            json!({"min":10,"max":9}),
+            json!({"min":{"field":"floor"},"max":9}),
+            json!({"min":null,"max":9}),
+            json!([-2, 9]),
+        ] {
+            changed["require_sum"] = bad;
+            assert!(bind(&changed).is_err());
+        }
+        let mut incomplete = report.clone();
+        incomplete["require_ranges"][0]["max"] = json!(3);
+        assert!(bind(&incomplete).is_err());
+        let raw = report.to_string();
+        for name in ["require_ranges", "require_sum"] {
+            let duplicate = format!(r#"{{"{name}":{},{}"#, report[name], &raw[1..]);
+            assert!(consumer.bind(&[&format!("old={duplicate}")]).is_err());
+        }
+        bind(&report)?;
+    }
+    Ok(())
+}
+
+#[test]
 fn reference_filters_must_explain_unmatched_rows() -> Result<()> {
     use serde_json::{json, Value};
     let rows = include_bytes!("../examples/usage.jsonl").as_slice();
