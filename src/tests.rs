@@ -921,7 +921,8 @@ fn approve_bound_plans_before_input() -> Result<()> {
     let proposed = short.replace("1024", "$n:int");
     let template = Template::compile(&proposed)?;
     let approved = Program::compile(original)?;
-    template.bind(&["n=1024"])?.require_same_plan(&approved)?;
+    let bound = template.bind(&["n=1024"])?;
+    bound.require_same_plan(&approved)?;
     let changed = template.bind(&["n=1025"])?;
     let error = changed
         .require_same_plan(&approved)
@@ -940,16 +941,32 @@ fn approve_bound_plans_before_input() -> Result<()> {
     let (quoted, _) = Program::compile_with_digest(short, &[], QuoteWide)?;
     assert!(fixed.require_same_plan(&quoted).is_err());
     assert!(approved.require_same_plan(&fixed).is_err());
+    // One host needs only a decision, another needs a repair hint. Source
+    // digests may differ, but the output pin is part of the comparison.
     let select = Program::compile("jsonl.select(.id:int,.name:text)")?;
+    for (candidate, trusted, expected) in [
+        (&bound, &approved, true),
+        (&changed, &approved, false),
+        (&four, &approved, false),
+        (&fixed, &other, true),
+        (&fixed, &quoted, false),
+        (&approved, &fixed, false),
+        (&select, &select, true),
+        (&select, &approved, false),
+    ] {
+        assert_eq!(candidate.same_plan(trusted), expected);
+        assert_eq!(trusted.same_plan(candidate), expected);
+        assert_eq!(candidate.require_same_plan(trusted).is_ok(), expected);
+    }
     for altered in [
         "jsonl.select(.name:text,.id:int)",
         "jsonl.select(.id:text,.name:text)",
         "jsonl.select(.id:int,.name:text,\"counted\")",
         "jsonl.count_by(.name,1)",
     ] {
-        assert!(Program::compile(altered)?
-            .require_same_plan(&select)
-            .is_err());
+        let candidate = Program::compile(altered)?;
+        assert!(!candidate.same_plan(&select));
+        assert!(candidate.require_same_plan(&select).is_err());
     }
     Ok(())
 }

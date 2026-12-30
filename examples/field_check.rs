@@ -19,7 +19,23 @@ fn usage(name: &str) -> Option<FieldType> {
     }
 }
 
-fn decide<'a>(source: &str, open: impl FnOnce() -> &'a [u8]) -> Result<String> {
+// Compile the host's two accepted forms once, independently of any proposal.
+fn paid_rules() -> Result<[Program; 2]> {
+    let alternate = RULE.replace(
+        r#"count_value(.tool, "test")"#,
+        "equals(.tool, \"test\")\njsonl.count_by(.tool, 1)",
+    );
+    Ok([
+        Program::compile_for(RULE, usage)?,
+        Program::compile_for(&alternate, usage)?,
+    ])
+}
+
+fn decide<'a>(
+    approved: &[Program; 2],
+    source: &str,
+    open: impl FnOnce() -> &'a [u8],
+) -> Result<String> {
     let program = match Program::compile_for(source, usage) {
         Ok(program) => program,
         Err(err) => {
@@ -29,39 +45,49 @@ fn decide<'a>(source: &str, open: impl FnOnce() -> &'a [u8]) -> Result<String> {
             })
         }
     };
+    if !approved.iter().any(|rule| program.same_plan(rule)) {
+        return Ok(repair_hint(&program).into());
+    }
+    // Runtime errors stay with the host. Never turn an unreadable row into a pass.
+    let hits = program.matched(open())?;
+    Ok(if hits == 0 { "clear" } else { "review" }.into())
+}
+
+// These hints explain a rejection. Even passing both samples cannot approve a rule.
+fn repair_hint(program: &Program) -> &'static str {
     let Some(spec) = program.report_spec() else {
-        return Ok("expected a JSONL report".into());
+        return "expected a JSONL report";
     };
     if !spec.per_group.is_empty() {
-        return Ok("no per-group thresholds approved".into());
+        return "no per-group thresholds approved";
     }
     if spec.require_sum.is_some() {
-        return Ok("no sum range approved".into());
+        return "no sum range approved";
     }
     let conditions = spec.conditions;
     if conditions.input_integers != JsonIntegers::Numbers {
-        return Ok("expected JSON numbers".into());
+        return "expected JSON numbers";
     }
     if conditions.input_counted {
-        return Ok("expected plain JSONL".into());
+        return "expected plain JSONL";
     }
     if conditions.require_selection.is_some() {
-        return Ok("no selection digest approved".into());
+        return "no selection digest approved";
     }
     if !conditions.require_unique.is_empty() {
-        return Ok("no identity constraint approved".into());
+        return "no identity constraint approved";
     }
     if !conditions.require_rows.is_empty() {
-        return Ok("no required rows approved".into());
+        return "no required rows approved";
     }
     if !conditions.require_ranges.is_empty() {
-        return Ok("no input ranges approved".into());
+        return "no input ranges approved";
     }
     if !conditions.equals_int.is_empty() {
-        return Ok("no integer equality approved".into());
+        return "no integer equality approved";
     }
     if !conditions.above.is_empty() || !conditions.compare_int.is_empty() {
-        return Ok("no additional integer comparisons approved".into());
+        return "no additional integer comparisons approved";
     }
     // Public controls: separate calls do not qualify. The exact boundary does.
     for (sample, expected, hint) in [
@@ -70,33 +96,17 @@ fn decide<'a>(source: &str, open: impl FnOnce() -> &'a [u8]) -> Result<String> {
     ] {
         match program.matched(sample) {
             Ok(n) if n == expected => (),
-            Ok(_) => return Ok(hint.into()),
-            Err(_) => return Ok("check script".into()),
+            Ok(_) => return hint,
+            Err(_) => return "check script",
         }
     }
     if conditions.equals != BTreeMap::from([("stage", "check"), ("tool", "test")]) {
-        return Ok("check the tool and stage".into());
+        return "check the tool and stage";
     }
     if conditions.at_least != BTreeMap::from([("duration_ms", 50), ("units", 1)]) {
-        return Ok("check the duration and unit thresholds".into());
+        return "check the duration and unit thresholds";
     }
-    // Keep the targeted repair hints above, then check all remaining
-    // operations. The host accepts exactly these two forms of the rule.
-    if program.require_same_plan(&Program::compile(RULE)?).is_err() {
-        let alternate = RULE.replace(
-            r#"count_value(.tool, "test")"#,
-            "equals(.tool, \"test\")\njsonl.count_by(.tool, 1)",
-        );
-        if program
-            .require_same_plan(&Program::compile(&alternate)?)
-            .is_err()
-        {
-            return Ok("check the full plan".into());
-        }
-    }
-    // Runtime errors stay with the host. Never turn an unreadable row into a pass.
-    let hits = program.matched(open())?;
-    Ok(if hits == 0 { "clear" } else { "review" }.into())
+    "check the full plan"
 }
 
 fn tools_for_review<'a>(source: &str, open: impl FnOnce() -> &'a [u8]) -> Result<Vec<String>> {
@@ -117,6 +127,7 @@ fn tools_for_review<'a>(source: &str, open: impl FnOnce() -> &'a [u8]) -> Result
 }
 
 fn main() -> Result<()> {
+    let approved = paid_rules()?;
     let typo = RULE.replace(".units", ".unit");
     let off_by_one = RULE.replace("50)", "51)");
     let any_tool = RULE.replace(r#"count_value(.tool, "test")"#, "count_by(.tool, 1)");
@@ -130,7 +141,7 @@ fn main() -> Result<()> {
         ("paid", RULE, EDGE),
     ] {
         let mut opened = false;
-        let decision = decide(source, || {
+        let decision = decide(&approved, source, || {
             opened = true;
             input
         });
@@ -250,6 +261,7 @@ fn check_ranking_before_opening_input() -> Result<()> {
 
 #[test]
 fn check_rules_before_opening_input() -> Result<()> {
+    let approved = paid_rules()?;
     let any_tool = RULE.replace(r#"count_value(.tool, "test")"#, "count_by(.tool, 1)");
     let too_low = RULE.replace("50)", "40)");
     let capped = format!("{RULE}\njsonl.require_range(top(.count),0,1)");
@@ -326,7 +338,7 @@ fn check_rules_before_opening_input() -> Result<()> {
         ),
     ] {
         let mut opened = false;
-        let response = decide(&source, || {
+        let response = decide(&approved, &source, || {
             opened = true;
             LOG
         })?;
@@ -334,15 +346,30 @@ fn check_rules_before_opening_input() -> Result<()> {
         assert_eq!(response, message);
     }
     let missing = br#"{"tool":"test","stage":"check","duration_ms":62}"#;
-    let err = decide(RULE, || missing).unwrap_err();
+    let err = decide(&approved, RULE, || missing).unwrap_err();
     assert!(format!("{err:#}").contains("missing integer field .units"));
     let equivalent = RULE.replace(
         r#"count_value(.tool, "test")"#,
         "equals(.tool, \"test\")\njsonl.count_by(.tool, 1)",
     );
-    assert_eq!(decide(&equivalent, || LOG)?, "clear");
-    assert_eq!(decide(&equivalent, || EDGE)?, "review");
-    assert_eq!(decide(RULE, || LOG)?, "clear");
-    assert_eq!(decide(RULE, || EDGE)?, "review");
+    // A second approved form must not admit changes to the output or checks.
+    for suffix in [
+        r#"jsonl.report("quote_wide")"#,
+        "jsonl.require_range(top(.count),0,1)",
+    ] {
+        let changed = format!("{equivalent}\n{suffix}");
+        assert_eq!(
+            decide(&approved, &changed, || panic!("opened input"))?,
+            "check the full plan"
+        );
+    }
+    for source in [RULE, equivalent.as_str()] {
+        assert_eq!(decide(&approved, source, || SEPARATE)?, "clear");
+        assert_eq!(decide(&approved, source, || &two)?, "review");
+    }
+    assert_eq!(decide(&approved, &equivalent, || LOG)?, "clear");
+    assert_eq!(decide(&approved, &equivalent, || EDGE)?, "review");
+    assert_eq!(decide(&approved, RULE, || LOG)?, "clear");
+    assert_eq!(decide(&approved, RULE, || EDGE)?, "review");
     Ok(())
 }

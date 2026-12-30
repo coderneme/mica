@@ -75,11 +75,14 @@ class Walkthrough(unittest.TestCase):
         # Keep the trusted rule and the actual approval call in both guides.
         host = read("examples/field_check.rs")
         rule = re.search(r"^const TOOLS: .*;$", host, re.M)[0]
-        check = "program.require_same_plan(&approved)?;"
-        self.assertIn(check, host)
+        checks = ("program.require_same_plan(&approved)?;", "program.same_plan(rule)")
+        for check in checks:
+            self.assertIn(check, host)
         for name in GUIDES:
-            self.assertIn(rule, read(name), name)
-            self.assertIn(check, read(name), name)
+            guide = read(name)
+            self.assertIn(rule, guide, name)
+            for check in checks:
+                self.assertIn(check, guide, name)
 
     def test_quickstart(self):
         for name in GUIDES:

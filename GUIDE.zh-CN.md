@@ -2016,7 +2016,9 @@ Rust 宿主可用 `Program::compile_for(source, lookup)` 在打开输入前检�
 
 例如，[送审规则](examples/paid-check.mica)第一行把 `.stage` 用作文本。若第三行误写成 `jsonl.at_least(.stage, 1)`，即使之前已经引用过这个字段，宿主仍会收到指向第 3 行第 1 个参数的 `FieldError`。没有字段声明时，编译器也会指出 `.stage` 在脚本中同时用作文本和整数。
 
-运行 `cargo run --locked --example field_check`，看[宿主怎样处理提议的规则](examples/field_check.rs)。恰好 50 毫秒的样例能发现把下界写成 51 的错误。改成 40，或把最后一行改成统计任意工具的 `jsonl.count_by(.tool, 1)`，原有两组样例都会通过。在[原始日志](examples/usage.jsonl)上，正确规则命中 0 次，这两种改法分别命中 1 次和 2 次。宿主核对 `match_conditions()` 后会在打开日志前拒绝这两种提案。日志本身缺列时，宿主暂缓决定。
+运行 `cargo run --locked --example field_check`，看[计费复核示例](examples/field_check.rs)怎样处理改写。宿主预先编译两种核准写法，一种用 `count_value`，另一种先按工具筛选再用 `count_by`。只要有一种核准写法通过 `program.same_plan(rule)` 核对，宿主就打开日志，运行刚刚核对过的候选程序。日志缺列时暂缓决定。
+
+只有提案被拒绝时才需要修正提示。恰好 50 毫秒的样例能发现把下界写成 51 的错误。改成 40 或改为统计任意工具，两组样例都能通过，所以宿主还会查看具体条件。在[原始日志](examples/usage.jsonl)上，这两种改法分别命中 1 次和 2 次，正确规则命中 0 次。修正提示不能放行提案。
 
 ### 按可信脚本核对改写结果
 
@@ -2038,6 +2040,8 @@ jsonl.sum_by(.extension, .bytes, 3)'
 * 比较绑定参数后的操作，包含精确整数、键顺序、筛选、名额、声明的编码和等待方式。变量名、注释和编译成同一计划的长短写可以不同。两种写法即使在样例上结果相同，甚至计算上等价，编译后的计划也可能不同。
 * `--same-plan` 接受最多 4,096 字节的脚本文本。两边使用同一份字段声明。在 `check --scripts` 和 MCP 的 `mica_check` 中传入字符串 `same_plan`。`check --scripts` 中的每项只检查一段。
 * 加 [`--pin`](#运行宿主核准的程序) 并核对实际输出方式 `output_integers`。程序摘要仍绑定候选源码和参数。另行核对输入身份。Rust 的 `Program::require_same_plan` 还检查双方是否都固定了输出格式，以及固定的格式是否一致。
+
+Rust 宿主需要知道改写差异时用 `require_same_plan`。要试多种核准写法或自行给出提示时，用 `candidate.same_plan(&approved)` 得到相同判断。参数重绑后重新比较。输入改变时可以复用已核准的程序，输入身份需要重新核对。实际输出格式改变时要重新固定程序。恢复等待任务时，[核对答复依据的报告](#核对答复所依据的报告)。只看账号名单无法确认每笔金额的归属。
 
 #### 独立绑定可信参数
 

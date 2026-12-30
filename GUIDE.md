@@ -2016,7 +2016,9 @@ In Rust, `Program::compile_for(source, lookup)` checks each JSONL selector befor
 
 For example, the [review rule](examples/paid-check.mica) uses `.stage` as text on line 1. If line 3 reads `jsonl.at_least(.stage, 1)`, the host still gets a `FieldError` at line 3, argument 1, even though the script already used that field. Without a declaration, the compiler identifies `.stage` as the field used as both text and an integer.
 
-Run `cargo run --locked --example field_check` for a [host that checks a proposed rule](examples/field_check.rs). A sample at exactly 50 ms catches a cutoff of 51. Lowering the cutoff to 40 or counting any tool with `jsonl.count_by(.tool, 1)` passes both original samples. On the [original log](examples/usage.jsonl) the correct rule matches zero calls. Those changes match one and two calls respectively. The host checks `match_conditions()` and rejects both proposals before opening the log. A missing field in the log suspends the decision.
+Run `cargo run --locked --example field_check` to see how a [billing host](examples/field_check.rs) handles rewrites. The host compiles two approved plans once. One uses `count_value` and the other filters by tool before `count_by`. The host opens the log and runs the proposed program only if `program.same_plan(rule)` succeeds for one of these plans. A missing field stops the decision.
+
+Only a rejected proposal needs a repair hint. The 50 ms sample catches a cutoff of 51. Both samples pass at 40 or when counting any tool, so the host also inspects the conditions. On the [original log](examples/usage.jsonl), those edits match one and two calls respectively. The approved rule matches zero. No hint can authorize opening the log.
 
 ### Check a rewrite against a trusted script
 
@@ -2038,6 +2040,8 @@ This comparison runs before JSON encoding. A JavaScript host reading the default
 * The compiler compares bound operations, including exact integers, key order, filters, limits, declared encodings and waits. Names of local variables, comments and equivalent short forms can differ. Different plans can agree on all your examples. Even equivalent ways to compute a result may compile to different plans.
 * `--same-plan` takes source text up to 4,096 bytes. Both scripts use the same field declaration. For `check --scripts` and MCP `mica_check` use the string `same_plan`. Each `check --scripts` entry covers one stage.
 * Use [`--pin`](#run-the-exact-program-the-host-checked) and check the effective `output_integers`. The digest still binds the candidate source and its arguments. Verify input identity separately. Rust's `Program::require_same_plan` also compares the two output pins, including whether a format was pinned.
+
+In Rust, use `require_same_plan` to learn where a rewrite differs. Use `candidate.same_plan(&approved)` for the same decision when trying several approved plans or supplying your own hints. Compare again after rebinding a parameter. A new input can reuse a checked program, but needs its own input check. A different effective output format needs a new pin. When resuming, [verify the report used for the reply](#check-the-report-behind-a-reply). A matching list of accounts alone cannot tell you which amount belongs to each account.
 
 #### Bind trusted values independently
 

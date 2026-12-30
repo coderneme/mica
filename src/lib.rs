@@ -516,6 +516,16 @@ impl Program {
             .unwrap_or_else(|| self.local.output_integers(requested))
     }
 
+    /// Test the same conditions as [Self::require_same_plan] without building
+    /// a diagnostic. Use this when trying several independently approved plans
+    /// or when the host supplies its own repair hints. This does not compare
+    /// source digests or verify the input.
+    #[inline]
+    #[must_use]
+    pub fn same_plan(&self, approved: &Self) -> bool {
+        self.local == approved.local && self.pinned_output() == approved.pinned_output()
+    }
+
     /// Require the same bound plan and output pin as a trusted program.
     /// This compares the compiled operations, including their checks and
     /// integer conventions. It ignores source spelling and parameter names.
