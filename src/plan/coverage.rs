@@ -2,7 +2,7 @@
 //! script can use. Compare the bound predicates, never a sample of the input.
 use super::*;
 
-fn value<'a, T>(terms: &'a [Condition<T>], field: &str) -> Option<&'a T> {
+pub(super) fn value<'a, T>(terms: &'a [Condition<T>], field: &str) -> Option<&'a T> {
     // RowRequirement::add keeps each list in field order across bindings.
     let i = terms
         .binary_search_by(|c| c.field.as_str().cmp(field))

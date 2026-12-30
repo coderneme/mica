@@ -2204,6 +2204,29 @@ return report(run,groups)";
 #[test]
 fn comparison_roles_and_exact_bounds() -> Result<()> {
     use serde_json::{json, Value};
+    // Targets are kept in name order, while right operands can be
+    // shared or have their own independent condition.
+    let comparisons = "jsonl.above(.z,.floor)\njsonl.at_least(.a,.limit)\njsonl.equals(.m,.floor)";
+    let group = "jsonl.count_by(.team,all)";
+    let rule = format!("{comparisons}\njsonl.at_least(.floor,$min)\n{group}");
+    let template = Template::compile(&rule)?;
+    let row = br#"{"team":"build","z":4,"floor":2,"a":3,"limit":1,"m":2}"#.as_slice();
+    assert_eq!(template.bind(&["min=2"])?.matched(row)?, 1);
+    assert_eq!(template.bind(&["min=3"])?.matched(row)?, 0);
+    for name in ["z", "a", "m"] {
+        let duplicate = format!("{comparisons}\njsonl.above(.{name},0)\n{group}");
+        let err = Program::compile(&duplicate).err().unwrap();
+        assert_eq!(
+            err.to_string(),
+            format!("line 4: duplicate jsonl.above on .{name}")
+        );
+    }
+    for name in ["limit", "floor"] {
+        let mixed = format!("{comparisons}\njsonl.equals(.{name},\"open\")\n{group}");
+        let err = Program::compile(&mixed).err().unwrap();
+        assert!(err.to_string().contains("cannot be both text and integer"));
+    }
+
     let conditions = r#"jsonl.read("quote_wide")
 jsonl.require_row(.id == .expected, .n > 1)
 jsonl.equals(.id,.expected)

@@ -186,16 +186,35 @@ impl RowRequirement {
             && self.compare_int.is_empty()
     }
 
-    // An operand on the right can also have an independent filter on the
-    // left. Multiple filters targeting the same left operand are ambiguous.
+    // A condition on .a can use .b on the right without consuming
+    // .b as a target. Both uses still constrain its type.
     fn targets(&self, name: &str) -> bool {
-        self.at_least
-            .iter()
-            .chain(&self.above)
-            .chain(&self.equals_int)
-            .any(|c| c.field == name)
-            || self.equals.iter().any(|c| c.field == name)
-            || self.compare_int.iter().any(|c| c.field == name)
+        self.target_kind(name).is_some()
+    }
+
+    fn target_kind(&self, name: &str) -> Option<Kind> {
+        use coverage::value;
+        if value(&self.at_least, name).is_some()
+            || value(&self.above, name).is_some()
+            || value(&self.equals_int, name).is_some()
+            || self
+                .compare_int
+                .binary_search_by(|c| c.field.as_str().cmp(name))
+                .is_ok()
+        {
+            Some(Kind::Int)
+        } else {
+            value(&self.equals, name).map(|_| Kind::Text)
+        }
+    }
+
+    fn kind(&self, name: &str) -> Option<Kind> {
+        self.target_kind(name).or_else(|| {
+            self.compare_int
+                .iter()
+                .any(|c| c.other == name)
+                .then_some(Kind::Int)
+        })
     }
 
     fn add(&mut self, test: CountIf, op: &str, line: usize) -> Result<()> {
@@ -231,27 +250,6 @@ impl RowRequirement {
                 self.compare_int.insert(index, c);
                 Ok(())
             }
-        }
-    }
-
-    fn kind(&self, name: &str) -> Option<Kind> {
-        if self
-            .at_least
-            .iter()
-            .chain(&self.above)
-            .chain(&self.equals_int)
-            .any(|c| c.field == name)
-            || self
-                .compare_int
-                .iter()
-                .any(|c| c.field == name || c.other == name)
-        {
-            Some(Kind::Int)
-        } else {
-            self.equals
-                .iter()
-                .any(|c| c.field == name)
-                .then_some(Kind::Text)
         }
     }
 }
