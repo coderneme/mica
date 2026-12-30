@@ -1983,6 +1983,39 @@ fn column_filter_coverage_and_errors() -> Result<()> {
     assert!(!covers(tied, &gt));
     assert!(covers("jsonl.equals(.y,.z)\njsonl.above(.x,.z)", &gt));
     assert!(!covers("jsonl.at_least(.y,.z)\njsonl.above(.x,.z)", &ge));
+    // Each strict integer step adds one. Equality at the producer
+    // requires a single possible value, not merely a lower bound.
+    let at = |op: &str, n: i64| Program::compile(&format!("jsonl.{op}(.x,{n})\n{select}"));
+    let both = "jsonl.above(.x,.y)\njsonl.above(.y,.z)\njsonl.at_least(.z,100)";
+    assert!(covers(both, &at("at_least", 102)?));
+    assert!(covers(both, &at("above", 101)?));
+    assert!(!covers(both, &at("above", 102)?));
+    assert!(!covers(both, &at("equals", 102)?));
+    let bounded = Template::compile_preserving_matches(
+        &format!("{}\n{tail}", both.replace("100", "$n")),
+        &at("at_least", 102)?,
+        Numbers,
+    )?;
+    bounded.bind(&["n=100"])?;
+    assert!(bounded.bind(&["n=99"]).is_err());
+    assert!(bounded.bind(&["n=9223372036854775806"]).is_err());
+    bounded.bind(&["n=101"])?;
+    let fixed = "jsonl.equals(.x,.y)\njsonl.equals(.y,.z)\njsonl.equals(.z,102)";
+    assert!(covers(fixed, &at("equals", 102)?));
+    assert!(!covers(
+        &fixed.replace("equals(.y", "at_least(.y"),
+        &at("equals", 102)?
+    ));
+    assert!(covers("jsonl.above(.x,.y)", &at("above", i64::MIN)?));
+    assert!(covers(
+        &both.replace("100", &(i64::MAX - 2).to_string()),
+        &at("equals", i64::MAX)?
+    ));
+    let ties = "jsonl.at_least(.x,.y)\njsonl.at_least(.y,.x)";
+    assert!(!covers(ties, &at("at_least", 0)?));
+    let required = format!("jsonl.require_row(.x >= .y,.y >= 101)\n{both}");
+    assert!(!covers(&required, &at("at_least", 102)?));
+    assert!(covers(&required, &at("at_least", 101)?));
     let eq = sender("equals")?;
     let cycle = format!("{tied}\njsonl.at_least(.y,.x)");
     assert!(covers(&cycle, &eq));

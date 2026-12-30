@@ -46,6 +46,32 @@ impl RowRequirement {
         }
     }
 
+    // Each field is on the left at most once per predicate. Follow
+    // that chain to its bound, counting strict integer steps. A cycle
+    // of ties has no constant and needs at most one pass per edge.
+    fn implies_value<'a>(&'a self, mut field: &'a str, op: ColumnOp, value: i64) -> bool {
+        let mut gap = 0;
+        let mut equal = true;
+        for _ in &self.compare_int {
+            let Ok(i) = self
+                .compare_int
+                .binary_search_by(|c| c.field.as_str().cmp(field))
+            else {
+                break;
+            };
+            let step = &self.compare_int[i];
+            gap += i64::from(step.op == ColumnOp::Above);
+            equal &= step.op == ColumnOp::Equals;
+            field = &step.other;
+        }
+        // A bound that cannot be represented is never evidence for approval.
+        let Some(low) = self.floor(field).checked_add(gap) else {
+            return false;
+        };
+        op.matches(low, value)
+            && (op != ColumnOp::Equals || low == i64::MAX || (equal && self.ceiling(field) == low))
+    }
+
     fn implies_pair(&self, need: &ColumnTest) -> bool {
         // Traverse only comparisons on this row. A strict path proves
         // both > and >=. Revisit a field if we only knew >= before.
@@ -97,24 +123,22 @@ impl RowRequirement {
             );
         }
         for c in &self.equals_int {
-            // In a signed 64-bit column, >= MAX permits exactly one value.
             ensure!(
-                value(&downstream.equals_int, &c.field) == Some(&c.value)
-                    || (c.value == i64::MAX && downstream.floor(&c.field) == i64::MAX),
+                downstream.implies_value(&c.field, ColumnOp::Equals, c.value),
                 "upstream jsonl.equals on .{} may discard {needed}",
                 c.field
             );
         }
         for c in &self.at_least {
             ensure!(
-                downstream.floor(&c.field) >= c.value,
+                downstream.implies_value(&c.field, ColumnOp::AtLeast, c.value),
                 "upstream jsonl.at_least on .{} may discard {needed}",
                 c.field
             );
         }
         for c in &self.above {
             ensure!(
-                downstream.floor(&c.field) > c.value,
+                downstream.implies_value(&c.field, ColumnOp::Above, c.value),
                 "upstream jsonl.above on .{} may discard {needed}",
                 c.field
             );
