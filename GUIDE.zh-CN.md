@@ -1567,7 +1567,7 @@ return report(run, sizes, reply, "quote_wide")
 * **同步报告**　完整写法用 `return report(run, sizes, "quote_wide")`。短写法在汇总和组筛选之后，最后加一行 `jsonl.report("quote_wide")`。
 * **转发明细**　用 `jsonl.select(.id: int, .tool: text, "quote_wide", "counted")`。不需要末尾计数时可省略 `"counted"`。接收方单独声明 `jsonl.read("quote_wide", "counted")`。[检查交接](#检查两段脚本之间的交接)时会从选列推导格式。输出声明不改变输入要求。
 * **核准规则**　格式只能写成字面量。`check --pin` 和开启 `pin` 的 `mica_check` 返回的 `plan.output_integers` 标明脚本要求，外层 `output_integers` 是本次生效的格式。声明后两项均为 `"quote_wide"`。重复添加命令行选项不会改变程序摘要。删掉声明会改变摘要。Rust 的 `ReportSpec` 和 `SelectionSpec` 新增 `output_integers`，用结构体字面量时须填写该字段。用 `program.output_integers(requested)` 查询生效格式。
-* **读输入前**　绑定报告参数时，Mica 会按条件编码后的字节数检查上限，计入重复使用的参数、JSON 转义和脚本要求的引号。仅条件就超过 8 KiB 时，绑定失败。加上元数据和排名后，完整摘要仍须符合上限。
+* **读输入前**　无参数的报告在编译时检查一次，有参数的报告在每次绑定后检查。条件的编码大小计入字段说明、重复值、JSON 转义和脚本要求的引号。例如，紧凑的标识列清单会展开为每列的名称和类型。仅条件就超过 8 KiB 时，检查失败。加上元数据和排名后的完整摘要仍须符合上限。选列直接输出行，不生成报告摘要。
 * **保存与回读**　完整摘要中的 `"output_integers":"quote_wide"` 和引号都计入 8 KiB。未声明的脚本仍按普通数字保存。混合读取新旧任务时，给读取命令加 `--quote-wide-ints`，或逐份核对声明再使用。已经被宿主舍入的数据无法恢复。
 
 ### 在 JavaScript 中查找组合键

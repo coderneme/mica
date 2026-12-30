@@ -2175,6 +2175,39 @@ impl Columns {
         Ok(())
     }
 
+    // For a single count or sum with at most four conditions, only
+    // those values and an optional named key can contain arbitrary text.
+    // Allow worst-case JSON escapes and another 2 KiB for at most ten
+    // 40-byte identifiers, numeric bounds, field names and punctuation.
+    fn check_criteria(&self, integers: JsonIntegers) -> Result<()> {
+        const { assert!(5 * TEXT_LIMIT * 6 + 2048 <= MAX_SUMMARY) }
+        if self.filters.required.is_none()
+            && self.comparison.is_none()
+            && self.per_group.is_empty()
+            && matches!(
+                self.aggregate,
+                Aggregate::Count {
+                    count_by: GroupColumns::Single(_),
+                    ..
+                } | Aggregate::Sum {
+                    sum_by: GroupColumns::Single(_),
+                    ..
+                }
+            )
+            && self.filters.row.0.as_ref().is_none_or(|row| {
+                row.equals.len()
+                    + row.at_least.len()
+                    + row.above.len()
+                    + row.equals_int.len()
+                    + row.compare_int.len()
+                    <= 4
+            })
+        {
+            return Ok(());
+        }
+        crate::stream::check_bound_criteria(self, integers)
+    }
+
     pub(super) fn named_key(&self) -> Option<(&str, &str)> {
         let wanted = self.aggregate.single_filter()?.only_key.as_deref()?;
         let GroupColumns::Single(column) = self.aggregate.fields().0 else {

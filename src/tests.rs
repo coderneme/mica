@@ -588,6 +588,51 @@ fn bound_criteria_must_fit_the_report() -> Result<()> {
     Template::compile(&build)?.bind(&[&too_long, &tail, wide])?;
     quoted.bind(&[&too_long, &tail, safe])?;
     assert!(quoted.bind(&[&too_long, &tail, wide]).is_err());
+
+    // A compact identity list expands into one object per column. A
+    // literal limit and the same bound limit must agree before input.
+    let fields = (0..275)
+        .map(|i| format!(".d{i}:int"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let identity = format!("jsonl.require_unique({fields})");
+    let layout = (0..275)
+        .map(|i| serde_json::json!({"field":format!("d{i}"),"kind":"int"}))
+        .collect::<Vec<_>>();
+    let report =
+        |key: &str, limit: &str| format!("{identity}\njsonl.sum_by(.{key},.amount,{limit})");
+    for (key, size) in [("reg", MAX_SUMMARY), ("area", MAX_SUMMARY + 1)] {
+        let expected = serde_json::json!({"sum_by":key,"value":"amount","require_unique":layout});
+        assert_eq!(serde_json::to_vec(&expected)?.len(), size);
+        let fixed = report(key, "1");
+        let parameterized = Template::compile(&report(key, "$top"))?;
+        let one = Program::compile(&fixed);
+        let bound = parameterized.bind(&["top=1"]);
+        if size == MAX_SUMMARY {
+            one?;
+            bound?;
+        } else {
+            for error in [one.err().unwrap(), bound.err().unwrap()] {
+                assert_eq!(
+                    error.to_string(),
+                    "bound criteria alone exceed the 8 KiB summary limit"
+                );
+            }
+            let waiting = format!("{fixed}\nawait llm.analyze()");
+            assert!(
+                RequestPlan::compile_with_digest(&waiting, &[], JsonIntegers::Numbers).is_err()
+            );
+            let checks = serde_json::json!([
+                {"id":"ready","script":"jsonl.count_by(.region,1)"},
+                {"id":"oversize","script":waiting}
+            ]);
+            let err = check_scripts(checks.to_string().as_bytes(), JsonIntegers::Numbers, true)
+                .unwrap_err();
+            assert!(format!("{err:#}").contains("script oversize: bound criteria alone"));
+        }
+    }
+    // A selection checks the same fields but never emits report criteria.
+    Program::compile(&format!("{identity}\njsonl.select(.area:text)"))?;
     Ok(())
 }
 

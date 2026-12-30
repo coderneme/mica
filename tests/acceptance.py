@@ -6014,6 +6014,19 @@ jsonl.require_group_keys(.decreases,$down)"""
         self.assertIn("job not found", self.cli("show", "wide", code=1)["error"])
         self.assertEqual(client.tool("check", script=rule, args=values, pin=True), plain)
 
+        # Require one fully stocked row for each site. The field descriptions
+        # alone exceed the summary budget, even without any parameters.
+        sites = [f"jsonl.require_row(.s=={i},.a>=.A,.b>=.B,.c>=.C,.d>=.D,.e>=.E,.f>=.F)"
+                 for i in range(27)]
+        stock = "\n".join([*sites, "jsonl.count_by(.team,1)", "await llm.analyze()"])
+        self.assertLess(len(stock.encode()), 4096)
+        with self.assertRaisesRegex(ValueError, reason):
+            client.tool("check", script=stock, pin=True)
+        with self.assertRaisesRegex(ValueError, reason):
+            client.tool("submit", id="stock", input="files.jsonl", script=stock)
+        with self.assertRaisesRegex(ValueError, "job not found"):
+            client.tool("show", id="stock")
+
         # The input ceiling and the filtered minimum rule out every overrun.
         # Keep the denominator when the host has not required a positive hit.
         base = """jsonl.require_range(.ms,0,100)

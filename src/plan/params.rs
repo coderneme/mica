@@ -483,7 +483,7 @@ impl Parameters {
             // Each use of a parameter appears in the summary, including
             // repeated text and JSON escaping. Reject impossible reports
             // before opening input. The complete report is checked again.
-            crate::stream::check_bound_criteria(cols, *output_integers)?;
+            cols.check_criteria(*output_integers)?;
         }
         if let Some(upstream) = &self.upstream {
             local.check_matches(&upstream.0, &upstream.1)?;
@@ -918,6 +918,12 @@ impl Prepared {
                     cols.check_prior()?;
                 }
                 *output_integers = JsonIntegers::QuoteWide;
+            }
+            // A literal report is already bound. A consumer that
+            // incorporates a producer's metric takes a report parameter
+            // and is checked with that metric after binding instead.
+            if params.uses.is_empty() {
+                cols.check_criteria(*output_integers)?;
             }
         }
         Ok(Self { local, params })
