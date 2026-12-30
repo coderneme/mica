@@ -537,57 +537,38 @@ fn bound_criteria_must_fit_the_report() -> Result<()> {
         11
     );
 
-    // Ten repeated values leave 173 encoded bytes for the last field.
+    // An empty counted stream really can produce an empty ranking. Leave
+    // exactly enough room for all the required fields, then add one byte.
     let source = source.replace(".tag10, $label", ".tag10, $tail");
-    let rule = Template::compile(&source)?;
-    let mut tail = format!("tail={}abcde", "\u{1}".repeat(28));
-    let exact = rule.bind(&[&too_long, &tail])?;
-    let equals: Vec<_> = exact
-        .match_conditions()
-        .unwrap()
-        .equals
-        .into_iter()
-        .map(|(field, value)| serde_json::json!({"field": field, "value": value}))
-        .collect();
-    let criteria = serde_json::json!({"count_by": "tool", "equals": equals});
-    assert_eq!(serde_json::to_vec(&criteria)?.len(), MAX_SUMMARY);
-    tail.push('f');
-    let error = rule.bind(&[&too_long, &tail]).err().unwrap();
-    assert_eq!(
-        error.to_string(),
-        "bound criteria alone exceed the 8 KiB summary limit"
-    );
-    // The same digits fit as a number. A required pair of quotes must
-    // count even before the input is opened or a program is approved.
-    let build = format!("jsonl.at_least(.build, $id)\n{source}");
-    let quoted = Template::compile(&format!("{build}\njsonl.report(\"quote_wide\")"))?;
+    let build = format!("jsonl.read(\"counted\")\njsonl.at_least(.build, $id)\n{source}");
     let safe = "id=9007199254740991";
     let wide = "id=9007199254740993";
-    let mut tail = format!("tail={}abc", "\u{1}".repeat(19));
-    let fits = quoted.bind(&[&too_long, &tail, wide])?;
-    let fields = fits.match_conditions().unwrap();
-    let equals: Vec<_> = fields
-        .equals
-        .into_iter()
-        .map(|(field, value)| serde_json::json!({"field": field, "value": value}))
-        .collect();
-    let criteria = serde_json::json!({
-        "count_by":"tool", "equals":equals, "at_least":{"field":"build","value":"9007199254740993"}
-    });
-    assert_eq!(serde_json::to_vec(&criteria)?.len(), MAX_SUMMARY);
-    tail.push('d');
-    assert_eq!(
-        quoted
-            .bind(&[&too_long, &tail, wide])
-            .err()
-            .unwrap()
-            .to_string(),
-        "bound criteria alone exceed the 8 KiB summary limit"
-    );
-    tail.push('e');
-    Template::compile(&build)?.bind(&[&too_long, &tail, wide])?;
-    quoted.bind(&[&too_long, &tail, safe])?;
-    assert!(quoted.bind(&[&too_long, &tail, wide]).is_err());
+    let minimum = "bound criteria and minimum report fields exceed the 8 KiB summary limit";
+    let empty = br#"["rows",0]"#.as_slice();
+    for (suffix, room) in [("", 40), ("\njsonl.report(\"quote_wide\")", 7)] {
+        let rule = Template::compile(&format!("{build}{suffix}"))?;
+        let mut tail = format!("tail={}{}", "\u{1}".repeat(room / 6), "a".repeat(room % 6));
+        let exact = rule.bind(&[&too_long, &tail, wide])?;
+        let bytes = exact.run(empty)?;
+        assert_eq!(bytes.len(), MAX_SUMMARY + 1); // trailing newline
+        let report: serde_json::Value = serde_json::from_slice(&bytes)?;
+        assert_eq!(report["top"], serde_json::json!([]));
+        assert_eq!(report["input_bytes"], 10);
+        assert_eq!(report.get("output_integers").is_some(), !suffix.is_empty());
+
+        // Larger counters at run time still have to fit.
+        let padded = format!("{}[\"rows\",0]", " ".repeat(90));
+        assert!(exact.run(padded.as_bytes()).is_err());
+        tail.push('x');
+        let err = rule.bind(&[&too_long, &tail, wide]).err().unwrap();
+        assert_eq!(err.to_string(), minimum);
+        if !suffix.is_empty() {
+            // A safe integer of the same width needs no quotes.
+            rule.bind(&[&too_long, &tail, safe])?.run(empty)?;
+        }
+        tail.pop();
+        assert_eq!(rule.bind(&[&too_long, &tail, wide])?.run(empty)?, bytes);
+    }
 
     // A compact identity list expands into one object per column. A
     // literal limit and the same bound limit must agree before input.
@@ -608,28 +589,23 @@ fn bound_criteria_must_fit_the_report() -> Result<()> {
         let parameterized = Template::compile(&report(key, "$top"))?;
         let one = Program::compile(&fixed);
         let bound = parameterized.bind(&["top=1"]);
-        if size == MAX_SUMMARY {
-            one?;
-            bound?;
+        let reason = if size == MAX_SUMMARY {
+            minimum
         } else {
-            for error in [one.err().unwrap(), bound.err().unwrap()] {
-                assert_eq!(
-                    error.to_string(),
-                    "bound criteria alone exceed the 8 KiB summary limit"
-                );
-            }
-            let waiting = format!("{fixed}\nawait llm.analyze()");
-            assert!(
-                RequestPlan::compile_with_digest(&waiting, &[], JsonIntegers::Numbers).is_err()
-            );
-            let checks = serde_json::json!([
-                {"id":"ready","script":"jsonl.count_by(.region,1)"},
-                {"id":"oversize","script":waiting}
-            ]);
-            let err = check_scripts(checks.to_string().as_bytes(), JsonIntegers::Numbers, true)
-                .unwrap_err();
-            assert!(format!("{err:#}").contains("script oversize: bound criteria alone"));
+            "bound criteria alone exceed the 8 KiB summary limit"
+        };
+        for error in [one.err().unwrap(), bound.err().unwrap()] {
+            assert_eq!(error.to_string(), reason);
         }
+        let waiting = format!("{fixed}\nawait llm.analyze()");
+        assert!(RequestPlan::compile_with_digest(&waiting, &[], JsonIntegers::Numbers).is_err());
+        let checks = serde_json::json!([
+            {"id":"ready","script":"jsonl.count_by(.region,1)"},
+            {"id":"oversize","script":waiting}
+        ]);
+        let err =
+            check_scripts(checks.to_string().as_bytes(), JsonIntegers::Numbers, true).unwrap_err();
+        assert!(format!("{err:#}").contains(&format!("script oversize: {reason}")));
     }
     // A selection checks the same fields but never emits report criteria.
     Program::compile(&format!("{identity}\njsonl.select(.area:text)"))?;
@@ -1057,6 +1033,53 @@ fn scripts_reuse_only_the_checked_template() -> Result<()> {
     jobs[1]["args"] = json!(["name=one"]);
     let err = run_scripts(jobs.to_string().as_bytes(), None, QuoteWide).unwrap_err();
     assert!(format!("{err:#}").contains("script a: program SHA-256 mismatch"));
+
+    // A repeated literal may reuse a verified ID. Each item still needs
+    // its own approval and input, even when the two plans are identical.
+    let source = "jsonl.count_by(.tool,1)";
+    let (_, id) = Program::compile_with_digest(source, &[], Numbers)?;
+    let mut jobs = json!([
+        {"id":"a","script":source,"program_sha256":id,"jsonl":r#"{"tool":"a"}"#},
+        {"id":"b","script":source,"program_sha256":id.to_uppercase(),"jsonl":r#"{"tool":"b"}"#}
+    ]);
+    let result = |items: &Value| run_scripts(items.to_string().as_bytes(), None, Numbers);
+    let output: Value = serde_json::from_slice(&result(&jobs)?)?;
+    assert_eq!(output["scripts_compiled"], 1);
+    assert_eq!(output["items"][1]["summary"]["top"][0]["key"], "b");
+    let approved = jobs[1].clone();
+    jobs[1]["program_sha256"] = json!("0".repeat(64));
+    let err = result(&jobs).unwrap_err();
+    assert!(format!("{err:#}").contains("script b: program SHA-256 mismatch"));
+    let mut input_changed = approved.clone();
+    input_changed["id"] = json!("c");
+    input_changed["input_sha256"] = json!(InputSha256::of(b""));
+    let mut again = approved;
+    again["id"] = json!("d");
+    let frames = format!("{}\n{}\n{input_changed}\n{again}\n", jobs[0], jobs[1]);
+    let mut replies = vec![];
+    assert_eq!(
+        cli::session(
+            frames.as_bytes(),
+            &mut replies,
+            None,
+            cli::SessionOptions::default(),
+            || Ok(())
+        )?,
+        2
+    );
+    let replies = std::str::from_utf8(&replies)?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<serde_json::Result<Vec<Value>>>()?;
+    assert_eq!(replies[0]["summary"]["top"][0]["key"], "a");
+    assert_eq!(replies[1]["error"], "program SHA-256 mismatch");
+    assert_eq!(replies[2]["error"], "input SHA-256 mismatch");
+    assert_eq!(replies[3]["summary"]["top"][0]["key"], "b");
+
+    jobs[1]["program_sha256"] = json!(id);
+    jobs[1]["script"] = json!(format!("{source}\n"));
+    let err = result(&jobs).unwrap_err();
+    assert!(format!("{err:#}").contains("script b: program SHA-256 mismatch"));
     Ok(())
 }
 

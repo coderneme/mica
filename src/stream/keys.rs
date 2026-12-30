@@ -23,8 +23,12 @@ struct GroupKey {
 }
 
 impl GroupKey {
+    fn range(&self) -> std::ops::Range<usize> {
+        self.start as usize..self.end as usize
+    }
+
     fn value<'a>(&self, text: &'a str) -> &'a str {
-        &text[self.start as usize..self.end as usize]
+        &text[self.range()]
     }
 }
 
@@ -37,7 +41,9 @@ impl GroupKeys {
         let next = self.table.len();
         let entry = self.table.entry(
             self.hash.hash_one(key),
-            |k| k.value(&self.text) == key,
+            // Compare complete bytes on a hit. Only rehashing and
+            // iteration need to recover the stored UTF-8 string.
+            |k| &self.text.as_bytes()[k.range()] == key.as_bytes(),
             |k| self.hash.hash_one(k.value(&self.text)),
         );
         match entry {

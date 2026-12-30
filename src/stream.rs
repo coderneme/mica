@@ -371,8 +371,10 @@ impl Write for SummaryBytes<'_> {
     }
 }
 
-// At binding time count just the criteria, including any quotes the script
-// requires. The full report also counts metadata and the actual rankings.
+// Columns is a nonempty object flattened into Summary. Its braces become
+// the report's braces. Even an empty ranking needs the following fields,
+// with a comma separating them from the criteria. Count only the encoding
+// required by the script, never an optional display preference.
 pub(crate) fn check_bound_criteria(
     cols: &crate::plan::Columns,
     integers: JsonIntegers,
@@ -386,8 +388,19 @@ pub(crate) fn check_bound_criteria(
     match cols.serialize(&mut encoder) {
         // This counter's only I/O error is exhausting its byte budget.
         Err(e) if e.is_io() => anyhow::bail!("bound criteria alone exceed the 8 KiB summary limit"),
-        result => result.map_err(Into::into),
+        result => result?,
     }
+    const FIELDS: usize = br#""rows":0,"matched":0,"groups":0,"top":[],"input_bytes":0,"#.len();
+    const MARKER: usize = br#""output_integers":"quote_wide","#.len();
+    // A counted input ends with at least ten bytes (["rows",0]).
+    let minimum = FIELDS
+        + usize::from(cols.filters.input_counted)
+        + if integers.is_numbers() { 0 } else { MARKER };
+    ensure!(
+        encoder.into_inner().remaining >= minimum,
+        "bound criteria and minimum report fields exceed the 8 KiB summary limit"
+    );
+    Ok(())
 }
 
 impl<T: Serialize, Q: Serialize> Summary<T, Q> {

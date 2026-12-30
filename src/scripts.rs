@@ -57,40 +57,60 @@ fn read(input: impl Read, expected: Option<&InputSha256>) -> Result<Vec<plan::Na
 
 // A declaration is part of the input contract even when it has no effect on
 // the serialized plan. Never reuse an untyped check for a typed submission.
-type Templates<'a> = HashMap<(&'a str, Option<&'a str>), plan::SharedTemplate>;
+type Templates<'a> = HashMap<(&'a str, Option<&'a str>), Compiled>;
+
+// An array or session keys each entry by the exact source and field
+// declaration. A literal script has just one binding. Remember a verified
+// program ID for that binding only, never an input or a result.
+struct Compiled {
+    template: plan::SharedTemplate,
+    verified: Option<(JsonIntegers, Box<str>)>,
+}
+
+impl Compiled {
+    fn new(script: &str, fields: Option<&str>) -> Result<Self> {
+        Ok(Self {
+            template: plan::prepare(script, fields)?.shared(),
+            verified: None,
+        })
+    }
+}
 
 impl Script {
     fn template<'a, 'c>(
         &'a self,
         script: &'a str,
         cache: &'c mut Templates<'a>,
-    ) -> Result<&'c plan::SharedTemplate> {
+    ) -> Result<&'c mut Compiled> {
         let key = (script, self.fields.as_deref());
         Ok(match cache.entry(key) {
             Entry::Occupied(e) => e.into_mut(),
-            Entry::Vacant(e) => e.insert(plan::prepare(key.0, key.1)?.shared()),
+            Entry::Vacant(e) => e.insert(Compiled::new(key.0, key.1)?),
         })
-    }
-
-    fn bind(
-        &self,
-        template: &plan::SharedTemplate,
-    ) -> Result<(Rc<plan::Local>, plan::Arguments<'_>)> {
-        let args = plan::arguments(&self.args)?;
-        Ok((template.bind(&args)?, args))
     }
 
     fn checked(
         &self,
-        template: &plan::SharedTemplate,
+        compiled: &mut Compiled,
         integers: JsonIntegers,
         allow_select: bool,
     ) -> Result<(&[u8], Rc<plan::Local>)> {
         ensure!(self.same_plan.is_none(), "same_plan is for check only");
         ensure!(self.same_args.is_none(), "same_args is for check only");
-        let (local, args) = self.bind(template)?;
+        let args = plan::arguments(&self.args)?;
+        let local = compiled.template.bind(&args)?;
         if let Some(hash) = &self.program_sha256 {
-            local.verify_program(&self.script, &args, integers, hash)?;
+            let same = args.is_empty()
+                && compiled
+                    .verified
+                    .as_ref()
+                    .is_some_and(|(mode, id)| *mode == integers && id.eq_ignore_ascii_case(hash));
+            if !same {
+                local.verify_program(&self.script, &args, integers, hash)?;
+                if args.is_empty() {
+                    compiled.verified = Some((integers, hash.as_str().into()));
+                }
+            }
         }
         match &*local {
             plan::Local::Report(plan) => ensure!(!plan.wait, "--scripts cannot wait for a reply"),
@@ -156,12 +176,12 @@ pub fn check_scripts(input: impl Read, integers: JsonIntegers, pin: bool) -> Res
                 .with_context(|| format!("script {}: invalid same_plan script", job.id))?;
         let local = job
             .template(&job.script, &mut templates)
-            .and_then(|template| template.bind(&args))
+            .and_then(|compiled| compiled.template.bind(&args))
             .with_context(|| format!("script {}", job.id))?;
         if let Some(source) = &job.same_plan {
             let approved = job
                 .template(source, &mut templates)
-                .and_then(|t| t.bind(&trusted))
+                .and_then(|t| t.template.bind(&trusted))
                 .with_context(|| format!("script {}: invalid same_plan script", job.id))?;
             local
                 .require_same_plan(&approved)
@@ -169,10 +189,14 @@ pub fn check_scripts(input: impl Read, integers: JsonIntegers, pin: bool) -> Res
         }
         let output = local.output_integers(integers);
         // Match the object key order of a standalone CLI check.
-        let plan = output.encode(&plan::ordered_plan(&*local)?)?;
+        let ordered = plan::ordered_plan(&*local)?;
+        let plan = match output {
+            JsonIntegers::Numbers => serde_json::value::to_raw_value(&ordered)?,
+            JsonIntegers::QuoteWide => RawValue::from_string(output.encode(&ordered)?)?,
+        };
         items.push(Checked {
             id: &job.id,
-            plan: RawValue::from_string(plan)?,
+            plan,
             output_integers: pin.then_some(output),
             program_sha256: pin
                 .then(|| local.program_sha256(&job.script, &args, integers))
@@ -389,12 +413,12 @@ fn append_report(
     Ok(summary)
 }
 
-// A session retains one unbound template and the IDs used so far. A frame
+// A session keeps the last compiled entry and the IDs used so far. A frame
 // never supplies a default argument, input or approval to the next frame.
 struct Last {
     script: String,
     fields: Option<String>,
-    template: plan::SharedTemplate,
+    compiled: Compiled,
 }
 
 impl Last {
@@ -406,12 +430,12 @@ impl Last {
         let cached = match last {
             Some(prev) if prev.script == job.script && prev.fields == job.fields => prev,
             _ => last.insert(Self {
-                template: plan::prepare(&job.script, job.fields.as_deref())?.shared(),
+                compiled: Compiled::new(&job.script, job.fields.as_deref())?,
                 script: job.script.clone(),
                 fields: job.fields.clone(),
             }),
         };
-        job.checked(&cached.template, options.integers, options.allow_select)
+        job.checked(&mut cached.compiled, options.integers, options.allow_select)
     }
 }
 

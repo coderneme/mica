@@ -5992,30 +5992,34 @@ jsonl.require_group_keys(.decreases,$down)"""
             request = call("submit", id="sizes", input="files.jsonl", script=source)
             self.assertEqual(client.rpc("tools/call", request), dict(
                 isError=True, content=[dict(type="text", text=message)]))
-        # Quoting a supplier's threshold pushes the criteria alone over
-        # 8 KiB. A later scan cannot rescue this approval, even with no hits.
+        # The same empty report with a quoted wide threshold just fits.
+        # One extra byte leaves no room for the required report fields.
         filters = [f"jsonl.equals(.tag{i},$label)" for i in range(10)]
-        rule = "\n".join([*filters, "jsonl.equals(.tag10,$tail)",
+        rule = "\n".join(['jsonl.read("counted")', *filters, "jsonl.equals(.tag10,$tail)",
                           "jsonl.sum_by(.supplier,.cents,1)", "jsonl.at_least(.sum,$id)"])
         quoted = rule + '\njsonl.report("quote_wide")'
-        values = ["label=" + "\x01"*128, "tail=" + "\x01"*21, "id=9007199254740993"]
+        values = ["label=" + "\x01"*128, "tail=" + "\x01"*2 + "ab", "id=9007199254740993"]
         opts = [part for value in values for part in ("--arg", value)]
-        plain = self.cli("check", "--pin", "-e", rule, *opts)
-        fields = dict(plain["plan"])
-        for name in ("limit", "wait"):
-            del fields[name]
-        self.assertEqual(len(json.dumps(fields, separators=(",", ":")).encode()), 8192)
-        reason = "bound criteria alone exceed the 8 KiB summary limit"
+        exact = self.cli("check", "--pin", "-e", quoted, *opts)
+        self.assertEqual(client.tool("check", script=quoted, args=values, pin=True), exact)
+        output = sp.check_output([*self.args, "run", "-e", quoted, *opts], input=b'["rows",0]')
+        self.assertEqual(len(output), 8193)  # includes newline
+        self.assertEqual(json.loads(output)["top"], [])
+        values[1] += "c"
+        opts = [part for value in values for part in ("--arg", value)]
+        reason = "bound criteria and minimum report fields exceed the 8 KiB summary limit"
         self.assertEqual(self.cli("check", "--pin", "-e", quoted, *opts, code=1)["error"], reason)
         with self.assertRaisesRegex(ValueError, reason):
             client.tool("check", script=quoted, args=values, pin=True)
         with self.assertRaisesRegex(ValueError, reason):
             client.tool("submit", id="wide", input="files.jsonl", script=quoted, args=values)
         self.assertIn("job not found", self.cli("show", "wide", code=1)["error"])
+        plain = self.cli("check", "--pin", "-e", rule, *opts)
         self.assertEqual(client.tool("check", script=rule, args=values, pin=True), plain)
 
         # Require one fully stocked row for each site. The field descriptions
         # alone exceed the summary budget, even without any parameters.
+        reason = "bound criteria alone exceed the 8 KiB summary limit"
         sites = [f"jsonl.require_row(.s=={i},.a>=.A,.b>=.B,.c>=.C,.d>=.D,.e>=.E,.f>=.F)"
                  for i in range(27)]
         stock = "\n".join([*sites, "jsonl.count_by(.team,1)", "await llm.analyze()"])
