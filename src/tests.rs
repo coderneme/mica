@@ -1766,6 +1766,20 @@ fn pair_checks_keep_all_observations() -> Result<()> {
         );
         assert!(template.bind(&["min=1"]).is_err());
     }
+    // Indirect ceilings can force zero hits. The numerator must not
+    // exclude rows that still contribute to a sum or denominator.
+    let ranges = "jsonl.require_range(.ms,0,.budget)\njsonl.require_range(.budget,0,$limit)\njsonl.require_range(.cap,5,8)";
+    for (measure, bound) in [
+        ("indicator(.ms > .cap),.mean,all", ".sum"),
+        (".ms,.sum,all,count_if(.ms > .cap)", ".count"),
+    ] {
+        let rule = format!("{ranges}\njsonl.group_by(.k,{measure})");
+        let t = Template::compile(&rule)?;
+        assert_eq!(t.bind(&["limit=5"])?.counts(row)?.matched, 1);
+        let positive = Template::compile(&format!("{rule}\njsonl.above({bound},0)"))?;
+        assert!(positive.bind(&["limit=5"]).is_err());
+        positive.bind(&["limit=6"])?;
+    }
     // The strict edge can belong to the filter, not the measure.
     let source = "jsonl.above(.ms,.budget)\njsonl.at_least(.budget,.min)\njsonl.group_by(.k,indicator(.min == .ms),.mean,all)";
     Program::compile(source)?;
@@ -1874,6 +1888,48 @@ fn column_filter_coverage_and_errors() -> Result<()> {
         }
     }
     assert_eq!(accepted, 8);
+
+    // A strict step costs a whole integer even when the path never
+    // returns to its start. Check against actual triples, including ties.
+    for (a, ab) in ops {
+        for (b, bc) in ops {
+            let rule = format!(
+                "jsonl.require_range(.x,0,$cap)\njsonl.require_range(.z,1,3)\njsonl.{a}(.x,.y)\njsonl.{b}(.y,.z)\n{tail}"
+            );
+            let t = Template::compile(&rule)?;
+            for cap in [3, 0, 1, 2] {
+                let possible =
+                    (0..=cap).any(|x| (0..=3).any(|y| (1..=3).any(|z| ab(x, y) && bc(y, z))));
+                assert_eq!(
+                    t.bind(&[&format!("cap={cap}")]).is_ok(),
+                    possible,
+                    "{rule}, cap={cap}"
+                );
+                assert_eq!(
+                    Program::compile(&rule.replace("$cap", &cap.to_string())).is_ok(),
+                    possible
+                );
+            }
+        }
+    }
+    let edge = format!(
+        "jsonl.at_least(.y,{})\njsonl.above(.x,.y)\n{tail}",
+        i64::MAX
+    );
+    let message = Program::compile(&edge).err().unwrap().to_string();
+    assert!(message.contains("9223372036854775808"), "{message}");
+    Program::compile(&edge.replace("above", "at_least"))?;
+    let pay = format!("jsonl.require_row(.k == \"a\", .paid > 100)\njsonl.require_range(.paid,0,.invoice)\njsonl.require_range(.invoice,0,100)\n{select}");
+    let message = Template::compile(&pay).err().unwrap().to_string();
+    assert!(
+        message.contains("line 1, argument 2: jsonl.require_row #1"),
+        "{message}"
+    );
+    assert!(message.contains(".invoice >= .paid"), "{message}");
+    let two = "jsonl.require_row(.x == 0)\njsonl.require_range(.x,0,1)\njsonl.require_row(.x == 1)\njsonl.equals(.x,0)";
+    let p = Program::compile(&format!("{two}\n{tail}"))?;
+    let data = b"{\"k\":\"a\",\"x\":0}\n{\"k\":\"b\",\"x\":1}\n";
+    assert_eq!(p.counts(&data[..])?.matched, 1);
 
     let ranges =
         "jsonl.require_range(.paid,0,.invoiced)\njsonl.require_range(.invoiced,0,.approved)";
@@ -3236,6 +3292,19 @@ jsonl.at_least(.ms,.budget)
 jsonl.equals(.cycle,"now")
 jsonl.equals(.stage,"test")
 jsonl.group_by(.pool,.ms,changes(.count,same_metric(.cycle == "old"),"union"),all)"#;
+    // Both raw periods exist. The shared filter allows only old rows.
+    let union = r#"jsonl.require_pairs(.id:int,"before_filter")
+jsonl.require_range(.ms,0,2)
+jsonl.equals(.cycle,2)
+jsonl.above(.ms,.cycle)
+jsonl.group_by(.pool,.ms,changes(.count,same_metric(.cycle == 1),"union"),all)"#;
+    let rows = b"{\"id\":1,\"cycle\":1,\"ms\":2,\"pool\":\"x\"}\n{\"id\":1,\"cycle\":2,\"ms\":2,\"pool\":\"x\"}\n";
+    let out: Value = serde_json::from_slice(&Program::compile(union)?.run(&rows[..])?)?;
+    assert_eq!(
+        (out["matched"].as_u64(), out["prior_matched"].as_u64()),
+        (Some(0), Some(1))
+    );
+
     let p = Program::compile(script)?;
     assert!(p.report_spec().unwrap().pair_before_filter);
     let old = r#"{"id":1,"stage":"test","ms":8,"budget":8,"cycle":"old","pool":"a"}

@@ -3794,6 +3794,27 @@ await llm.analyze()"""
         with self.assertRaisesRegex(ValueError, "job not found"):
             m.tool("show", id="limits")
 
+        # The lower and upper endpoints meet. An overrun cannot reach review.
+        cap = """jsonl.require_range(.duration_ms,0,$max)
+jsonl.require_range(.budget_ms,90,150)
+jsonl.above(.duration_ms,.budget_ms)
+jsonl.count_by(.signature,1)
+await llm.analyze()"""
+        fixed = cap.replace("$max", "90")
+        message = self.cli("check", "--pin", "-e", fixed, code=1)["error"]
+        self.assertIn("line 3, argument 1", message)
+        self.assertIn(".duration_ms >= 91", message)
+        self.assertIn("maximum is 90", message)
+        with self.assertRaisesRegex(ValueError, "row filter cannot match"):
+            m.tool("submit", id="cap", input=path.name, script=cap, args=["max=90"])
+        with self.assertRaisesRegex(ValueError, "job not found"):
+            m.tool("show", id="cap")
+        allowed = m.tool("check", script=cap, args=["max=91"], pin=True)
+        self.assertEqual(allowed, self.cli("check", "--pin", "-e", cap, "--arg", "max=91"))
+        self.assertEqual(allowed["plan"], self.cli("check", "--pin", "-e", cap.replace("$max", "91"))["plan"])
+        empty = m.tool("submit", id="cap", input=path.name, program_sha256=allowed["program_sha256"])
+        self.assertEqual((empty["state"], empty["summary"]["top"]), ("done", []))
+
         # A valid rule can still have no hits, or wait on a tie at the limit.
         valid = cycle.replace("jsonl.at_least(.warn_ms,.duration_ms)\n", "")
         empty = m.tool("submit", id="limits", input=path.name, script=valid)

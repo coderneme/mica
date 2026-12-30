@@ -370,6 +370,20 @@ impl Parameters {
             .any(|u| matches!(u.slot, Slot::Numerator(t) | Slot::Denominator(t) if t == target))
     }
 
+    pub(super) fn dynamic_rows(&self) -> bool {
+        self.uses.values().flatten().any(|site| {
+            matches!(
+                site.slot,
+                Slot::Key
+                    | Slot::Row(..)
+                    | Slot::Prior(..)
+                    | Slot::Required(..)
+                    | Slot::RangeMin(RangeTarget::Input(_))
+                    | Slot::RangeMax(RangeTarget::Input(_))
+            )
+        })
+    }
+
     fn needs_binding(&self, args: &Arguments<'_>) -> bool {
         !self.uses.is_empty() || !args.is_empty()
     }
@@ -413,6 +427,7 @@ impl Parameters {
                     .validate(format_args!(".{}", range.field), range.complete)?;
             }
         }
+        local.check_pairs(self, None)?;
         if let Local::Report(Plan {
             query: Query::Records(cols),
             output_integers,
@@ -840,9 +855,7 @@ impl Prepared {
             ..Parameters::default()
         };
         let mut local = super::pipeline(source, lookup, &mut params)?;
-        if let Some(filters) = local.input_filters() {
-            filters.check_pairs(source)?;
-        }
+        local.check_pairs(&params, Some(source))?;
         if let Local::Report(Plan {
             query: Query::Records(cols),
             output_integers,
@@ -917,18 +930,7 @@ impl Prepared {
         self.local.check_identity(upstream.identity())?;
         // Placeholders are not evidence. Defer only when a binding can
         // change the rows required by the consumer.
-        let dynamic = self.params.uses.values().flatten().any(|site| {
-            matches!(
-                site.slot,
-                Slot::Key
-                    | Slot::Row(..)
-                    | Slot::Prior(..)
-                    | Slot::Required(..)
-                    | Slot::RangeMin(RangeTarget::Input(_))
-                    | Slot::RangeMax(RangeTarget::Input(_))
-            )
-        });
-        if dynamic {
+        if self.params.dynamic_rows() {
             self.params.upstream = Some(Box::new((
                 upstream.row.clone(),
                 upstream.required_ranges().to_vec(),

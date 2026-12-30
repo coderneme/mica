@@ -30,6 +30,10 @@ impl RowRequirement {
             .unwrap_or(i64::MIN)
     }
 
+    pub(super) fn ceiling(&self, field: &str) -> i64 {
+        value(&self.equals_int, field).copied().unwrap_or(i64::MAX)
+    }
+
     fn implies_pair(&self, need: &ColumnTest) -> bool {
         self.compare_int.iter().any(|test| {
             let same = test.field == need.field && test.other == need.other;

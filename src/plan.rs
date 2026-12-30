@@ -90,33 +90,17 @@ impl CountIf {
     // endpoint supplies no constant limit of its own. Keep zero hits
     // valid unless the calling aggregate actually requires a positive hit.
     fn excluded_by_ranges(&self, ranges: &[InputRange]) -> bool {
-        if ranges.is_empty() {
+        let Some(range) = ranges.iter().find(|r| r.field == self.field()) else {
             return false;
-        }
-        let bounds = |name: &str| {
-            ranges
-                .iter()
-                .find(|r| r.field == name)
-                .map(|r| r.bounds.constants())
-                .unwrap_or(IntegerBounds {
-                    min: i64::MIN,
-                    max: i64::MAX,
-                })
         };
-        let left = bounds(self.field());
+        let bounds = range.bounds.constants();
         match self {
-            Self::AtLeast(c) => left.max < c.value,
-            Self::Above(c) => left.max <= c.value,
-            Self::EqualsInt(c) => !left.contains(c.value),
-            Self::Equals(_) => false,
-            Self::CompareInt(c) => {
-                let right = bounds(&c.other);
-                match c.op {
-                    ColumnOp::AtLeast => left.max < right.min,
-                    ColumnOp::Above => left.max <= right.min,
-                    ColumnOp::Equals => left.max < right.min || right.max < left.min,
-                }
-            }
+            Self::AtLeast(c) => bounds.max < c.value,
+            Self::Above(c) => bounds.max <= c.value,
+            Self::EqualsInt(c) => !bounds.contains(c.value),
+            // Column comparisons already include direct and transitive
+            // range bounds in the shared comparison layout.
+            Self::Equals(_) | Self::CompareInt(_) => false,
         }
     }
 }
