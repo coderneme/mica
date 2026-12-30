@@ -1343,7 +1343,7 @@ jsonl.at_least(.sum, 8)
 
 * 若要计算占比，用 [`indicator`](#按命中占比排名)。`count_if` 只作用于 `.count`，不改变 `matched` 或 `.sum`。次数为零的组也有合计。如果只希望为次数大于零的组等待回复，加 `jsonl.at_least(.count, 1)`。
 * 最多写一个比较。`>` 和 `>=` 用于有符号 64 位整数，`==` 用于文本或整数。右侧可用参数，比较整数时还可用[另一列](#每次调用都有自己的时限)。涉及的输入字段都遵守 `--fields` 和逐行校验。例如 `jsonl.group_by(.signature, .duration_ms, .sum, 3, count_if(.status == "failed"))` 只数失败，耗时包含成功的尝试。
-* 若行筛选和 `count_if` 在同一字段上无法同时满足，并且次数下界为正，检查会报错。允许零次时可保留这组的合计。
+* 次数下界为正时，必须存在可能命中的行。例如，`jsonl.require_range(.used,0,.quota)` 和 `jsonl.require_range(.quota,0,100)` 使 `count_if(.used >= 101)` 永远无法命中。要求 `top(.count)` 或 `selected(.count)` 大于零时也会报错。使用 `indicator` 时，命中数记在 `.sum`，未命中的行仍计入分母。允许零命中时，原来的合计或分母仍会保留。
 * [输入范围](#交付前检查整数范围)也会限制 `count_if` 和 `indicator`。例如已声明 `jsonl.require_range(.duration_ms,0,130)`，则 `indicator(.duration_ms > 130)` 恒为零。再要求 `jsonl.above(.mean,0)`，会在扫描前报错。若恰好 130 也算命中，用 `>= 130`。比较两列时，耗时最大为 130、预算最小为 130 也能排除严格超时。Mica 检查已知边界，每次绑定参数后再核对。条件可行时，实际数据仍可能没有命中。
 
 ### 给同一份脚本传入不同的值
@@ -1567,7 +1567,7 @@ return report(run, sizes, reply, "quote_wide")
 * **同步报告**　完整写法用 `return report(run, sizes, "quote_wide")`。短写法在汇总和组筛选之后，最后加一行 `jsonl.report("quote_wide")`。
 * **转发明细**　用 `jsonl.select(.id: int, .tool: text, "quote_wide", "counted")`。不需要末尾计数时可省略 `"counted"`。接收方单独声明 `jsonl.read("quote_wide", "counted")`。[检查交接](#检查两段脚本之间的交接)时会从选列推导格式。输出声明不改变输入要求。
 * **核准规则**　格式只能写成字面量。`check --pin` 和开启 `pin` 的 `mica_check` 返回的 `plan.output_integers` 标明脚本要求，外层 `output_integers` 是本次生效的格式。声明后两项均为 `"quote_wide"`。重复添加命令行选项不会改变程序摘要。删掉声明会改变摘要。Rust 的 `ReportSpec` 和 `SelectionSpec` 新增 `output_integers`，用结构体字面量时须填写该字段。用 `program.output_integers(requested)` 查询生效格式。
-* **读输入前**　无参数的报告在编译时检查一次，有参数的报告在每次绑定后检查。条件的编码大小计入字段说明、重复值、JSON 转义和脚本要求的引号。例如，紧凑的标识列清单会展开为每列的名称和类型。检查会给行数、命中数、组数、输入字节数、单榜或双榜的空列表，以及脚本要求的输出标记预留空间。报告中要写出的截取规则也计入下限。例如，`with_ties(9)` 改成 `with_ties(10)`，即使没有命中也会多用一个字节。若下限超过 8 KiB，Mica 会在核准前拒绝脚本或本次绑定。运行时仍要核对包含实际计数和排名的完整摘要。选列直接输出行，不生成报告摘要。
+* **读输入前**　无参数的报告和只把参数用作 SHA-256 摘要的报告在编译时检查条件的编码大小。每份摘要都是 64 位十六进制数，每次绑定仍会核对传入的摘要。其他模板在每次绑定后检查大小。条件的编码大小计入字段说明、重复值、JSON 转义和脚本要求的引号。例如，紧凑的标识列清单会展开为每列的名称和类型。检查会给行数、命中数、组数、输入字节数、单榜或双榜的空列表，以及脚本要求的输出标记预留空间。报告中要写出的截取规则也计入下限。例如，`with_ties(9)` 改成 `with_ties(10)`，即使没有命中也会多用一个字节。若下限超过 8 KiB，Mica 会在核准前拒绝脚本或本次绑定。运行时仍要核对包含实际计数和排名的完整摘要。选列直接输出行，不生成报告摘要。
 * **保存与回读**　完整摘要中的 `"output_integers":"quote_wide"` 和引号都计入 8 KiB。未声明的脚本仍按普通数字保存。混合读取新旧任务时，给读取命令加 `--quote-wide-ints`，或逐份核对声明再使用。已经被宿主舍入的数据无法恢复。
 
 ### 在 JavaScript 中查找组合键

@@ -5419,7 +5419,6 @@ return report(run, g, reply, "quote_wide")"""
 
     def test_expected_parts_request(self):
         from hashlib import sha256
-        import sqlite3
         src = ROOT/"examples/size.mica"
         raw = (ROOT/"examples/files.jsonl").read_bytes()
         data = raw.split(b"\n", 1)
@@ -5450,8 +5449,7 @@ return report(run, g, reply, "quote_wide")"""
         submit = ["submit", "sizes", "--parts", path, "--script", src,
                   "--program-sha256", checked["program_sha256"]]
         self.assertIn("request does not match", self.cli(*submit, "--request", reverse, code=1)["error"])
-        with sqlite3.connect((self.home/"jobs.sqlite").as_uri()+"?mode=ro", uri=True) as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (3,))
+        self.assertEqual(self.store_version(), 3)
         actual = self.cli(*submit, "--request", predicted["request"])
         self.assertTrue(actual["created"])
         replay = m.tool("submit", **target, program_sha256=checked["program_sha256"],
@@ -6068,6 +6066,28 @@ jsonl.group_by(.service,indicator(.ms > .limit),.mean,all)"""
         self.assertTrue(job["created"])
         self.assertEqual(job["state"], "waiting")
         self.assertEqual(job["summary"]["top"], [dict(key="build", count=1, sum=0)])
+
+        # An indirect ceiling also applies to a scalar hit, even when
+        # the minimum belongs to the final list or the host's selection.
+        rows = """jsonl.require_range(.ms,0,.limit)
+jsonl.require_range(.limit,0,100)
+jsonl.group_by(.service,indicator(.ms >= 101),.mean,all)"""
+        for scope in ("top", "selected"):
+            request_rule = (rows + f"\njsonl.require_range({scope}(.sum),$min,10)"
+                            + '\nawait llm.analyze("positions")')
+            valid_check = client.tool("check", script=request_rule, args=["min=0"], pin=True)
+            self.assertTrue(valid_check["plan"]["wait"])
+            rejected = self.cli("check", "--pin", "-e", request_rule, "--arg", "min=1", code=1)
+            self.assertIn("indicator cannot be positive", rejected["error"])
+            ticket = dict(id="limit-" + scope, input="over.jsonl")
+            for action, options in (("check", dict(pin=True)), ("submit", ticket)):
+                with self.assertRaises(ValueError) as error:
+                    client.tool(action, script=request_rule, args=["min=1"], **options)
+                self.assertEqual(str(error.exception), rejected["error"])
+            with self.assertRaisesRegex(ValueError, "job not found"):
+                client.tool("show", id=ticket["id"])
+            self.assertEqual(client.tool("check", script=request_rule, args=["min=0"], pin=True),
+                             valid_check)
 
         # A syntactically valid selector can still be absent from the supplied rows.
         short = (ROOT / "examples/size-short.mica").read_text().replace(".bytes, 3", ".byte, 3")

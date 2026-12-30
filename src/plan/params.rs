@@ -252,6 +252,9 @@ struct Use {
 #[derive(Default)]
 pub(super) struct Parameters {
     uses: BTreeMap<String, Vec<Use>>,
+    // Every digest is exactly 64 unescaped ASCII bytes, even the
+    // placeholder. Any other use may change the report size.
+    variable_criteria: bool,
     pub(super) rank_at: Option<(usize, usize)>,
     pub(super) selected_at: Option<usize>,
     pub(super) prior_count_at: Option<(usize, usize)>,
@@ -321,6 +324,7 @@ impl Parameters {
             };
             bail!("line {line}, argument {position}: ${name} cannot be both {conflict}");
         }
+        self.variable_criteria |= !matches!(site.slot, Slot::Digest(_));
         uses.push(site);
         Ok(match kind {
             ArgumentType::Scalar(Kind::Text) => r#""_""#,
@@ -484,7 +488,9 @@ impl Parameters {
             // Each use of a parameter appears in the summary, including
             // repeated text and JSON escaping. Reject impossible reports
             // before opening input. The complete report is checked again.
-            cols.check_criteria(*output_integers, *limit)?;
+            if self.variable_criteria {
+                cols.check_criteria(*output_integers, *limit)?;
+            }
         }
         if let Some(upstream) = &self.upstream {
             local.check_matches(&upstream.0, &upstream.1)?;
@@ -921,10 +927,9 @@ impl Prepared {
                 }
                 *output_integers = JsonIntegers::QuoteWide;
             }
-            // A literal report is already bound. A consumer that
-            // incorporates a producer's metric takes a report parameter
-            // and is checked with that metric after binding instead.
-            if params.uses.is_empty() {
+            // A literal or digest-only template already has its final
+            // encoded size. Binding still verifies every supplied digest.
+            if !params.variable_criteria {
                 cols.check_criteria(*output_integers, *limit)?;
             }
         }

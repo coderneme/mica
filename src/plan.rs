@@ -86,22 +86,16 @@ impl CountIf {
         }
     }
 
-    // Every row must satisfy these bounds before filtering. A column
-    // endpoint supplies no constant limit of its own. Keep zero hits
-    // valid unless the calling aggregate actually requires a positive hit.
-    fn excluded_by_ranges(&self, ranges: &[InputRange]) -> bool {
-        let Some(range) = ranges.iter().find(|r| r.field == self.field()) else {
-            return false;
+    // Inclusive bounds for one positive hit. A strict comparison
+    // above i64::MAX is handled explicitly before asking for an interval.
+    fn hit_bounds(&self) -> Option<IntegerBounds> {
+        let (min, max) = match self {
+            Self::AtLeast(c) => (c.value, i64::MAX),
+            Self::Above(c) => (c.value.checked_add(1)?, i64::MAX),
+            Self::EqualsInt(c) => (c.value, c.value),
+            Self::Equals(_) | Self::CompareInt(_) => return None,
         };
-        let bounds = range.bounds.constants();
-        match self {
-            Self::AtLeast(c) => bounds.max < c.value,
-            Self::Above(c) => bounds.max <= c.value,
-            Self::EqualsInt(c) => !bounds.contains(c.value),
-            // Column comparisons already include direct and transitive
-            // range bounds in the shared comparison layout.
-            Self::Equals(_) | Self::CompareInt(_) => false,
-        }
+        Some(IntegerBounds { min, max })
     }
 }
 
@@ -423,8 +417,15 @@ impl RangeTarget {
             let raw = params.operand(arg.text, arg.line, position, || slot)?;
             // An unbound input endpoint cannot rule out a hit. Leave
             // just that side open until binding rechecks the measures.
-            if matches!(self, Self::Input(_)) && params::parameter(arg.text).is_some() {
-                return Ok(InputBound::Integer(if lower { i64::MIN } else { i64::MAX }));
+            if params::parameter(arg.text).is_some() {
+                match self {
+                    Self::Input(_) => {
+                        return Ok(InputBound::Integer(if lower { i64::MIN } else { i64::MAX }))
+                    }
+                    // An unbound list minimum does not require a hit yet.
+                    Self::List(_) if lower => return Ok(InputBound::Integer(0)),
+                    _ => (),
+                }
             }
             Ok(InputBound::Integer(if lower {
                 lower_bound(raw, arg.line, position)?
@@ -640,6 +641,31 @@ impl Serialize for RowFilter {
     }
 }
 
+// Most bindings change only the query. Share its input contract until
+// a bound range, required row, inventory or selection actually changes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Requirements(Arc<InputRequirements>);
+
+impl std::ops::Deref for Requirements {
+    type Target = InputRequirements;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Requirements {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
+impl Serialize for Requirements {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        InputRequirements::serialize(self, serializer)
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
 pub struct Predicates {
     #[serde(skip_serializing_if = "JsonIntegers::is_numbers")]
@@ -647,7 +673,7 @@ pub struct Predicates {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub input_counted: bool,
     #[serde(flatten)]
-    required: Option<Box<InputRequirements>>,
+    required: Option<Requirements>,
     #[serde(flatten)]
     pub(crate) row: RowFilter,
 }
@@ -1440,6 +1466,20 @@ pub(crate) struct ComparisonBounds {
 }
 
 impl ComparisonBounds {
+    // A positive combined count or sum needs at least one contributing
+    // hit, even when no individual group has a minimum.
+    fn needs_hits(&self, field: GroupField) -> bool {
+        self.require_top
+            .iter()
+            .chain(&self.require_selected)
+            .any(|range| match (field, range) {
+                (GroupField::Count, TopRange::Count(b)) | (GroupField::Sum, TopRange::Sum(b)) => {
+                    b.min > 0
+                }
+                _ => false,
+            })
+    }
+
     pub(crate) fn has_count_share(&self) -> bool {
         self.min_count_share.is_some()
             || self.max_count_share.is_some()
@@ -2244,7 +2284,10 @@ impl Columns {
         else {
             return None;
         };
-        if !self.bounds().has_count_share() && min_count.is_none_or(|min| min.matches(0)) {
+        if min_count.is_none_or(|min| min.matches(0))
+            && !self.bounds().has_count_share()
+            && !self.bounds().needs_hits(GroupField::Count)
+        {
             return None;
         }
         self.excluded_on(&self.filters.row, test, params)
@@ -2256,62 +2299,37 @@ impl Columns {
         test: &'a CountIf,
         params: Option<&Parameters>,
     ) -> Option<(&'a str, &'static str)> {
-        let comparison = match test {
-            CountIf::CompareInt(_) => {
-                // A parameter on either operand or any intermediate column
-                // can change the proof. Use only fixed relations until binding.
-                let known = !params.is_some_and(Parameters::dynamic_rows);
-                self.filters.excluded_measure(known.then_some(row))
-            }
-            CountIf::Equals(c) if row.excludes(&c.field, &c.value) => Some("jsonl.equals"),
+        let name = test.field();
+        let known = || !params.is_some_and(Parameters::dynamic_rows);
+        let reason = match test {
+            CountIf::Equals(c) => row.excludes(name, &c.value).then_some("jsonl.equals"),
             CountIf::Above(c) if c.value == i64::MAX => Some("signed 64-bit maximum"),
-            CountIf::Above(c)
-                if row
-                    .equals_int
+            CountIf::CompareInt(_) => self.filters.excluded_measure(known().then_some(row), None),
+            _ => {
+                let hit = test.hit_bounds()?;
+                if let Some(op) = row.excludes_hit(name, hit) {
+                    return Some((name, op));
+                }
+                if let Some(range) = self
+                    .filters
+                    .required_ranges()
                     .iter()
-                    .any(|x| x.field == c.field && x.value <= c.value) =>
-            {
-                Some("jsonl.equals")
+                    .find(|r| r.field == name)
+                {
+                    let bounds = range.bounds.constants();
+                    if hit.min > bounds.max || hit.max < bounds.min {
+                        return Some((name, "jsonl.require_range"));
+                    }
+                }
+                // A bound on another column can make the test impossible.
+                // Do not use scalar placeholders as proof.
+                if !known() {
+                    return None;
+                }
+                self.filters.excluded_measure(Some(row), Some((name, hit)))
             }
-            CountIf::EqualsInt(c)
-                if row
-                    .above
-                    .iter()
-                    .any(|x| x.field == c.field && x.value >= c.value) =>
-            {
-                Some("jsonl.above")
-            }
-            CountIf::AtLeast(c)
-                if row
-                    .equals_int
-                    .iter()
-                    .any(|x| x.field == c.field && x.value < c.value) =>
-            {
-                Some("jsonl.equals")
-            }
-            CountIf::EqualsInt(c)
-                if row
-                    .equals_int
-                    .iter()
-                    .any(|x| x.field == c.field && x.value != c.value) =>
-            {
-                Some("jsonl.equals")
-            }
-            CountIf::EqualsInt(c)
-                if row
-                    .at_least
-                    .iter()
-                    .any(|x| x.field == c.field && x.value > c.value) =>
-            {
-                Some("jsonl.at_least")
-            }
-            _ => None,
-        }
-        .or_else(|| {
-            test.excluded_by_ranges(self.filters.required_ranges())
-                .then_some("jsonl.require_range")
-        })?;
-        Some((test.field(), comparison))
+        }?;
+        Some((name, reason))
     }
 
     fn validate_share(bound: GroupBound<MeanBound>, field: Option<&str>) -> Result<()> {
@@ -2402,7 +2420,9 @@ impl Columns {
             return Ok(());
         };
         self.check_share(params)?;
-        let positive_sum = self.bounds().has_sum_share() || min_sum.is_some_and(|s| !s.matches(0));
+        let positive_sum = min_sum.is_some_and(|s| !s.matches(0))
+            || self.bounds().has_sum_share()
+            || self.bounds().needs_hits(GroupField::Sum);
         let positive_mean = min_mean.is_some_and(|m| !m.matches_mean(0, 1))
             || self
                 .bounds()

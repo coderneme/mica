@@ -421,7 +421,10 @@ impl Columns {
             .map_err(|e| anyhow::anyhow!("line {n}: {e}"))?;
         ranges.push(range);
         TopRange::check_count(scope, ranges).map_err(|e| anyhow::anyhow!("line {n}: {e}"))?;
-        if share || measure == GroupField::Mean {
+        if share
+            || measure == GroupField::Mean
+            || matches!(range, TopRange::Count(b) | TopRange::Sum(b) if b.min > 0)
+        {
             // A row filter can rule out every hit of an indicator or count_if.
             self.check_measures(Some(params))
                 .map_err(|e| anyhow::anyhow!("line {n}: {e}"))?;

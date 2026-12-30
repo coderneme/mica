@@ -71,15 +71,17 @@ impl RequiredLayout {
         scope: Purpose,
         row: Option<&RowRequirement>,
         ranges: &[InputRange],
+        hit: Option<(usize, IntegerBounds)>,
     ) -> Option<Conflict> {
         let edges = self.comparisons.iter().filter(|c| {
             c.purpose == Purpose::Range
                 || c.purpose == scope
                 || (scope == Purpose::Measure && c.purpose == Purpose::Filter)
         });
-        let scalar = row.is_some_and(|r| {
-            !r.at_least.is_empty() || !r.above.is_empty() || !r.equals_int.is_empty()
-        });
+        let scalar = hit.is_some()
+            || row.is_some_and(|r| {
+                !r.at_least.is_empty() || !r.above.is_empty() || !r.equals_int.is_empty()
+            });
         // Two bounds can disagree on a single column. With only column
         // relations, a contradiction needs a cycle with a strict edge.
         let bounded = (!ranges.is_empty() && scalar)
@@ -113,6 +115,13 @@ impl RequiredLayout {
                 }
             })
             .collect();
+        // A scalar hit narrows this witness only. Misses still contribute
+        // to the ordinary sum or the denominator of an indicator.
+        if let Some((slot, bounds)) = hit {
+            let level = &mut ranks[slot];
+            level.least = level.least.max(i128::from(bounds.min));
+            level.maximum = level.maximum.min(bounds.max);
+        }
         // Without a strict cycle the longest necessary path is simple.
         // After at most N-1 passes the least assignment satisfies all
         // comparisons. Check every ceiling, including isolated columns.
@@ -316,7 +325,7 @@ impl Local {
         // main filter need not have a common witness.
         let check = |scope, row: &RowRequirement| {
             r.layout
-                .conflict(scope, bound.then_some(row), &r.require_ranges)
+                .conflict(scope, bound.then_some(row), &r.require_ranges, None)
         };
         for (scope, row) in std::iter::once((Purpose::Filter, &*filters.row)).chain(
             r.require_rows
@@ -350,12 +359,36 @@ impl Local {
 impl Predicates {
     // Only the existing positive-hit checks use this fact. A zero-hit
     // count or share can still have a valid total or denominator.
-    pub(super) fn excluded_measure(&self, row: Option<&RowRequirement>) -> Option<&'static str> {
+    pub(super) fn excluded_measure(
+        &self,
+        row: Option<&RowRequirement>,
+        scalar: Option<(&str, IntegerBounds)>,
+    ) -> Option<&'static str> {
         let r = self.required.as_ref()?;
+        if r.layout.comparisons.is_empty() {
+            return None;
+        }
+        let hit = if let Some((name, bounds)) = scalar {
+            let slot = r
+                .layout
+                .fields
+                .binary_search_by(|f| f.name.as_str().cmp(name))
+                .ok()?;
+            Some((slot, bounds))
+        } else {
+            None
+        };
         let problem = r
             .layout
-            .conflict(Purpose::Measure, row, &r.require_ranges)?;
-        if !problem.path.iter().any(|c| c.purpose == Purpose::Measure) {
+            .conflict(Purpose::Measure, row, &r.require_ranges, hit)?;
+        // Report only conflicts involving the hit. A scalar sets a ceiling
+        // at the start of the path or a floor at its other end.
+        if let Some((slot, _)) = hit {
+            let last = problem.path.last()?;
+            if problem.bounds.is_none() || (problem.start != slot && last.right != slot) {
+                return None;
+            }
+        } else if !problem.path.iter().any(|c| c.purpose == Purpose::Measure) {
             return None;
         }
         Some(if r.layout.uses_range(&problem) {
@@ -392,7 +425,7 @@ impl Predicates {
         for test in self.row.compare_int.iter().chain(pair) {
             self.required.get_or_insert_default().register_pair(test);
         }
-        let Some(r) = &mut self.required else {
+        let Some(r) = self.required.as_deref_mut() else {
             return self;
         };
         let layout = Arc::make_mut(&mut r.layout);

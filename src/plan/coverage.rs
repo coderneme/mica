@@ -34,6 +34,18 @@ impl RowRequirement {
         value(&self.equals_int, field).copied().unwrap_or(i64::MAX)
     }
 
+    pub(super) fn excludes_hit(&self, field: &str, hit: IntegerBounds) -> Option<&'static str> {
+        if value(&self.equals_int, field).is_some_and(|n| !hit.contains(*n)) {
+            Some("jsonl.equals")
+        } else if value(&self.above, field).is_some_and(|n| *n >= hit.max) {
+            Some("jsonl.above")
+        } else if value(&self.at_least, field).is_some_and(|n| *n > hit.max) {
+            Some("jsonl.at_least")
+        } else {
+            None
+        }
+    }
+
     fn implies_pair(&self, need: &ColumnTest) -> bool {
         self.compare_int.iter().any(|test| {
             let same = test.field == need.field && test.other == need.other;

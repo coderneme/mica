@@ -642,6 +642,12 @@ fn bound_criteria_must_fit_the_report() -> Result<()> {
             check_scripts(checks.to_string().as_bytes(), JsonIntegers::Numbers, true).unwrap_err();
         assert!(format!("{err:#}").contains(&format!("script oversize: {reason}")));
     }
+    // A digest has a fixed encoded width, even when the host supplies
+    // its value later. An impossible template cannot be made to fit.
+    let too_big = format!("{identity}\njsonl.count_by(.key,1)\njsonl.require_group_keys($pin)");
+    let error = Template::compile(&too_big).err().unwrap();
+    assert!(error.to_string().contains("8 KiB"), "{error}");
+
     // A selection checks the same fields but never emits report criteria.
     Program::compile(&format!("{identity}\njsonl.select(.area:text)"))?;
     Ok(())
@@ -3929,6 +3935,21 @@ jsonl.above(.sum,same_metric(.period == 1))";
 #[test]
 fn prior_count_checks_the_prior_predicate() -> Result<()> {
     use serde_json::Value;
+    // A lower bound on .amount comes from the period being counted.
+    let past = Template::compile(
+        "jsonl.equals(.period,$now:int)
+jsonl.at_least(.amount,.period)
+jsonl.group_by(.k,.amount,.sum,1,count_if(.amount == 2))
+jsonl.above(.sum,same_metric(.period == $old:int))
+jsonl.at_least(.prior_count,1)",
+    )?;
+    past.bind(&["now=3", "old=1"])?;
+    let err = past.bind(&["now=1", "old=3"]).err().unwrap();
+    assert!(
+        err.to_string().contains(".prior_count cannot be positive"),
+        "{err}"
+    );
+
     let src = "jsonl.equals(.period,2)
 jsonl.group_by(.k,.n,.sum,1,count_if(.period == $phase: int))
 jsonl.above(.sum,same_metric(.period == $old: int))
@@ -8062,6 +8083,42 @@ fn integer_comparisons_preserve_the_scope_of_counts() -> Result<()> {
     let t=Template::compile("jsonl.at_least(.units,$floor)\njsonl.group_by(.k,.units,.sum,1,count_if(.units == $n: int))\njsonl.at_least(.count,1)")?;
     assert!(t.bind(&["floor=1", "n=0"]).is_err());
     assert_eq!(t.bind(&["floor=1", "n=3"])?.matched(input.as_slice())?, 1);
+
+    // A conditional count can still be zero when the ordinary sum is
+    // required. Tighten a different column and then rebind the same rule.
+    let src = "jsonl.require_range(.cap,0,$ceiling)
+jsonl.at_least(.cap,.units)
+jsonl.group_by(.k,.units,.sum,1,count_if(.units > $cut))";
+    let rows = br#"{"k":"a","cap":4,"units":4}"#.as_slice();
+    let rule = Template::compile(&format!("{src}\njsonl.require_range(top(.count),$min,5)"))?;
+    let admitted = rule.bind(&["ceiling=4", "cut=3", "min=1"])?;
+    let err = rule.bind(&["ceiling=3", "cut=3", "min=1"]).err().unwrap();
+    assert!(
+        err.to_string().contains(".count cannot be positive"),
+        "{err}"
+    );
+    let zero = rule.bind(&["ceiling=4", "cut=4", "min=0"])?;
+    let output = |p: &Program| -> Result<Value> {
+        Ok(serde_json::from_slice::<Value>(&p.run(rows)?)?["top"][0].clone())
+    };
+    assert_eq!(output(&zero)?, json!({"key":"a","sum":4,"count":0}));
+    assert_eq!(output(&admitted)?, json!({"key":"a","sum":4,"count":1}));
+    let sum = Template::compile(&format!("{src}\njsonl.require_range(top(.sum),1,5)"))?;
+    assert_eq!(output(&sum.bind(&["ceiling=4", "cut=4"])?)?, output(&zero)?);
+
+    // An equality and a strict step still apply at the integer limit.
+    let share = "jsonl.equals(.paid,.due)
+jsonl.above(.due,.floor)
+jsonl.at_least(.floor,79)
+jsonl.group_by(.k,indicator(.paid == $hit:int),.mean,1)
+jsonl.above(.mean,0)";
+    let template = Template::compile(share)?;
+    assert!(template.bind(&["hit=79"]).is_err());
+    template.bind(&["hit=80"])?;
+    let edge = share.replace("79", "9223372036854775806");
+    let template = Template::compile(&edge)?;
+    assert!(template.bind(&["hit=9223372036854775806"]).is_err());
+    template.bind(&["hit=9223372036854775807"])?;
     Ok(())
 }
 
@@ -9227,9 +9284,14 @@ fn group_inventory_uses_typed_names() -> Result<()> {
     let template = Template::compile("jsonl.require_unique(.z:text,inventory($raw))\njsonl.equals(.z,\"a\")\njsonl.count_by(.z,1)\njsonl.require_group_keys($eligible)")?;
     let bind =
         |all, eligible| template.bind(&[&format!("raw={all}"), &format!("eligible={eligible}")]);
-    assert_eq!(bind(&inputs, &one)?.counts(raw.as_slice())?.groups, 1);
+    let original = bind(&inputs, &one)?;
+    assert_eq!(original.counts(raw.as_slice())?.groups, 1);
     assert!(bind(&inputs, &inputs)?.run(raw.as_slice()).is_err());
     assert!(bind(&one, &one)?.run(raw.as_slice()).is_err());
+    assert!(template
+        .bind(&["raw=short", &format!("eligible={one}")])
+        .is_err());
+    assert_eq!(original.counts(raw.as_slice())?.groups, 1);
     Ok(())
 }
 
