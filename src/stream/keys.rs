@@ -18,17 +18,18 @@ pub(super) struct GroupKeys {
 
 struct GroupKey {
     start: u32,
-    end: u32,
-    slot: u32,
+    len: u16,
+    slot: u16,
 }
 
 impl GroupKey {
     fn range(&self) -> std::ops::Range<usize> {
-        self.start as usize..self.end as usize
+        let start = self.start as usize;
+        start..start + self.len as usize
     }
 
-    fn value<'a>(&self, text: &'a str) -> &'a str {
-        &text[self.range()]
+    fn bytes<'a>(&self, text: &'a str) -> &'a [u8] {
+        &text.as_bytes()[self.range()]
     }
 }
 
@@ -37,25 +38,38 @@ impl GroupKeys {
     // thresholds or prior-period observations, independently of table order.
     pub(super) fn slot(&mut self, key: &str) -> anyhow::Result<usize> {
         use hashbrown::hash_table::Entry;
-        use std::hash::BuildHasher;
+        use std::hash::{BuildHasher, Hasher};
+        // Each lookup hashes a single already encoded key. Rehash the
+        // exact same bytes when the table grows.
+        let hash = |bytes: &[u8]| {
+            let mut state = self.hash.build_hasher();
+            state.write(bytes);
+            state.finish()
+        };
         let next = self.table.len();
         let entry = self.table.entry(
-            self.hash.hash_one(key),
-            // Compare complete bytes on a hit. Only rehashing and
-            // iteration need to recover the stored UTF-8 string.
-            |k| &self.text.as_bytes()[k.range()] == key.as_bytes(),
-            |k| self.hash.hash_one(k.value(&self.text)),
+            hash(key.as_bytes()),
+            |k| k.bytes(&self.text) == key.as_bytes(),
+            |k| hash(k.bytes(&self.text)),
         );
         match entry {
             Entry::Occupied(e) => Ok(e.get().slot as usize),
             Entry::Vacant(e) => {
-                let start = self.text.len();
+                // A grouped integer needs at least six input bytes (name,
+                // colon, digit and delimiter) for at most 18 encoded bytes.
+                // Text does not grow. Allow the first excess slot so row
+                // checks still precede the group limit error.
+                const {
+                    assert!(super::ROW_LIMIT * 3 <= u16::MAX as usize);
+                    assert!(super::GROUP_LIMIT <= u16::MAX as usize);
+                }
+                let stored = GroupKey {
+                    start: u32::try_from(self.text.len())?,
+                    len: u16::try_from(key.len())?,
+                    slot: u16::try_from(next)?,
+                };
                 self.text.push_str(key);
-                e.insert(GroupKey {
-                    start: u32::try_from(start)?,
-                    end: u32::try_from(self.text.len())?,
-                    slot: u32::try_from(next)?,
-                });
+                e.insert(stored);
                 Ok(next)
             }
         }
@@ -72,7 +86,7 @@ impl GroupKeys {
     pub(super) fn iter(&self) -> impl Iterator<Item = (&str, usize)> {
         self.table
             .iter()
-            .map(|k| (k.value(&self.text), k.slot as usize))
+            .map(|k| (&self.text[k.range()], k.slot as usize))
     }
 }
 

@@ -2235,6 +2235,24 @@ jsonl.group_by(.app,indicator(.paid > .cap),.mean,all)"#;
                 assert!(format!("{message:#}").contains(&expected), "{message:#}");
             }
         }
+        // Exercise table growth and offsets beyond 64 KiB. Revisit the
+        // first and last groups with escaped text and reversed field order.
+        use std::fmt::Write;
+        let tool = "茶".repeat(42);
+        let mut rows = String::new();
+        for id in 0..512 {
+            writeln!(rows, r#"{{"tool":"{tool}","id":{id},"n":1}}"#)?;
+        }
+        let escaped = "\\u8336".repeat(42);
+        for (id, n) in [(0, 2), (511, 3)] {
+            writeln!(rows, r#"{{"n":{n},"id":{id},"tool":"{escaped}"}}"#)?;
+        }
+        let report = run("jsonl.sum_by([.tool,.id:int],.n,2)", &rows)?;
+        assert_eq!(report["groups"], 512);
+        assert_eq!(
+            report["top"],
+            json!([{"key":[tool,511],"sum":4},{"key":[tool,0],"sum":3}])
+        );
         Ok(())
     }
 
