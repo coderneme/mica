@@ -2,7 +2,7 @@
 //! becomes a JSON tree, and a group key is borrowed whenever possible.
 use super::keys::{self, Part};
 use super::required::{RequiredRows, Value};
-use super::{entry, valid_key, visit, Groups, IntTest, Source, SummaryBytes, Text, GROUP_LIMIT};
+use super::{valid_key, visit, IntTest, Source, SummaryBytes, Text, GROUP_LIMIT};
 use crate::plan::{
     compare_ratios, Aggregate, Columns, CountIf, GroupColumns, GroupField, GroupLimit, GroupOrder,
     GroupThreshold, GroupUpperBound, InputBound, IntegerBounds, MeanBound, Measures, Plan,
@@ -226,7 +226,6 @@ impl<'a> Fields<'a> {
                 cols,
                 values: [0; 3],
                 denominator,
-                prior_slot: 0,
                 prior_count: None,
                 presence: None,
             },
@@ -539,7 +538,6 @@ struct Thresholds<'a> {
     cols: &'a Columns,
     values: [i64; 3],
     denominator: Option<NonZeroU32>,
-    prior_slot: u16,
     presence: Option<Presence>,
     prior_count: Option<u32>,
 }
@@ -1675,8 +1673,11 @@ fn reduce<T: Default + Copy>(
 ) -> Result<super::Outcome> {
     // Each scan uses one key table. Both populations use the same key
     // and the same group limit, independent of input and part order.
-    let mut fixed = Groups::<T>::default();
-    let mut variable = Groups::<(T, Thresholds<'_>)>::default();
+    // Slots are append-only. Pruning keys after the scan leaves existing
+    // slots intact, including any prior observations and per-group bounds.
+    let mut groups = keys::GroupKeys::default();
+    let mut aggregates = Vec::new();
+    let mut bounds = Vec::new();
     let mut comparisons: Vec<ComparisonGroup<T>> = Vec::new();
     let mut matched = 0;
     let mut prior_matched = 0;
@@ -1684,6 +1685,9 @@ fn reduce<T: Default + Copy>(
     let (mut fields, order) = Fields::new(cols);
     let paired = fields.prior.is_some();
     let pair_before_filter = cols.filters.pair_before_filter();
+    // The compiled requirements also include cross-column filters and hits.
+    let has_requirements = cols.filters.has_requirements();
+    let has_bounds = !cols.per_group.is_empty();
     let mut scratch = String::new();
     let input = visit(reader, cols.filters.input_counted, |line, n| {
         let mut de = serde_json::Deserializer::from_str(line);
@@ -1705,7 +1709,14 @@ fn reduce<T: Default + Copy>(
             })
             .with_context(|| format!("invalid record at row {n}"))?;
         de.end().with_context(|| format!("extra data at row {n}"))?;
-        let compared = fields.required.end_row(n)?;
+        let compared = if has_requirements {
+            fields.required.end_row(n)?
+        } else {
+            super::required::RowResult {
+                keep: true,
+                hit: true,
+            }
+        };
         let keep = population.keep
             && compared.keep
             && only_key
@@ -1713,35 +1724,36 @@ fn reduce<T: Default + Copy>(
         if population.period != Period::Other && (keep || pair_before_filter) {
             let key = keys::join(parts, &mut scratch);
             let count = if compared.hit { contribution } else { 0 };
-            if cols.per_group.is_empty() {
-                add(entry(&mut fixed, key), amount, count);
-                matched += 1;
-            } else {
-                let (total, thresholds) = variable.entry_ref(key.as_ref()).or_insert_with(|| {
-                    let mut thresholds = fields.thresholds;
+            let slot = groups.slot(&key)?;
+            let first = slot == aggregates.len();
+            if first {
+                aggregates.push(T::default());
+                if has_bounds {
+                    bounds.push(fields.thresholds);
                     if paired {
-                        // One transient extra slot is possible before the key limit check.
-                        const { assert!(GROUP_LIMIT <= u16::MAX as usize) };
-                        thresholds.prior_slot = comparisons.len() as u16;
                         comparisons.push(ComparisonGroup::default());
                     }
-                    (T::default(), thresholds)
-                });
+                }
+            }
+            let total = &mut aggregates[slot];
+            if !has_bounds {
+                add(total, amount, count);
+                matched += 1;
+            } else {
+                let thresholds = &mut bounds[slot];
                 if let Some(pairs) = &mut fields.required.pairs {
-                    pairs.observe(
-                        n,
-                        u32::from(thresholds.prior_slot),
-                        population.period == Period::Prior,
-                    )?;
+                    // The first excess group can appear before the limit check.
+                    const { assert!(GROUP_LIMIT <= u32::MAX as usize) };
+                    pairs.observe(n, slot as u32, population.period == Period::Prior)?;
                 }
                 if keep && population.period == Period::Prior {
-                    let group = &mut comparisons[thresholds.prior_slot as usize];
+                    let group = &mut comparisons[slot];
                     group.seen_prior = true;
                     add(&mut group.prior, amount, count);
                     prior_matched += 1;
                 } else if keep {
                     if paired {
-                        let group = &mut comparisons[thresholds.prior_slot as usize];
+                        let group = &mut comparisons[slot];
                         if !group.seen_current {
                             // A prior or filtered row may have created the key.
                             // Only matching current rows can set column minima.
@@ -1750,13 +1762,16 @@ fn reduce<T: Default + Copy>(
                             thresholds.denominator = fields.thresholds.denominator;
                         }
                     }
-                    thresholds.check(&fields.thresholds, n)?;
+                    // A new slot already holds this row's bounds.
+                    if !first {
+                        thresholds.check(&fields.thresholds, n)?;
+                    }
                     add(total, amount, count);
                     matched += 1;
                 }
             }
             ensure!(
-                fixed.len() + variable.len() <= GROUP_LIMIT,
+                slot < GROUP_LIMIT,
                 "too many distinct groups (max {GROUP_LIMIT})"
             );
         } else if let Some(pairs) = &mut fields.required.pairs {
@@ -1785,8 +1800,8 @@ fn reduce<T: Default + Copy>(
             );
             // Reuse the checked key slots. A group with no qualifying rows
             // on either side must never enter a ranking or a denominator.
-            variable.retain(|_, (_, t)| {
-                let group = &comparisons[t.prior_slot as usize];
+            groups.retain(|slot| {
+                let group = &comparisons[slot];
                 group.seen_prior || group.seen_current
             });
         }
@@ -1796,8 +1811,9 @@ fn reduce<T: Default + Copy>(
                 "same_metric needs matching rows for both current and prior values"
             );
         }
-        for (_, thresholds) in variable.values_mut() {
-            let group = &comparisons[thresholds.prior_slot as usize];
+        for (_, slot) in groups.iter() {
+            let thresholds = &mut bounds[slot];
+            let group = &comparisons[slot];
             if matches!(order, GroupOrder::ChangesOverUnion(_)) {
                 // Additive accumulators start at zero. Preserve the independent
                 // presence flags even when a refund or count_if gives zero.
@@ -1825,16 +1841,17 @@ fn reduce<T: Default + Copy>(
             continue;
         }
         ensure!(
-            variable.len() == reference.groups,
+            groups.len() == reference.groups,
             "per_group({}): expected {} matching groups, found {}",
             rule.field(),
             reference.groups,
-            variable.len()
+            groups.len()
         );
         let slots: SmallVec<[usize; 3]> = (i..cols.per_group.len())
             .filter(|&j| cols.per_group[j].field() == rule.field())
             .collect();
-        for (key, (_, thresholds)) in &mut variable {
+        for (key, slot) in groups.iter() {
+            let thresholds = &mut bounds[slot];
             let measures = reference.get(key).with_context(|| {
                 format!(
                     "per_group({}): no reference for a matching group",
@@ -1855,17 +1872,17 @@ fn reduce<T: Default + Copy>(
             }
         }
     }
-    let totals = fixed.iter().map(|(key, &n)| (key, n, None)).chain(
-        variable
+    let totals = || {
+        groups
             .iter()
-            .map(|(key, (n, thresholds))| (key, *n, Some(thresholds))),
-    );
+            .map(|(key, slot)| (key, aggregates[slot], bounds.get(slot)))
+    };
     // Only share filters need a second walk over the existing group table.
     // No input replay or extra per-key storage. Empty input has no shares.
     let shares = if cols.bounds().has_shares() && matched != 0 {
         Some(ShareTotals::collect(
             cols,
-            &mut totals.clone().map(|(_, n, _)| finish(n)),
+            &mut totals().map(|(_, n, _)| finish(n)),
         )?)
     } else {
         None
@@ -1873,7 +1890,7 @@ fn reduce<T: Default + Copy>(
     // Groups can have different thresholds but share one bound hit
     // predicate. Check its feasibility only when a group requires a hit.
     let mut hit_checked = false;
-    let mut items = totals.map(move |(key, n, thresholds)| {
+    let mut items = totals().map(move |(key, n, thresholds)| {
         if let Some(t) = thresholds {
             t.validate(&mut hit_checked)?;
         }
@@ -1891,7 +1908,7 @@ fn reduce<T: Default + Copy>(
         input_pairs,
         order,
         shares,
-        distinct: fixed.len() + variable.len(),
+        distinct: groups.len(),
     };
     rank(cols, plan, out, scan, &mut items)
 }

@@ -1,11 +1,74 @@
 //! Group components stay typed until the table lookup. The table owns one
-//! string per distinct group. Its byte order is also the tie-break order.
+//! copy per distinct group. Its byte order is also the tie-break order.
 use crate::plan::{valid_key, GroupColumns, Kind, Selected};
 use anyhow::{ensure, Context};
 use serde::{Serialize, Serializer};
 use serde_json::Value;
 use smallvec::SmallVec;
 use std::borrow::Cow;
+
+// Reallocation of the shared text buffer preserves all UTF-8 byte ranges.
+// A slot stays fixed when a comparison removes an inactive group.
+#[derive(Default)]
+pub(super) struct GroupKeys {
+    table: hashbrown::HashTable<GroupKey>,
+    hash: std::hash::RandomState,
+    text: String,
+}
+
+struct GroupKey {
+    start: u32,
+    end: u32,
+    slot: u32,
+}
+
+impl GroupKey {
+    fn value<'a>(&self, text: &'a str) -> &'a str {
+        &text[self.start as usize..self.end as usize]
+    }
+}
+
+impl GroupKeys {
+    // Insert only during the scan. A slot also indexes any per-group
+    // thresholds or prior-period observations, independently of table order.
+    pub(super) fn slot(&mut self, key: &str) -> anyhow::Result<usize> {
+        use hashbrown::hash_table::Entry;
+        use std::hash::BuildHasher;
+        let next = self.table.len();
+        let entry = self.table.entry(
+            self.hash.hash_one(key),
+            |k| k.value(&self.text) == key,
+            |k| self.hash.hash_one(k.value(&self.text)),
+        );
+        match entry {
+            Entry::Occupied(e) => Ok(e.get().slot as usize),
+            Entry::Vacant(e) => {
+                let start = self.text.len();
+                self.text.push_str(key);
+                e.insert(GroupKey {
+                    start: u32::try_from(start)?,
+                    end: u32::try_from(self.text.len())?,
+                    slot: u32::try_from(next)?,
+                });
+                Ok(next)
+            }
+        }
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.table.len()
+    }
+
+    pub(super) fn retain(&mut self, keep: impl Fn(usize) -> bool) {
+        self.table.retain(|k| keep(k.slot as usize));
+    }
+
+    pub(super) fn iter(&self) -> impl Iterator<Item = (&str, usize)> {
+        self.table
+            .iter()
+            .map(|k| (k.value(&self.text), k.slot as usize))
+    }
+}
 
 // Decode a delivered key through its checked schema. In particular a
 // decimal string in a text position stays text, even next to a wide ID.
@@ -81,10 +144,15 @@ type Parts<'a> = SmallVec<[Part<'a>; 3]>;
 const SEPARATOR: char = '\0';
 const INTEGER: char = '\u{1}';
 
+#[inline]
 pub(super) fn join<'a>(parts: &mut [Part<'a>], scratch: &'a mut String) -> Cow<'a, str> {
     if let [Part::Text(text)] = parts {
         return std::mem::take(text);
     }
+    Cow::Borrowed(join_parts(parts, scratch))
+}
+
+fn join_parts<'a>(parts: &[Part<'_>], scratch: &'a mut String) -> &'a str {
     scratch.clear();
     for (i, part) in parts.iter().enumerate() {
         if i > 0 {
@@ -109,7 +177,7 @@ pub(super) fn join<'a>(parts: &mut [Part<'a>], scratch: &'a mut String) -> Cow<'
             Part::Missing => unreachable!("the reader checked all key components"),
         }
     }
-    Cow::Borrowed(scratch.as_str())
+    scratch.as_str()
 }
 
 struct Component<'a>(&'a str);

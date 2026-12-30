@@ -3484,6 +3484,48 @@ jsonl.group_by(.pool,.ms,changes(.count,same_metric(.cycle == 1),"union"),all)"#
         .replace("\"stage\":\"other\"", "\"stage\":\"test\"")
         .replace("\"ms\":1", "\"ms\":8");
     assert!(counts.run(format!("{new_key}\n{old}").as_bytes()).is_err());
+
+    // Grow the group table, then remove keys filtered out of both periods.
+    // The remaining keys must still refer to their own prior counts.
+    let accounts = Program::compile(
+        r#"jsonl.require_pairs(.id:int,"before_filter")
+jsonl.at_least(.ms,1)
+jsonl.equals(.cycle,"now")
+jsonl.group_by([.account:int,.team],.ms,changes(.count,same_metric(.cycle == "old"),"union"),2)
+jsonl.report("quote_wide")"#,
+    )?;
+    let period = |cycle: &str, active| {
+        let mut rows = String::new();
+        for id in 0..73 {
+            let ms = i32::from(id == 17 || id == active);
+            let account = (1_i64 << 53) + id;
+            let team = if id % 2 == 0 { "海外" } else { "海" };
+            rows.push_str(&format!(
+                r#"{{"id":{id},"cycle":"{cycle}","account":{account},"team":"{team}","ms":{ms}}}"#
+            ));
+            rows.push('\n');
+        }
+        rows
+    };
+    let a = period("old", 31);
+    let b = period("now", 72);
+    for parts in [[&a, &b], [&b, &a]] {
+        let inputs = parts.map(|s| InputPart::new(s.as_bytes()));
+        let out: Value =
+            serde_json::from_slice(&accounts.run_parts(inputs, JsonIntegers::Numbers)?)?;
+        assert_eq!(out["input_pairs"], 73);
+        assert_eq!(out["overall"]["groups"], 3);
+        assert_eq!(out["overall"]["delta"], 0);
+        assert_eq!(
+            out["top"]["increases"][0]["key"],
+            json!(["9007199254741064", "海外"])
+        );
+        assert_eq!(
+            out["top"]["decreases"][0]["key"],
+            json!(["9007199254741023", "海"])
+        );
+        assert_eq!(out["top"]["decreases"][0]["thresholds"]["count"], 1);
+    }
     Ok(())
 }
 

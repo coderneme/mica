@@ -1189,6 +1189,7 @@ impl GroupColumns {
         }
     }
 
+    #[inline]
     pub fn position(&self, name: &str) -> Option<usize> {
         match self {
             Self::Single(col) => (col.field.as_ref() == name).then_some(0),
@@ -2811,6 +2812,10 @@ impl Predicates {
 
     pub(crate) fn pair_identity(&self) -> &[Selected] {
         self.required.as_ref().map_or(&[], |r| &r.require_pairs)
+    }
+
+    pub(crate) fn has_requirements(&self) -> bool {
+        self.required.is_some()
     }
 
     pub(crate) fn pair_before_filter(&self) -> bool {
