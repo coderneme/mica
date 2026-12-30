@@ -4378,9 +4378,10 @@ fn reference_measures_follow_typed_keys() -> Result<()> {
         let good: Value = serde_json::from_slice(&prior.run(rows.as_bytes())?)?;
         let mut bad = good.clone();
         bad["top"][0][field] = changed;
+        let measure = if field == "key" { "count" } else { field };
         for mode in ["same_metric", "per_group"] {
             let program =
-                Template::compile(&format!("{source}\njsonl.above(.{field},{mode}($old))"))?;
+                Template::compile(&format!("{source}\njsonl.above(.{measure},{mode}($old))"))?;
             let bind = |report: &Value| program.bind(&[&format!("old={report}")]);
             assert!(bind(&bad).is_err(), "{mode}: {bad}");
             let original = bind(&good)?;
@@ -4424,6 +4425,52 @@ fn reference_measures_follow_typed_keys() -> Result<()> {
         &rows,
         "count",
         json!(1),
+    )?;
+
+    // The key and measures can have the right types and still contradict
+    // the prior report. Check both directions of a column bound.
+    let unit = r#"{"unit":"JPY","paid":99,"cap":100}"#;
+    check(
+        "jsonl.equals(.unit,\"JPY\")\njsonl.count_by(.unit,all)",
+        unit,
+        "key",
+        json!("USD"),
+    )?;
+    check(
+        "jsonl.above(.cap,.paid)\njsonl.count_by([.paid:int,.cap:int],all)",
+        unit,
+        "key",
+        json!([100, 99]),
+    )?;
+    check(
+        "jsonl.require_range(.cap,1,100)\njsonl.count_by(.cap:int,all)",
+        unit,
+        "key",
+        json!(101),
+    )?;
+    check(
+        "jsonl.require_range(.paid,0,.cap)\njsonl.max_by([.unit,.cap:int],.paid,all)",
+        unit,
+        "max",
+        json!(101),
+    )?;
+    check(
+        "jsonl.require_range(.cap,.paid,200)\njsonl.sum_by(.cap:int,.paid,all)",
+        unit,
+        "sum",
+        json!(101),
+    )?;
+    check(
+        "jsonl.above(.cap,.paid)\njsonl.group_by(.cap:int,.paid,.sum,all)",
+        unit,
+        "sum",
+        json!(100),
+    )?;
+    check(
+        "jsonl.above(.paid,.cap)\njsonl.group_by(.cap:int,.paid,.sum,all)",
+        r#"{"cap":1,"paid":2}"#,
+        "key",
+        json!(i64::MAX.to_string()),
     )?;
 
     // One operand outside the key allows a partial hit. A different

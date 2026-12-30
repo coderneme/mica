@@ -14,6 +14,8 @@ pub(super) struct GroupKeys {
     table: hashbrown::HashTable<GroupKey>,
     hash: std::hash::RandomState,
     text: String,
+    // End offsets in insertion order, only used while the table is small.
+    ends: [u32; 4],
 }
 
 struct GroupKey {
@@ -47,6 +49,18 @@ impl GroupKeys {
             state.finish()
         };
         let next = self.table.len();
+        // A handful of short keys can be compared directly in the shared
+        // text. Use the same table for all insertions and for larger scans.
+        if let Some(ends) = self.ends.get(..next) {
+            let mut start = 0;
+            for (slot, &end) in ends.iter().enumerate() {
+                let end = end as usize;
+                if &self.text.as_bytes()[start..end] == key.as_bytes() {
+                    return Ok(slot);
+                }
+                start = end;
+            }
+        }
         let entry = self.table.entry(
             hash(key.as_bytes()),
             |k| k.bytes(&self.text) == key.as_bytes(),
@@ -69,6 +83,9 @@ impl GroupKeys {
                     slot: u16::try_from(next)?,
                 };
                 self.text.push_str(key);
+                if let Some(end) = self.ends.get_mut(next) {
+                    *end = u32::try_from(self.text.len())?;
+                }
                 e.insert(stored);
                 Ok(next)
             }

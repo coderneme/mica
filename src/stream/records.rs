@@ -2235,6 +2235,26 @@ jsonl.group_by(.app,indicator(.paid > .cap),.mean,all)"#;
                 assert!(format!("{message:#}").contains(&expected), "{message:#}");
             }
         }
+        // Revisit earlier keys before and after the small directory fills.
+        // Equal byte lengths, common prefixes and escapes must not alias.
+        let changes = r#"{"k":"aa","n":5}
+{"k":"a","n":2}
+{"k":"ab","n":3}
+{"k":"ba","n":4}
+{"k":"\u0061a","n":1}
+{"k":"bb","n":10}
+{"k":"a","n":9}
+{"k":"ba","n":-2}
+{"k":"\u0062b","n":-3}"#;
+        let groups = run("jsonl.sum_by(.k,.n,all)", changes)?;
+        assert_eq!(
+            groups["top"],
+            json!([
+                {"key":"a","sum":11}, {"key":"bb","sum":7}, {"key":"aa","sum":6},
+                {"key":"ab","sum":3}, {"key":"ba","sum":2}
+            ])
+        );
+
         // Exercise table growth and offsets beyond 64 KiB. Revisit the
         // first and last groups with escaped text and reversed field order.
         use std::fmt::Write;

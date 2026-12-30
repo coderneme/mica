@@ -2967,6 +2967,23 @@ return report(run, review, reply)"""
         def arg(report):
             return "prior=" + json.dumps(report, separators=(",", ":"))
 
+        # Rounding an account number can attach a valid sum to another
+        # customer's key. Reject it even when today's selection differs.
+        account = 2**53 + 1
+        totals = "jsonl.sum_by(.account:int,.amount,all)"
+        history = baseline(f"jsonl.above(.account,{account-1})\n" + totals,
+                           f'{{"account":{account},"amount":600}}\n'.encode())
+        entry, = history["top"]
+        self.assertEqual(entry["key"], str(account))
+        rounded = dict(history, top=[dict(entry, key=str(int(float(entry["key"]))))])
+        compare = totals + "\njsonl.above(.sum,per_group($prior))"
+        approved = m.tool("check", script=compare, args=[arg(history)], pin=True)
+        why = "reference key contradicts"
+        self.assertIn(why, self.cli("check", "-e", compare, "--pin", "--arg", arg(rounded), code=1)["error"])
+        with self.assertRaisesRegex(ValueError, why):
+            m.tool("check", script=compare, args=[arg(rounded)], pin=True)
+        self.assertEqual(m.tool("check", script=compare, args=[arg(history)], pin=True), approved)
+
         # Each price fits in binary64. Only the subtotal loses a unit.
         prices = "jsonl.group_by([.service,.price:int],.price,.sum,all)"
         rows = b'{"service":"ship","price":3002399751580331}\n' * 3

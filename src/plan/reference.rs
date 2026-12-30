@@ -120,7 +120,7 @@ fn check_filter<T: serde::de::DeserializeOwned, U: PartialEq>(
     raw: Option<&RawValue>,
     expected: Option<&[U]>,
     decode: fn(T) -> U,
-    mut valid: impl FnMut(&U) -> bool,
+    mut valid: impl FnMut(U) -> bool,
 ) -> Result<()> {
     let mismatch = || match expected {
         Some(_) => format!("same_metric requires matching {name} row filters"),
@@ -143,7 +143,7 @@ fn check_filter<T: serde::de::DeserializeOwned, U: PartialEq>(
         ensure!(item.get().starts_with('{'), mismatch());
         let bound = decode(serde_json::from_str(item.get()).with_context(mismatch)?);
         ensure!(
-            valid(&bound) && expected.is_none_or(|e| e[i] == bound),
+            expected.is_none_or(|e| e[i] == bound) && valid(bound),
             mismatch()
         );
     }
@@ -244,8 +244,7 @@ impl Keys {
     }
 }
 
-// A column endpoint is meaningful only on the original input. Keep
-// the constant side of a mixed range without guessing the other value.
+// Preserve column endpoints. A delivered composite key may contain both sides.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RequiredRange<'a> {
@@ -260,19 +259,27 @@ struct RequiredRange<'a> {
 }
 
 impl RequiredRange<'_> {
-    fn constants(&self) -> Result<IntegerBounds> {
+    fn constants(&self, mut at_least: impl FnMut(&str, &str)) -> Result<IntegerBounds> {
         let column = self
             .field
             .as_deref()
             .filter(|_| self.complete != Some(true));
-        let min = endpoint(self.min, "min", column, i64::MIN)?;
-        let max = endpoint(self.max, "max", column, i64::MAX)?;
+        let min = endpoint(self.min, "min", column, i64::MIN, &mut at_least)?;
+        let max = endpoint(self.max, "max", column, i64::MAX, |field, max| {
+            at_least(max, field)
+        })?;
         ensure!(min <= max, "reference range minimum exceeds maximum");
         Ok(IntegerBounds { min, max })
     }
 }
 
-fn endpoint(raw: &RawValue, side: &'static str, column: Option<&str>, open: i64) -> Result<i64> {
+fn endpoint(
+    raw: &RawValue,
+    side: &'static str,
+    column: Option<&str>,
+    open: i64,
+    compare: impl FnOnce(&str, &str),
+) -> Result<i64> {
     if let Some(owner) = column.filter(|_| raw.get().starts_with('{')) {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
@@ -284,6 +291,7 @@ fn endpoint(raw: &RawValue, side: &'static str, column: Option<&str>, open: i64)
             identifier(&other.field) && other.field != owner,
             "invalid reference range column"
         );
+        compare(owner, &other.field);
         return Ok(open);
     }
     Ok(WideField(side).deserialize(&mut serde_json::Deserializer::from_str(raw.get()))?)
@@ -402,68 +410,163 @@ impl CountIf {
     }
 }
 
+// Compile the prior report's row constraints once. Fixed value limits
+// apply to all groups. Only tests that depend on the key need replay.
+struct RowChecks {
+    limits: IntegerBounds,
+    tests: Vec<KeyTest>,
+}
+
+enum KeyTest {
+    Text(usize, String),
+    Range(usize, IntegerBounds),
+    Compare(usize, ColumnOp, usize),
+    Lower(usize, ColumnOp),
+    Upper(usize, ColumnOp),
+}
+
+const BAD_KEY: &str = "reference key contradicts a row filter or input range";
+
+impl RowChecks {
+    fn group_bounds(
+        &self,
+        key: &ReferenceKey<'_>,
+        value_key: Option<usize>,
+    ) -> Result<IntegerBounds> {
+        let mut bounds = self.limits;
+        if let Some(i) = value_key {
+            let n = key.integer(i)?;
+            ensure!(bounds.contains(n), BAD_KEY);
+            bounds = IntegerBounds { min: n, max: n };
+        }
+        for test in &self.tests {
+            match *test {
+                KeyTest::Text(i, ref text) => ensure!(key.text(i)? == text, BAD_KEY),
+                KeyTest::Range(i, limits) => ensure!(limits.contains(key.integer(i)?), BAD_KEY),
+                KeyTest::Compare(i, op, j) => {
+                    ensure!(op.matches(key.integer(i)?, key.integer(j)?), BAD_KEY);
+                }
+                KeyTest::Lower(i, op) => {
+                    let n = key.integer(i)?;
+                    let min = n
+                        .checked_add(i64::from(op == ColumnOp::Above))
+                        .context(BAD_KEY)?;
+                    bounds.min = bounds.min.max(min);
+                    if op == ColumnOp::Equals {
+                        bounds.max = bounds.max.min(n);
+                    }
+                }
+                KeyTest::Upper(i, op) => {
+                    let n = key.integer(i)?;
+                    let max = n
+                        .checked_sub(i64::from(op == ColumnOp::Above))
+                        .context(BAD_KEY)?;
+                    bounds.max = bounds.max.min(max);
+                    if op == ColumnOp::Equals {
+                        bounds.min = bounds.min.max(n);
+                    }
+                }
+            }
+        }
+        ensure!(bounds.min <= bounds.max, BAD_KEY);
+        Ok(bounds)
+    }
+}
+
 impl Report<'_> {
     fn check_metric(
         &self,
         cols: &Columns,
         compare_rows: bool,
         compare_value: bool,
-    ) -> Result<IntegerBounds> {
+    ) -> Result<RowChecks> {
         let original = cols.original_metric();
+        let group = original.map_or(cols.aggregate.fields().0, |m| &m.group_by);
+        let mut checks = RowChecks {
+            limits: IntegerBounds {
+                min: i64::MIN,
+                max: i64::MAX,
+            },
+            tests: Vec::new(),
+        };
         let row = original.map_or(&cols.filters.row, |m| &m.row);
         let integer = |c: IntegerCondition| c.0;
-        // Even per_group can check a report against its own filters. Collect
-        // bounds while decoding, before discarding the bound operands.
-        let mut bounds = IntegerBounds {
-            min: i64::MIN,
-            max: i64::MAX,
-        };
-        let mut restrict = |c: &Condition<i64>, op: ColumnOp| {
-            if !identifier(&c.field) || (op == ColumnOp::Above && c.value == i64::MAX) {
-                return false;
+        // Use the historical summand even for a cross-metric comparison.
+        // An unrelated column can vary freely within the group.
+        let value = self.value.as_deref();
+        let restrict = |checks: &mut RowChecks, field: &str, limits: IntegerBounds| {
+            if let Some(i) = group.position(field) {
+                checks.tests.push(KeyTest::Range(i, limits));
+            } else if value == Some(field) {
+                checks.limits.min = checks.limits.min.max(limits.min);
+                checks.limits.max = checks.limits.max.min(limits.max);
             }
-            if self.value.as_ref() == Some(&c.field) {
-                bounds.min = bounds.min.max(c.value + i64::from(op == ColumnOp::Above));
-                if op == ColumnOp::Equals {
-                    bounds.max = bounds.max.min(c.value);
+        };
+        let compare = |checks: &mut RowChecks, left: &str, op, right: &str| {
+            let test = match (group.position(left), group.position(right)) {
+                (Some(i), Some(j)) => KeyTest::Compare(i, op, j),
+                (None, Some(i)) if value == Some(left) => KeyTest::Lower(i, op),
+                (Some(i), None) if value == Some(right) => KeyTest::Upper(i, op),
+                _ => return,
+            };
+            checks.tests.push(test);
+        };
+        for (name, raw, filters, op) in [
+            ("at_least", self.at_least, &row.at_least, ColumnOp::AtLeast),
+            ("above", self.above, &row.above, ColumnOp::Above),
+            (
+                "equals_int",
+                self.equals_int,
+                &row.equals_int,
+                ColumnOp::Equals,
+            ),
+        ] {
+            check_filter(name, raw, compare_rows.then_some(filters), integer, |c| {
+                if !identifier(&c.field) || (op == ColumnOp::Above && c.value == i64::MAX) {
+                    return false;
                 }
-            }
-            true
-        };
-        check_filter(
-            "at_least",
-            self.at_least,
-            compare_rows.then_some(&row.at_least),
-            integer,
-            |c| restrict(c, ColumnOp::AtLeast),
-        )?;
-        check_filter(
-            "above",
-            self.above,
-            compare_rows.then_some(&row.above),
-            integer,
-            |c| restrict(c, ColumnOp::Above),
-        )?;
-        check_filter(
-            "equals_int",
-            self.equals_int,
-            compare_rows.then_some(&row.equals_int),
-            integer,
-            |c| restrict(c, ColumnOp::Equals),
-        )?;
+                restrict(
+                    &mut checks,
+                    &c.field,
+                    IntegerBounds {
+                        min: c.value + i64::from(op == ColumnOp::Above),
+                        max: if op == ColumnOp::Equals {
+                            c.value
+                        } else {
+                            i64::MAX
+                        },
+                    },
+                );
+                true
+            })?;
+        }
         check_filter(
             "equals",
             self.equals,
             compare_rows.then_some(&row.equals),
             std::convert::identity,
-            |c| identifier(&c.field) && c.value.len() <= TEXT_LIMIT,
+            |c| {
+                if !identifier(&c.field) || c.value.len() > TEXT_LIMIT {
+                    return false;
+                }
+                if let Some(i) = group.position(&c.field) {
+                    checks.tests.push(KeyTest::Text(i, c.value));
+                }
+                true
+            },
         )?;
         check_filter(
             "compare_int",
             self.compare_int,
             compare_rows.then_some(&row.compare_int),
             std::convert::identity,
-            |c| identifier(&c.field) && identifier(&c.other) && c.field != c.other,
+            |c| {
+                if !identifier(&c.field) || !identifier(&c.other) || c.field == c.other {
+                    return false;
+                }
+                compare(&mut checks, &c.field, c.op, &c.other);
+                true
+            },
         )?;
         ensure!(
             self.matched == self.rows
@@ -498,29 +601,29 @@ impl Report<'_> {
                     .field
                     .as_deref()
                     .context("reference input range needs a field")?;
-                let limits = range.constants()?;
+                let limits =
+                    range.constants(|a, b| compare(&mut checks, a, ColumnOp::AtLeast, b))?;
+                if limits.min != i64::MIN || limits.max != i64::MAX {
+                    restrict(&mut checks, field, limits);
+                }
                 ensure!(
                     range.complete != Some(true)
                         || limits.min.abs_diff(limits.max).checked_add(1)
                             == Some(u64::from(self.rows)),
                     "reference complete range on .{field} disagrees with input rows"
                 );
-                if self.value.as_deref() == Some(field) {
-                    bounds.min = bounds.min.max(limits.min);
-                    bounds.max = bounds.max.min(limits.max);
-                }
                 ensure!(
                     identifier(field) && seen.insert(range.field),
                     "invalid or duplicate reference range field"
                 );
             }
         }
-        Ok(bounds)
+        Ok(checks)
     }
 
     fn bind(
         self,
-        bounds: IntegerBounds,
+        checks: RowChecks,
         cols: &Columns,
         name: &str,
         arg: &params::Argument<'_>,
@@ -585,7 +688,7 @@ impl Report<'_> {
                 has_sum && range.field.is_none() && range.complete.is_none(),
                 "reference require_sum needs group sums and fixed bounds"
             );
-            Some(range.constants()?)
+            Some(range.constants(|_, _| {})?)
         } else {
             None
         };
@@ -669,16 +772,7 @@ impl Report<'_> {
                 ensure!(range.contains(total), "reference sum outside require_sum");
             }
             let key = ReferenceKey::decode(&key, group.columns())?;
-            let bounds = if let Some(i) = value_key {
-                let n = key.integer(i)?;
-                ensure!(
-                    bounds.contains(n),
-                    "reference key is inconsistent with the row filters"
-                );
-                IntegerBounds { min: n, max: n }
-            } else {
-                bounds
-            };
+            let bounds = checks.group_bounds(&key, value_key)?;
             let restricted = bounds.min != i64::MIN || bounds.max != i64::MAX;
             let hit = match test {
                 Some(t) => t.key_match(group, &key)?,
@@ -796,8 +890,8 @@ impl Columns {
                     || same_metric(GroupField::Mean)
                     || same_metric(GroupField::Max);
                 let compare_rows = compare_value || same_metric(GroupField::Count);
-                let bounds = report.check_metric(self, compare_rows, compare_value)?;
-                report.bind(bounds, self, &name, arg, &raw)
+                let checks = report.check_metric(self, compare_rows, compare_value)?;
+                report.bind(checks, self, &name, arg, &raw)
             })
             .with_context(|| format!("invalid value for {name}"))?;
         for rule in &mut self.per_group {
