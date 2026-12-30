@@ -150,6 +150,22 @@ impl<'a> RequiredRows<'a> {
         }
     }
 
+    // A comparison-only operand needs no other per-row bookkeeping.
+    #[inline]
+    pub fn record_int<E: serde::de::Error>(&mut self, slot: usize, value: i64) -> Result<(), E> {
+        if !self.comparisons.is_empty()
+            && self.selection.is_none()
+            && self.unique.is_none()
+            && self.pairs.is_none()
+            && self.pending == 0
+            && self.fields[slot].range.is_none()
+        {
+            self.integers[slot] = value;
+            return Ok(());
+        }
+        self.observe(slot, Value::Int(value))
+    }
+
     pub fn observe<E: serde::de::Error>(
         &mut self,
         slot: usize,

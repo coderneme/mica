@@ -327,7 +327,7 @@ impl<'de> Visitor<'de> for Row<'_, '_, 'de> {
                             )?);
                     }
                     if let Some(slot) = test.required {
-                        fields.required.observe::<M::Error>(slot, Value::Int(n))?;
+                        fields.required.record_int::<M::Error>(slot, n)?;
                     }
                     if let Some(filter) = test.row {
                         if !filter.matches(n) {
@@ -2178,6 +2178,28 @@ jsonl.group_by(.app, indicator(.code == 1), .mean, with_ties(1))"#;
             r#"{"app":"c","code":0,"code":0}"#,
         ] {
             assert!(run(filtered, &format!("{data}\n{bad}")).is_err());
+        }
+
+        // The first row satisfies the presence check. Later comparisons
+        // still need fresh operands even when JSON members change order.
+        let fees = r#"jsonl.require_row(.paid == 8)
+jsonl.require_range(.paid,0,.limit)
+jsonl.at_least(.cap,.minimum)
+jsonl.group_by(.app,indicator(.paid > .cap),.mean,all)"#;
+        let rows = r#"{"app":"x","paid":8,"limit":10,"cap":6,"minimum":1}
+{"minimum":1,"\u0063ap":9,"limit":10,"paid":9,"app":"x"}
+{"paid":2,"app":"x","limit":3,"minimum":7,"cap":5}"#;
+        let report = run(fees, rows)?;
+        assert_eq!(report["top"], json!([{"key":"x","count":2,"sum":1}]));
+        // A filtered row still has to pass the input contract.
+        for invalid in [
+            rows.replace("\"limit\":3", "\"limit\":1"),
+            rows.replace("\"cap\":5", "\"cap\":5,\"\\u0063ap\":5"),
+            rows.replace("\"minimum\":7,", ""),
+            rows.replace("\"paid\":2", "\"paid\":\"2\""),
+        ] {
+            let error = run(fees, &invalid).unwrap_err().to_string();
+            assert!(error.contains("row 3"), "{error}");
         }
         Ok(())
     }
