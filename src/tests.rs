@@ -4549,6 +4549,56 @@ jsonl.report("quote_wide")"#
         }
         bind(&report)?;
     }
+
+    // Different full keys cannot reuse an identity, even without an
+    // inventory or after filtering out some of the input rows.
+    let group = "jsonl.sum_by([.k,.seq:int],.n,all)";
+    let compare = Template::compile(&format!("{group}\njsonl.above(.sum,same_metric($old))"))?;
+    let bind = |v: &Value| compare.bind(&[&format!("old={v}")]);
+    for identity in [
+        "jsonl.require_unique(.seq:int)",
+        r#"jsonl.require_range(.seq,1,4,"complete")"#,
+    ] {
+        let source = format!("{identity}\n{group}\njsonl.report(\"quote_wide\")");
+        let report: Value =
+            serde_json::from_slice(&Program::compile(&source)?.run(rows.as_slice())?)?;
+        bind(&report)?;
+        let mut other = report.clone();
+        assert_eq!(other["top"][3]["key"], json!(["b", 4]));
+        other["top"][3]["key"][1] = json!(1);
+        assert!(bind(&other).is_err());
+        let mut merged = report.clone();
+        merged["groups"] = json!(3);
+        merged["top"].as_array_mut().unwrap().pop();
+        assert!(bind(&merged).is_err());
+        bind(&report)?;
+    }
+
+    // The inventory is sorted by bytes, not by the rank in the report.
+    // A filter can leave only some of its identities visible.
+    let digest = InputSha256::of(b"{\"seq\":1}\n{\"seq\":2}\n{\"seq\":3}\n{\"seq\":4}\n");
+    for filter in ["", "jsonl.above(.seq,1)\n", "jsonl.above(.seq,4)\n"] {
+        let source = format!("jsonl.require_unique(.seq:int,inventory(\"{digest}\"))\n{filter}{group}\njsonl.report(\"quote_wide\")");
+        let report: Value =
+            serde_json::from_slice(&Program::compile(&source)?.run(rows.as_slice())?)?;
+        let compare = Template::compile(&format!("{group}\njsonl.above(.sum,per_group($old))"))?;
+        let bind = |v: &Value| compare.bind(&[&format!("old={v}")]);
+        bind(&report)?;
+        if report["groups"] != 0 {
+            let mut other = report.clone();
+            other["top"][0]["key"][1] = json!(8);
+            if filter.is_empty() {
+                assert!(bind(&other).is_err());
+            } else {
+                other["top"][2]["key"][1] = json!(8);
+                assert!(bind(&other).is_err());
+            }
+        }
+        let mut mistyped = report.clone();
+        mistyped["require_unique"][0]["kind"] = json!("text");
+        assert!(bind(&mistyped).is_err());
+        bind(&report)?;
+    }
     Ok(())
 }
 

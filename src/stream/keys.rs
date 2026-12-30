@@ -268,6 +268,26 @@ pub(crate) fn check_group_keys<'a>(
     keys: impl IntoIterator<Item = &'a str>,
     expected: &str,
 ) -> anyhow::Result<()> {
+    ensure!(
+        key_inventory_matches(
+            group,
+            group.by_name(),
+            &mut keys.into_iter(),
+            Some(expected)
+        )?,
+        "jsonl.require_group_keys: qualifying group keys SHA-256 mismatch before the cutoff"
+    );
+    Ok(())
+}
+
+// A report may expose every identity field in a different order, or
+// include more columns. Encode just the requested positions in name order.
+pub(crate) fn key_inventory_matches(
+    group: &GroupColumns,
+    positions: &[usize],
+    keys: &mut dyn Iterator<Item = &str>,
+    expected: Option<&str>,
+) -> anyhow::Result<bool> {
     use serde::ser::SerializeMap;
     let fields = group.columns();
     let mut bytes = Vec::new();
@@ -278,19 +298,15 @@ pub(crate) fn check_group_keys<'a>(
         parts.extend(key.split(SEPARATOR));
         ensure!(parts.len() == fields.len(), "wrong group key width");
         let mut writer = serde_json::Serializer::new(&mut bytes);
-        let mut row = writer.serialize_map(Some(fields.len()))?;
-        for &i in group.by_name() {
+        let mut row = writer.serialize_map(Some(positions.len()))?;
+        for &i in positions {
             row.serialize_entry(&fields[i].field, &Component(parts[i]))?;
         }
         row.end()?;
         bytes.push(b'\n');
         offsets.push(u32::try_from(bytes.len())?);
     }
-    ensure!(
-        super::unique::inventory_matches(&bytes, &offsets, expected)?,
-        "jsonl.require_group_keys: qualifying group keys SHA-256 mismatch before the cutoff"
-    );
-    Ok(())
+    super::unique::inventory_matches(&bytes, &offsets, expected, positions.len() < fields.len())
 }
 
 // Decode only delivered keys. The caller's integer formatter also applies

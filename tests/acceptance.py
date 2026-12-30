@@ -2984,6 +2984,22 @@ return report(run, review, reply)"""
             m.tool("check", script=compare, args=[arg(rounded)], pin=True)
         self.assertEqual(m.tool("check", script=compare, args=[arg(history)], pin=True), approved)
 
+        # No predicate restricts the account this time. The approved
+        # input inventory alone rules out the rounded key.
+        digest = sha256(f'{{"account":{account}}}\n'.encode()).hexdigest()
+        inventory = baseline(f'jsonl.require_unique(.account:int,inventory("{digest}"))\n' + totals,
+                             f'{{"account":{account},"amount":600}}\n'.encode())
+        damaged = dict(inventory, top=rounded["top"])
+        why = "reference inventory SHA-256 mismatch"
+        approved = m.tool("check", script=compare, args=[arg(inventory)], pin=True)
+        with self.assertRaisesRegex(ValueError, why):
+            m.tool("check", script=compare, args=[arg(damaged)], pin=True)
+        failed = sp.run([*self.args, "run", "-e", compare, "--arg", arg(damaged)],
+                        input=f'{{"account":{account-1},"amount":900}}\n'.encode(), capture_output=True)
+        self.assertEqual((failed.returncode, failed.stdout), (1, b""))
+        self.assertIn(why, json.loads(failed.stderr)["error"])
+        self.assertEqual(self.cli("check", "--pin", "-e", compare, "--arg", arg(inventory)), approved)
+
         # Each price fits in binary64. Only the subtotal loses a unit.
         prices = "jsonl.group_by([.service,.price:int],.price,.sum,all)"
         rows = b'{"service":"ship","price":3002399751580331}\n' * 3

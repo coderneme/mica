@@ -1724,6 +1724,60 @@ pub(super) fn summarize(
     }
 }
 
+// Historical bounds depend on the checked keys and measures, never on
+// the type of the live accumulator. Share this step across reductions.
+fn apply_references(
+    cols: &Columns,
+    groups: &keys::GroupKeys,
+    bounds: &mut [Thresholds<'_>],
+) -> Result<()> {
+    // Resolve the slots once per report. A mean, sum and count from the
+    // same argument share one key lookup, including the sample-size test.
+    for (i, rule) in cols.per_group.iter().enumerate() {
+        let Some(reference) = &rule.reference else {
+            continue;
+        };
+        if cols.per_group[..i]
+            .iter()
+            .any(|r| r.field() == rule.field())
+        {
+            continue;
+        }
+        ensure!(
+            groups.len() == reference.groups,
+            "per_group({}): expected {} matching groups, found {}",
+            rule.field(),
+            reference.groups,
+            groups.len()
+        );
+        let slots: SmallVec<[usize; 3]> = (i..cols.per_group.len())
+            .filter(|&j| cols.per_group[j].field() == rule.field())
+            .collect();
+        for (key, slot) in groups.iter() {
+            let thresholds = &mut bounds[slot];
+            let measures = reference.get(key).with_context(|| {
+                format!(
+                    "per_group({}): no reference for a matching group",
+                    rule.field()
+                )
+            })?;
+            if cols.bounds().min_prior_count.is_some() {
+                thresholds.prior_count = measures.count();
+            }
+            for &j in &slots {
+                let bound = measures
+                    .bound(cols.per_group[j].measure)
+                    .context("missing checked reference measure")?;
+                thresholds.values[j] = bound.parts().0;
+                if let MeanBound::Ratio { denominator, .. } = bound {
+                    thresholds.denominator = Some(denominator);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn reduce<T: Default + Copy>(
     reader: &mut dyn Source,
     cols: &Columns,
@@ -1889,49 +1943,8 @@ fn reduce<T: Default + Copy>(
         }
     }
     drop(comparisons);
-    // Resolve the slots once per report. A mean, sum and count from the
-    // same argument share one key lookup, including the sample-size test.
-    for (i, rule) in cols.per_group.iter().enumerate() {
-        let Some(reference) = &rule.reference else {
-            continue;
-        };
-        if cols.per_group[..i]
-            .iter()
-            .any(|r| r.field() == rule.field())
-        {
-            continue;
-        }
-        ensure!(
-            groups.len() == reference.groups,
-            "per_group({}): expected {} matching groups, found {}",
-            rule.field(),
-            reference.groups,
-            groups.len()
-        );
-        let slots: SmallVec<[usize; 3]> = (i..cols.per_group.len())
-            .filter(|&j| cols.per_group[j].field() == rule.field())
-            .collect();
-        for (key, slot) in groups.iter() {
-            let thresholds = &mut bounds[slot];
-            let measures = reference.get(key).with_context(|| {
-                format!(
-                    "per_group({}): no reference for a matching group",
-                    rule.field()
-                )
-            })?;
-            if cols.bounds().min_prior_count.is_some() {
-                thresholds.prior_count = measures.count();
-            }
-            for &j in &slots {
-                let bound = measures
-                    .bound(cols.per_group[j].measure)
-                    .context("missing checked reference measure")?;
-                thresholds.values[j] = bound.parts().0;
-                if let MeanBound::Ratio { denominator, .. } = bound {
-                    thresholds.denominator = Some(denominator);
-                }
-            }
-        }
+    if has_bounds {
+        apply_references(cols, &groups, &mut bounds)?;
     }
     let totals = || {
         groups

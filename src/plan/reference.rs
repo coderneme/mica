@@ -227,6 +227,33 @@ pub(super) fn decode_columns(layout: &Value) -> Result<Vec<Selected>> {
 }
 
 impl Keys {
+    // require_unique lists typed fields in canonical name order, even for
+    // one column. A hidden field can distinguish two rows in the same group.
+    fn identity_positions(&self, group: &GroupColumns) -> Result<Option<Vec<usize>>> {
+        let Keys::Columns(fields) = self else {
+            bail!("reference require_unique needs named identity fields");
+        };
+        ensure!(!fields.is_empty(), "empty reference require_unique");
+        let mut positions = Vec::new();
+        let mut previous = None;
+        for Named(field) in fields {
+            let name = field.field.as_ref();
+            ensure!(
+                identifier(name) && previous.is_none_or(|p| p < name),
+                "invalid or unsorted reference identity field"
+            );
+            previous = Some(name);
+            if let Some(i) = group.position(name) {
+                ensure!(
+                    field.kind == group.columns()[i].kind,
+                    "reference identity type mismatch for .{name}"
+                );
+                positions.push(i);
+            }
+        }
+        Ok((positions.len() == fields.len()).then_some(positions))
+    }
+
     // Mirror GroupColumns::serialize. Resolve the whole layout once,
     // without rebuilding either side as a JSON value.
     fn matches(&self, group: &GroupColumns) -> bool {
@@ -341,6 +368,10 @@ struct Report<'a> {
     require_sum: Option<&'a RawValue>,
     #[serde(default, borrow, deserialize_with = "present")]
     require_ranges: Option<&'a RawValue>,
+    #[serde(default, deserialize_with = "present")]
+    require_unique: Option<Keys>,
+    #[serde(default, deserialize_with = "crate::parts::expected_digest")]
+    inventory_sha256: Option<InputSha256>,
     #[serde(flatten)]
     extra: BTreeMap<String, serde::de::IgnoredAny>,
 }
@@ -415,6 +446,7 @@ impl CountIf {
 struct RowChecks {
     limits: IntegerBounds,
     tests: Vec<KeyTest>,
+    complete: Vec<usize>,
 }
 
 enum KeyTest {
@@ -488,6 +520,7 @@ impl Report<'_> {
                 max: i64::MAX,
             },
             tests: Vec::new(),
+            complete: Vec::new(),
         };
         let row = original.map_or(&cols.filters.row, |m| &m.row);
         let integer = |c: IntegerCondition| c.0;
@@ -612,6 +645,9 @@ impl Report<'_> {
                             == Some(u64::from(self.rows)),
                     "reference complete range on .{field} disagrees with input rows"
                 );
+                if range.complete == Some(true) {
+                    checks.complete.extend(group.position(field));
+                }
                 ensure!(
                     identifier(field) && seen.insert(range.field),
                     "invalid or duplicate reference range field"
@@ -647,8 +683,7 @@ impl Report<'_> {
         }
         for field in self.extra.keys() {
             ensure!(
-                matches!(field.as_str(), "input_counted" | "input_integers" | "require_unique"
-                    | "inventory_sha256" | "require_rows" | "require_selection"),
+                matches!(field.as_str(), "input_counted" | "input_integers" | "require_rows" | "require_selection"),
                 "unsupported reference field {field}, use a single ranking without group filters or totals"
             );
         }
@@ -856,6 +891,51 @@ impl Report<'_> {
             );
         } else if has_sum {
             ensure!((minimum_rows..=maximum_rows).contains(&matched), BAD_SUM);
+        }
+        // A visible identity permits only one matching row per group,
+        // even when another key column splits equal identities across groups.
+        let check = |positions: &[usize], digest: Option<&str>| -> Result<()> {
+            ensure!(
+                self.groups == self.matched as usize,
+                "reference identity requires one matched row per group"
+            );
+            if positions.len() == group.columns().len() && digest.is_none() {
+                // Full keys have already been checked by the reference map.
+                return Ok(());
+            }
+            ensure!(
+                crate::stream::key_inventory_matches(
+                    group,
+                    positions,
+                    &mut values.keys().map(String::as_str),
+                    digest
+                )?,
+                "reference inventory SHA-256 mismatch"
+            );
+            Ok(())
+        };
+        for i in checks.complete {
+            check(&[i], None)?;
+        }
+        if let Some(identity) = self.require_unique {
+            let positions = identity.identity_positions(group)?;
+            // All rows contribute to the input inventory, including those
+            // omitted by a filter. Empty input has a known empty inventory.
+            if self.rows == 0 || positions.is_some() {
+                let digest = self
+                    .inventory_sha256
+                    .as_ref()
+                    .filter(|_| self.rows == self.matched);
+                check(
+                    positions.as_deref().unwrap_or_default(),
+                    digest.map(InputSha256::as_str),
+                )?;
+            }
+        } else {
+            ensure!(
+                self.inventory_sha256.is_none(),
+                "reference inventory needs require_unique"
+            );
         }
         if let Some(expected) = self.group_keys_sha256 {
             crate::stream::check_group_keys(group, values.keys().map(String::as_str), &expected)?;

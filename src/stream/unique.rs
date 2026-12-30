@@ -19,10 +19,23 @@ fn key<'a>(bytes: &'a [u8], offsets: &[u32], n: u32) -> &'a [u8] {
 
 // Input identities and qualifying groups use the same canonical JSONL.
 // Sort slot numbers only. Each line already includes its trailing LF.
-pub(super) fn inventory_matches(bytes: &[u8], offsets: &[u32], expected: &str) -> Result<bool> {
+pub(super) fn inventory_matches(
+    bytes: &[u8],
+    offsets: &[u32],
+    expected: Option<&str>,
+    projected: bool,
+) -> Result<bool> {
     let line = |&n: &u32| key(bytes, offsets, n);
     let mut order: Vec<u32> = (1..=u32::try_from(offsets.len() - 1)?).collect();
     order.sort_unstable_by(|a, b| line(a).cmp(line(b)));
+    // Projecting two different group keys can yield the same identity.
+    ensure!(
+        !projected || order.windows(2).all(|w| line(&w[0]) != line(&w[1])),
+        "duplicate identity in reference groups"
+    );
+    let Some(expected) = expected else {
+        return Ok(true);
+    };
     let mut hash = Sha256::new();
     for n in &order {
         hash.update(line(n));
@@ -151,7 +164,12 @@ impl Unique {
         drop(self.seen);
         drop(self.parts);
         ensure!(
-            inventory_matches(&self.bytes, &self.offsets, inventory.expected.as_str())?,
+            inventory_matches(
+                &self.bytes,
+                &self.offsets,
+                Some(inventory.expected.as_str()),
+                false
+            )?,
             "jsonl.require_unique: inventory SHA-256 mismatch"
         );
         Ok(())

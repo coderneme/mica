@@ -8,7 +8,9 @@ use crate::{
     InputPart, InputSha256, JsonIntegers, ReportCounts,
 };
 mod keys;
-pub(crate) use keys::{check_group_keys, named_key, reference_key, ReferenceKey};
+pub(crate) use keys::{
+    check_group_keys, key_inventory_matches, named_key, reference_key, ReferenceKey,
+};
 mod records;
 mod required;
 mod select;

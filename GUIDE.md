@@ -681,6 +681,10 @@ Both forms check every **prior group key** against the prior report’s filters 
 
 A key column can bound the value of every row in its group. With `jsonl.require_range(.paid, 0, .budget)` and `jsonl.max_by([.team, .budget:int], .paid, all)`, a budget of 100 rules out a forwarded maximum of 101. Otherwise a rise from 99 to 100 could disappear. Mica uses direct comparisons in either direction and keeps strict inequalities strict. Other columns can still vary within a group. Checking them may require the original rows.
 
+A rounded account number can attach a correct sum to the wrong customer, even without a filter on the account. If the reference key includes every field of `require_unique`, each group must represent exactly one matched row. Two branches cannot reuse the same account if the account alone must be unique. A `"complete"` range field in the key has the same uniqueness requirement. A conditional count can still be zero.
+
+When all rows matched and all identity fields are visible, Mica checks `inventory_sha256` against the identities in the report, in canonical field order and with exact integers. If a filter removed rows, the input inventory also covers the missing rows. A report that omits part of an identity can merge distinct rows. In either case the keys alone cannot reconstruct the full inventory. Keep verifying the independently approved report bytes.
+
 When the reference groups by its own value column, the key fixes the value of every contributing row. Three rows at price `3002399751580331` have a sum of `9007199254740993`. Rounding just this sum down by one can make unchanged sales look like growth. Mica rejects that reference when binding `same_metric` or `per_group`. It also checks the maximum against the key. If the key determines every operand of an `indicator` or `count_if`, the whole group must hit or miss. A test on a non-key column can still match some rows. Keep checking the approved digest even when the figures agree.
 
 Applying JavaScript `String(Number(sum))` to the budgets alone changes which account needs review. Here the rule is strictly greater than the budget.
