@@ -1513,12 +1513,16 @@ return report(run, ranking)"""
 
         # Keep a standalone wide value for each form and every rejection.
         # The serial control repeats all values through the standalone CLI.
-        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-            list(pool.map(check_value, values if os.environ.get("MICA_TEST_SERIAL") == "1" else [2**53+1]))
-            list(pool.map(check_invalid, [b'{"tool":"x"}', b'{"tool":"x","n":"5"}', b'{"tool":"x","n":3.5}',
-                                          b'{"tool":"x","n":false}', b'{"tool":"x","n":4,"n":5}']))
-            list(pool.map(check_expression, ["1.0", "1e3", "true", "null", "9223372036854775808",
-                                             "-9223372036854775809", "$n: float", "$n: int: text", "$n: text", "$n"]))
+        # Run in one of the daily workers, without a nested thread pool.
+        samples = values if os.environ.get("MICA_TEST_SERIAL") == "1" else [2**53+1]
+        for value in samples:
+            check_value(value)
+        for malformed in [b'{"tool":"x"}', b'{"tool":"x","n":"5"}', b'{"tool":"x","n":3.5}',
+                          b'{"tool":"x","n":false}', b'{"tool":"x","n":4,"n":5}']:
+            check_invalid(malformed)
+        for expr in ["1.0", "1e3", "true", "null", "9223372036854775808",
+                     "-9223372036854775809", "$n: float", "$n: int: text", "$n: text", "$n"]:
+            check_expression(expr)
         for prefix in ["jsonl.at_least(.n, 2)", "jsonl.equals(.n, 4)",
                        'jsonl.equals(.n, "3")', "jsonl.require_unique(.n: text)"]:
             self.cli("check", "-e", prefix+"\n"+selector, "--arg", "n=3", code=1)

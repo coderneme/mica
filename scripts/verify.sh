@@ -316,7 +316,7 @@ if [ "$extended" = false ]; then
         Acceptance.test_counted_parts_and_wait Acceptance.test_required_ranges Acceptance.test_required_ranges_before_wait \
         Acceptance.test_complete_interval_before_wait Acceptance.test_partial_share_bounds \
         Acceptance.test_window_columns_before_wait Acceptance.test_per_group_budget_handoff \
-        Acceptance.test_per_call_budget_handoff \
+        Acceptance.test_per_call_budget_handoff Acceptance.test_integer_equality \
         Acceptance.test_column_comparison_after_forwarding Acceptance.test_short_review_receipts \
         Acceptance.test_group_share_handoff Acceptance.test_fixed_and_group_minima Acceptance.test_complete_reference_handoff \
         Acceptance.test_damaged_reference_handoff Acceptance.test_saved_reference_requires_complete_unanswered_report \
@@ -351,7 +351,7 @@ if [ "$extended" = false ]; then
         Acceptance.test_per_group_reference_handoff Acceptance.test_bind_approved_reference_job \
         Acceptance.test_approve_arguments_before_script_choice Acceptance.test_same_metric_handoff \
         Acceptance.test_peak_handoff \
-        Acceptance.test_integer_equality Acceptance.test_exact_build_after_forwarding Acceptance.test_every_qualifying_group \
+        Acceptance.test_exact_build_after_forwarding Acceptance.test_every_qualifying_group \
         Acceptance.test_composite_groups Acceptance.test_unique_input \
         Acceptance.test_required_rows Acceptance.test_selection_digest_before_wait Acceptance.test_joint_review \
         Acceptance.test_ranking_priority Acceptance.test_ascending_handoff Acceptance.test_group_upper_partials \
