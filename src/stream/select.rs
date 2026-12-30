@@ -44,17 +44,38 @@ struct Layout<'a> {
 }
 
 impl<'a> Layout<'a> {
+    // For short projections a handful of string comparisons avoid a table
+    // allocation and a hash for every input key. Count filter-only fields too.
+    const LINEAR: usize = 8;
+
+    fn position(
+        fields: &[Column<'a>],
+        index: &HashMap<&'a str, usize>,
+        name: &str,
+    ) -> Option<usize> {
+        if fields.len() <= Self::LINEAR {
+            fields.iter().position(|c| c.name == name)
+        } else {
+            index.get(name).copied()
+        }
+    }
+
     fn new(plan: &'a Selection) -> Self {
         let mut fields = Vec::<Column<'a>>::new();
         let mut index = HashMap::<_, usize>::new();
         let mut add = |name: &'a str, kind: ReadAs<'a>, required: Option<usize>| {
-            if let Some(&i) = index.get(name) {
+            if let Some(i) = Self::position(&fields, &index, name) {
                 fields[i].read = kind;
                 if required.is_some() {
                     fields[i].required = required;
                 }
             } else {
-                index.insert(name, fields.len());
+                if fields.len() == Self::LINEAR {
+                    index.extend(fields.iter().enumerate().map(|(i, c)| (c.name, i)));
+                }
+                if fields.len() >= Self::LINEAR {
+                    index.insert(name, fields.len());
+                }
                 fields.push(Column {
                     name,
                     read: kind,
@@ -99,11 +120,22 @@ impl<'de> Visitor<'de> for &mut Layout<'_> {
     fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
         let mut cells = Cells::from_elem(None, self.output_width);
         let mut keep = true;
+        // On wide projections try the column following the last match.
+        // Input order can change mid-row. Always verify the decoded name
+        // and keep the full index for out-of-order and extra fields.
+        let mut next = 0;
         while let Some(Text(name)) = map.next_key()? {
-            let Some(&i) = self.index.get(name.as_ref()) else {
+            let i = if self.fields.len() > Layout::LINEAR
+                && self.fields.get(next).is_some_and(|c| c.name == name)
+            {
+                next
+            } else if let Some(i) = Layout::position(&self.fields, &self.index, &name) {
+                i
+            } else {
                 map.next_value::<IgnoredAny>()?;
                 continue;
             };
+            next = i + 1;
             let column = &mut self.fields[i];
             if std::mem::replace(&mut column.seen, true) {
                 return Err(M::Error::custom(format_args!("duplicate field .{name}")));
@@ -268,6 +300,39 @@ mod tests {
             assert_eq!(output, format!("{expected}\n").as_bytes());
             let invalid = [&input[..], b"\n{\"stage\":\"other\",\"duration_ms\":0}"].concat();
             assert!(select(&mut &invalid[..], &plan, JsonIntegers::QuoteWide).is_err());
+        }
+
+        // Output order may coincide with the input only for part of a row.
+        // A skipped value, an escaped name and a filter-only column can all
+        // occur between two selected fields, including on a rejected row.
+        let script = "jsonl.at_least(.paid, .due)\njsonl.select(.id:int, .team:text, .paid:int, .n:int, .item:text, .a:int, .b:int, .c:int, \"quote_wide\", \"counted\")";
+        let first = r#"{"id":9007199254740993,"extra":[1,{}],"te\u0061m":"X","paid":7,"n":1,"item":"s","a":4,"b":5,"c":6,"due":7}"#;
+        let next = r#"{"due":8,"n":2,"item":"t","a":1,"b":2,"c":3,"paid":9,"team":"Y","id":0}"#;
+        let skip = next.replace("\"due\":8", "\"due\":10");
+        let input = format!("{first}\n{skip}\n{next}");
+        let expected = concat!(
+            "{\"id\":\"9007199254740993\",\"team\":\"X\",\"paid\":7,\"n\":1,\"item\":\"s\",\"a\":4,\"b\":5,\"c\":6}\n",
+            "{\"id\":0,\"team\":\"Y\",\"paid\":9,\"n\":2,\"item\":\"t\",\"a\":1,\"b\":2,\"c\":3}\n",
+            "[\"rows\",2]\n"
+        );
+        assert_eq!(rows(script, &input).unwrap(), expected.as_bytes());
+        for (invalid, why) in [
+            (
+                skip.replace("\"id\":0", r#""id":0,"te\u0061m":"Z""#),
+                "duplicate field .team",
+            ),
+            (skip.replace("\"n\":2,", ""), "missing field .n"),
+            (
+                skip.replace("\"c\":3", "\"c\":1.5"),
+                "field .c must be a signed 64-bit integer",
+            ),
+        ] {
+            let err = rows(script, &format!("{first}\n{invalid}")).unwrap_err();
+            let message = format!("{err:#}");
+            assert!(
+                message.contains("row 2") && message.contains(why),
+                "{message}"
+            );
         }
     }
 
