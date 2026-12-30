@@ -850,6 +850,7 @@ fn execute(cli: Cli, integers: JsonIntegers) -> Result<Option<Value>> {
                     Some(local)
                 };
                 storage::prepare_dir(&cli.home, "home")?;
+                let lanes = slots::Session::default();
                 let errors = mica_runtime::cli::session(
                     io::stdin().lock(),
                     io::stdout().lock(),
@@ -863,7 +864,7 @@ fn execute(cli: Cli, integers: JsonIntegers) -> Result<Option<Value>> {
                         rankings,
                         allow_select,
                     },
-                    || slots::acquire(&cli.home, 1, wait),
+                    || lanes.acquire(&cli.home, wait),
                 )?;
                 if errors != 0 {
                     std::process::exit(2);

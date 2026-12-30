@@ -203,7 +203,7 @@ case "$mode" in
             stream::tests::failure_rates stream::tests::close_rates \
             stream::tests::duration_filter_precedes_grouping stream::tests::signature_storage \
             tests::plain_invocations_match_clap protocol::tests::batch_bounds storage::sqlite_job_features \
-            tests::script_session_switches_match_clap \
+            tests::script_session_switches_match_clap slots::tests::session_releases_and_rechecks_the_lane \
             program::tests::pinned_program_matches_rust_and_reuses_the_binding \
             program::tests::pin_partial_bindings_match_rust \
             program::tests::reuse_only_the_last_checked_source store::tests::reads_follow_state_changes store::tests::deadline_lookup \
