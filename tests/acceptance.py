@@ -5978,6 +5978,28 @@ jsonl.require_group_keys(.decreases,$down)"""
             request = call("submit", id="sizes", input="files.jsonl", script=source)
             self.assertEqual(client.rpc("tools/call", request), dict(
                 isError=True, content=[dict(type="text", text=message)]))
+        # Quoting a supplier's threshold pushes the criteria alone over
+        # 8 KiB. A later scan cannot rescue this approval, even with no hits.
+        filters = [f"jsonl.equals(.tag{i},$label)" for i in range(10)]
+        rule = "\n".join([*filters, "jsonl.equals(.tag10,$tail)",
+                          "jsonl.sum_by(.supplier,.cents,1)", "jsonl.at_least(.sum,$id)"])
+        quoted = rule + '\njsonl.report("quote_wide")'
+        values = ["label=" + "\x01"*128, "tail=" + "\x01"*21, "id=9007199254740993"]
+        opts = [part for value in values for part in ("--arg", value)]
+        plain = self.cli("check", "--pin", "-e", rule, *opts)
+        fields = dict(plain["plan"])
+        for name in ("limit", "wait"):
+            del fields[name]
+        self.assertEqual(len(json.dumps(fields, separators=(",", ":")).encode()), 8192)
+        reason = "bound criteria alone exceed the 8 KiB summary limit"
+        self.assertEqual(self.cli("check", "--pin", "-e", quoted, *opts, code=1)["error"], reason)
+        with self.assertRaisesRegex(ValueError, reason):
+            client.tool("check", script=quoted, args=values, pin=True)
+        with self.assertRaisesRegex(ValueError, reason):
+            client.tool("submit", id="wide", input="files.jsonl", script=quoted, args=values)
+        self.assertIn("job not found", self.cli("show", "wide", code=1)["error"])
+        self.assertEqual(client.tool("check", script=rule, args=values, pin=True), plain)
+
         # A syntactically valid selector can still be absent from the supplied rows.
         short = (ROOT / "examples/size-short.mica").read_text().replace(".bytes, 3", ".byte, 3")
         self.assertEqual(self.cli("check", "-e", short)["value"], "byte")

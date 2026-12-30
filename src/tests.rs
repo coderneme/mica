@@ -557,6 +557,37 @@ fn bound_criteria_must_fit_the_report() -> Result<()> {
         error.to_string(),
         "bound criteria alone exceed the 8 KiB summary limit"
     );
+    // The same digits fit as a number. A required pair of quotes must
+    // count even before the input is opened or a program is approved.
+    let build = format!("jsonl.at_least(.build, $id)\n{source}");
+    let quoted = Template::compile(&format!("{build}\njsonl.report(\"quote_wide\")"))?;
+    let safe = "id=9007199254740991";
+    let wide = "id=9007199254740993";
+    let mut tail = format!("tail={}abc", "\u{1}".repeat(19));
+    let fits = quoted.bind(&[&too_long, &tail, wide])?;
+    let fields = fits.match_conditions().unwrap();
+    let equals: Vec<_> = fields
+        .equals
+        .into_iter()
+        .map(|(field, value)| serde_json::json!({"field": field, "value": value}))
+        .collect();
+    let criteria = serde_json::json!({
+        "count_by":"tool", "equals":equals, "at_least":{"field":"build","value":"9007199254740993"}
+    });
+    assert_eq!(serde_json::to_vec(&criteria)?.len(), MAX_SUMMARY);
+    tail.push('d');
+    assert_eq!(
+        quoted
+            .bind(&[&too_long, &tail, wide])
+            .err()
+            .unwrap()
+            .to_string(),
+        "bound criteria alone exceed the 8 KiB summary limit"
+    );
+    tail.push('e');
+    Template::compile(&build)?.bind(&[&too_long, &tail, wide])?;
+    quoted.bind(&[&too_long, &tail, safe])?;
+    assert!(quoted.bind(&[&too_long, &tail, wide]).is_err());
     Ok(())
 }
 

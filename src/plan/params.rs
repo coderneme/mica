@@ -483,7 +483,7 @@ impl Parameters {
             // Each use of a parameter appears in the summary, including
             // repeated text and JSON escaping. Reject impossible reports
             // before opening input. The complete report is checked again.
-            crate::stream::check_bound_criteria(cols)?;
+            crate::stream::check_bound_criteria(cols, *output_integers)?;
         }
         if let Some(upstream) = &self.upstream {
             local.check_matches(&upstream.0, &upstream.1)?;

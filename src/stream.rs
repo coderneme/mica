@@ -371,15 +371,18 @@ impl Write for SummaryBytes<'_> {
     }
 }
 
-// At binding time count just the criteria, in the same number format as
-// the plan. The final report also counts metadata, rankings and any quotes.
-pub(crate) fn check_bound_criteria(cols: &crate::plan::Columns) -> Result<()> {
+// At binding time count just the criteria, including any quotes the script
+// requires. The full report also counts metadata and the actual rankings.
+pub(crate) fn check_bound_criteria(
+    cols: &crate::plan::Columns,
+    integers: JsonIntegers,
+) -> Result<()> {
     let counter = SummaryBytes {
         bytes: None,
-        integers: JsonIntegers::Numbers,
+        integers,
         remaining: MAX_SUMMARY,
     };
-    let mut encoder = serde_json::Serializer::with_formatter(counter, JsonIntegers::Numbers);
+    let mut encoder = serde_json::Serializer::with_formatter(counter, integers);
     match cols.serialize(&mut encoder) {
         // This counter's only I/O error is exhausting its byte budget.
         Err(e) if e.is_io() => anyhow::bail!("bound criteria alone exceed the 8 KiB summary limit"),
