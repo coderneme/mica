@@ -570,6 +570,41 @@ fn bound_criteria_must_fit_the_report() -> Result<()> {
         assert_eq!(rule.bind(&[&too_long, &tail, wide])?.run(empty)?, bytes);
     }
 
+    // A two-digit cutoff adds one byte to the delivered tie policy.
+    // Failed bindings must not invalidate the previously approved one.
+    for (name, room) in [("with_ties", 16), ("reject_split_ties", 8)] {
+        let source = build.replace(".tool, 1", &format!(".tool, {name}($k)"));
+        let rule = Template::compile(&source)?;
+        let tail = format!("tail={}", "a".repeat(room));
+        let exact = rule.bind(&[&too_long, &tail, wide, "k=9"])?;
+        let err = rule.bind(&[&too_long, &tail, wide, "k=10"]).err().unwrap();
+        assert_eq!(err.to_string(), minimum);
+        let bytes = exact.run(empty)?;
+        assert_eq!(bytes.len(), MAX_SUMMARY + 1);
+        let report: serde_json::Value = serde_json::from_slice(&bytes)?;
+        assert_eq!(report["limit"][name], 9);
+    }
+
+    // The minimal top value need not be an array. Use the real wire size
+    // for each shape, independently of the compiler's counting pass.
+    let label = format!("label={}", "\u{1}".repeat(118));
+    for aggregate in [
+        "jsonl.count_by(.tool, all)",
+        "jsonl.group_by(.tool, .n, separate, 1)",
+        "jsonl.group_by(.tool, .n, merged(2), 1)",
+        "jsonl.group_by(.tool, .n, changes(.sum, per_group(.budget)), 1)",
+    ] {
+        let rule = Template::compile(&build.replace("jsonl.count_by(.tool, 1)", aggregate))?;
+        let sample = rule.bind(&[&label, "tail=x", wide])?.run(empty)?;
+        let room = MAX_SUMMARY + 2 - sample.len();
+        let mut tail = format!("tail={}{}", "\u{1}".repeat(room / 6), "a".repeat(room % 6));
+        let full = rule.bind(&[&label, &tail, wide])?.run(empty)?;
+        assert_eq!(full.len(), MAX_SUMMARY + 1);
+        tail.push('x');
+        let err = rule.bind(&[&label, &tail, wide]).err().unwrap();
+        assert_eq!(err.to_string(), minimum);
+    }
+
     // A compact identity list expands into one object per column. A
     // literal limit and the same bound limit must agree before input.
     let fields = (0..275)

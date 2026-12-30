@@ -371,13 +371,11 @@ impl Write for SummaryBytes<'_> {
     }
 }
 
-// Columns is a nonempty object flattened into Summary. Its braces become
-// the report's braces. Even an empty ranking needs the following fields,
-// with a comma separating them from the criteria. Count only the encoding
-// required by the script, never an optional display preference.
+// Count the bound criteria using the script's own output format.
 pub(crate) fn check_bound_criteria(
     cols: &crate::plan::Columns,
     integers: JsonIntegers,
+    limit: GroupLimit,
 ) -> Result<()> {
     let counter = SummaryBytes {
         bytes: None,
@@ -390,16 +388,11 @@ pub(crate) fn check_bound_criteria(
         Err(e) if e.is_io() => anyhow::bail!("bound criteria alone exceed the 8 KiB summary limit"),
         result => result?,
     }
-    const FIELDS: usize = br#""rows":0,"matched":0,"groups":0,"top":[],"input_bytes":0,"#.len();
-    const MARKER: usize = br#""output_integers":"quote_wide","#.len();
-    // A counted input ends with at least ten bytes (["rows",0]).
-    let minimum = FIELDS
-        + usize::from(cols.filters.input_counted)
-        + if integers.is_numbers() { 0 } else { MARKER };
-    ensure!(
-        encoder.into_inner().remaining >= minimum,
-        "bound criteria and minimum report fields exceed the 8 KiB summary limit"
-    );
+    // Even the two-list form with both counts, limit and encoding
+    // marker needs less than 512 bytes beyond the criteria when empty.
+    if encoder.into_inner().remaining < 512 {
+        records::check_minimum(cols, integers, limit)?;
+    }
     Ok(())
 }
 

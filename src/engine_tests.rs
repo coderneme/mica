@@ -105,7 +105,10 @@ jsonl.group_by(.k,.n,.count,all,count_if(.n > .budget))"#,
         let ordered = plan::ordered_plan(&local)?;
         assert_eq!(ordered, expected);
         for mode in [Numbers, QuoteWide] {
-            assert_eq!(mode.encode(&ordered)?, mode.encode(&expected)?);
+            // A batch may quote wide bounds before sorting the keys.
+            // Compare every byte to formatting the sorted numeric plan.
+            let display = plan::display_plan(&local, mode)?;
+            assert_eq!(serde_json::to_string(&display)?, mode.encode(&expected)?);
         }
     }
     Ok(())

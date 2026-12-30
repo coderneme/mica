@@ -1586,12 +1586,19 @@ pub enum Local {
     Rows(Selection),
 }
 
-// Keep the sorted object keys used in CLI checks and plan diagnostics.
-// Reuse the pin encoder for typed plans and their descriptions. All
-// integers fit i64 or u64, so reading them back here preserves their value
-// before the caller applies the requested output format.
+// Plans use i64 and u64. Keep both exact for comparisons, without
+// applying the caller's choice of display format.
 pub fn ordered_plan(value: &impl Serialize) -> Result<serde_json::Value> {
-    Ok(serde_json::from_str(&JsonIntegers::Numbers.encode(value)?)?)
+    display_plan(value, JsonIntegers::Numbers)
+}
+
+// Sort object keys after encoding. A wide integer that needs quotes is
+// already a string when serde_json constructs the display tree.
+pub(crate) fn display_plan(
+    value: &impl Serialize,
+    mode: JsonIntegers,
+) -> Result<serde_json::Value> {
+    Ok(serde_json::from_str(&mode.encode(value)?)?)
 }
 
 impl Local {
@@ -2180,7 +2187,7 @@ impl Columns {
     // those values and an optional named key can contain arbitrary text.
     // Allow worst-case JSON escapes and another 2 KiB for at most ten
     // 40-byte identifiers, numeric bounds, field names and punctuation.
-    fn check_criteria(&self, integers: JsonIntegers) -> Result<()> {
+    fn check_criteria(&self, integers: JsonIntegers, limit: GroupLimit) -> Result<()> {
         const { assert!(5 * TEXT_LIMIT * 6 + 2048 <= MAX_SUMMARY) }
         if self.filters.required.is_none()
             && self.comparison.is_none()
@@ -2206,7 +2213,7 @@ impl Columns {
         {
             return Ok(());
         }
-        crate::stream::check_bound_criteria(self, integers)
+        crate::stream::check_bound_criteria(self, integers, limit)
     }
 
     pub(super) fn named_key(&self) -> Option<(&str, &str)> {

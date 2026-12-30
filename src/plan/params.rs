@@ -431,6 +431,7 @@ impl Parameters {
         if let Local::Report(Plan {
             query: Query::Records(cols),
             output_integers,
+            limit,
             ..
         }) = local
         {
@@ -483,7 +484,7 @@ impl Parameters {
             // Each use of a parameter appears in the summary, including
             // repeated text and JSON escaping. Reject impossible reports
             // before opening input. The complete report is checked again.
-            cols.check_criteria(*output_integers)?;
+            cols.check_criteria(*output_integers, *limit)?;
         }
         if let Some(upstream) = &self.upstream {
             local.check_matches(&upstream.0, &upstream.1)?;
@@ -859,6 +860,7 @@ impl Prepared {
         if let Local::Report(Plan {
             query: Query::Records(cols),
             output_integers,
+            limit,
             ..
         }) = &mut local
         {
@@ -923,7 +925,7 @@ impl Prepared {
             // incorporates a producer's metric takes a report parameter
             // and is checked with that metric after binding instead.
             if params.uses.is_empty() {
-                cols.check_criteria(*output_integers)?;
+                cols.check_criteria(*output_integers, *limit)?;
             }
         }
         Ok(Self { local, params })

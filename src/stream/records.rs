@@ -1152,6 +1152,13 @@ impl<'a> Rankings<'a> {
         }
     }
 
+    fn change_counts(&self) -> Option<ChangeCounts> {
+        match self {
+            Self::Changes { counts, .. } => Some(*counts),
+            _ => None,
+        }
+    }
+
     // Count each group that met all criteria, including those below K.
     fn offer(&mut self, item: Item<'a>, cols: &Columns, limit: GroupLimit) -> Option<Candidate> {
         match self {
@@ -1587,6 +1594,60 @@ struct Criteria<'a> {
     limit: Option<GroupLimit>,
 }
 
+fn report_limit(limit: GroupLimit, order: GroupOrder) -> Option<GroupLimit> {
+    (!matches!(limit, GroupLimit::Top(_))
+        || matches!(order, GroupOrder::Merged { .. })
+        || order.change_field().is_some())
+    .then_some(limit)
+}
+
+// Use the same empty ranking and field encodings as the final report.
+// Omit totals and other fields that can only increase its size.
+#[cold]
+pub(super) fn check_minimum(
+    cols: &Columns,
+    integers: JsonIntegers,
+    limit: GroupLimit,
+) -> Result<()> {
+    // Only grouped measures can have more than one list or a
+    // nonstandard cutoff field. All single aggregates emit [].
+    let order = match &cols.aggregate {
+        Aggregate::Group { measures, .. } => measures.rank_by(),
+        _ => GroupOrder::One(GroupField::Count),
+    };
+    let mut rankings = Rankings::new(order, cols.rank_source, 0);
+    let criteria = Criteria {
+        cols,
+        shares: None,
+        top_totals: None,
+        selected_limits: None,
+        prior_matched: cols.prior().map(|_| 0),
+        input_pairs: cols.filters.pair_before_filter().then_some(0),
+        change_counts: rankings.change_counts(),
+        overall: None,
+        limit: report_limit(limit, order),
+    };
+    // A counted stream ends with at least ["rows",0].
+    let input = super::Input {
+        rows: 0,
+        bytes: if cols.filters.input_counted { 10 } else { 0 },
+    };
+    let mut report = input.finish(0, 0, rankings.finish(limit, 0)?, criteria);
+    report.output_integers = integers;
+    let counter = SummaryBytes {
+        bytes: None,
+        integers,
+        remaining: super::MAX_SUMMARY,
+    };
+    let mut encoder = serde_json::Serializer::with_formatter(counter, integers);
+    match report.serialize(&mut encoder) {
+        Err(e) if e.is_io() => {
+            anyhow::bail!("bound criteria and minimum report fields exceed the 8 KiB summary limit")
+        }
+        result => result.map_err(Into::into),
+    }
+}
+
 pub(super) fn summarize(
     reader: &mut dyn Source,
     cols: &Columns,
@@ -1688,12 +1749,12 @@ fn reduce<T: Default + Copy>(
     // The compiled requirements also include cross-column filters and hits.
     let has_requirements = cols.filters.has_requirements();
     let has_bounds = !cols.per_group.is_empty();
+    let width = fields.group.columns().len();
     let mut scratch = String::new();
     let input = visit(reader, cols.filters.input_counted, |line, n| {
         let mut de = serde_json::Deserializer::from_str(line);
         // Keep short tuples on the stack. Only the active slots take part
         // in missing-field checks and in the key sent to the group table.
-        let width = fields.group.columns().len();
         let mut local = [const { Part::Missing }; GroupColumns::INLINE];
         let mut wide;
         let parts = if width <= local.len() {
@@ -2015,10 +2076,7 @@ fn rank<'a>(
             }
         }
     }
-    let change_counts = match &rankings {
-        Rankings::Changes { counts, .. } => Some(*counts),
-        _ => None,
-    };
+    let change_counts = rankings.change_counts();
     if let Some(bounds) = rules.require_groups {
         bounds.check_groups(groups)?;
     }
@@ -2061,10 +2119,7 @@ fn rank<'a>(
         input_pairs,
         change_counts,
         overall,
-        limit: (!matches!(limit, GroupLimit::Top(_))
-            || matches!(order, GroupOrder::Merged { .. })
-            || order.change_field().is_some())
-        .then_some(limit),
+        limit: report_limit(limit, order),
     };
     input
         .finish(matched, groups, top, criteria)

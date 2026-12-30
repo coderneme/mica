@@ -6017,6 +6017,23 @@ jsonl.require_group_keys(.decreases,$down)"""
         plain = self.cli("check", "--pin", "-e", rule, *opts)
         self.assertEqual(client.tool("check", script=rule, args=values, pin=True), plain)
 
+        # The serialized policy is one byte longer at k=10. A rejected
+        # binding must not issue a pin or create a waiting job.
+        review = rule.replace(".cents,1)", ".cents,with_ties($k))") + "\nawait llm.analyze()"
+        fits = ["label=" + "\x01"*127, "tail=" + "\x01"*8 + "ab", "id=9007199254740993", "k=9"]
+        too_big = [*fits[:-1], "k=10"]
+        first = client.tool("check", script=review, args=fits, pin=True)
+        self.assertTrue(first["plan"]["wait"])
+        self.assertEqual(first["plan"]["limit"], {"with_ties": 9})
+        opts = [part for value in too_big for part in ("--arg", value)]
+        self.assertEqual(self.cli("check", "--pin", "-e", review, *opts, code=1)["error"], reason)
+        with self.assertRaisesRegex(ValueError, reason):
+            client.tool("check", script=review, args=too_big, pin=True)
+        with self.assertRaisesRegex(ValueError, reason):
+            client.tool("submit", id="tied", input="files.jsonl", script=review, args=too_big)
+        self.assertIn("job not found", self.cli("show", "tied", code=1)["error"])
+        self.assertEqual(client.tool("check", script=review, args=fits, pin=True), first)
+
         # Require one fully stocked row for each site. The field descriptions
         # alone exceed the summary budget, even without any parameters.
         reason = "bound criteria alone exceed the 8 KiB summary limit"
