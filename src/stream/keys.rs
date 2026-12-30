@@ -78,29 +78,58 @@ impl GroupKeys {
 
 // Decode a delivered key through its checked schema. In particular a
 // decimal string in a text position stays text, even next to a wide ID.
-pub(crate) fn reference_key(key: &Value, columns: &[Selected]) -> anyhow::Result<String> {
-    use crate::integers::WideField;
-    use serde::de::DeserializeSeed;
-    let values = if columns.len() == 1 {
-        std::slice::from_ref(key)
-    } else {
-        key.as_array()
-            .context("expected a composite reference key")?
-            .as_slice()
-    };
-    ensure!(values.len() == columns.len(), "wrong reference key width");
-    let mut parts = Parts::new();
-    for (c, v) in columns.iter().zip(values) {
-        parts.push(match c.kind {
-            Kind::Text => Part::Text(Cow::Borrowed(
-                v.as_str()
-                    .filter(|s| valid_key(s))
-                    .context("invalid text reference key")?,
-            )),
-            Kind::Int => Part::Int(WideField(&c.field).deserialize(v)?),
-        });
+pub(crate) struct ReferenceKey<'a>(Parts<'a>);
+
+impl<'a> ReferenceKey<'a> {
+    pub(crate) fn decode(key: &'a Value, columns: &[Selected]) -> anyhow::Result<Self> {
+        use crate::integers::WideField;
+        use serde::de::DeserializeSeed;
+        let values = if columns.len() == 1 {
+            std::slice::from_ref(key)
+        } else {
+            key.as_array()
+                .context("expected a composite reference key")?
+                .as_slice()
+        };
+        ensure!(values.len() == columns.len(), "wrong reference key width");
+        let mut parts = Parts::new();
+        for (c, v) in columns.iter().zip(values) {
+            parts.push(match c.kind {
+                Kind::Text => Part::Text(Cow::Borrowed(
+                    v.as_str()
+                        .filter(|s| valid_key(s))
+                        .context("invalid text reference key")?,
+                )),
+                Kind::Int => Part::Int(WideField(&c.field).deserialize(v)?),
+            });
+        }
+        Ok(Self(parts))
     }
-    Ok(join(&mut parts, &mut String::new()).into_owned())
+
+    pub(crate) fn integer(&self, index: usize) -> anyhow::Result<i64> {
+        match self.0[index] {
+            Part::Int(n) => Ok(n),
+            _ => anyhow::bail!("expected an integer reference key component"),
+        }
+    }
+
+    pub(crate) fn text(&self, index: usize) -> anyhow::Result<&str> {
+        match &self.0[index] {
+            Part::Text(s) => Ok(s),
+            _ => anyhow::bail!("expected a text reference key component"),
+        }
+    }
+
+    pub(crate) fn into_key(self) -> String {
+        // Keep the assembled key without copying the joined bytes.
+        let mut joined = String::new();
+        join_parts(&self.0, &mut joined);
+        joined
+    }
+}
+
+pub(crate) fn reference_key(key: &Value, columns: &[Selected]) -> anyhow::Result<String> {
+    Ok(ReferenceKey::decode(key, columns)?.into_key())
 }
 
 // Unlike a quote_wide report, an independently chosen key uses native
@@ -132,7 +161,7 @@ pub(crate) fn named_key(key: &Value, columns: &[Selected]) -> anyhow::Result<Str
             ),
         });
     }
-    Ok(join(&mut parts, &mut String::new()).into_owned())
+    Ok(ReferenceKey(parts).into_key())
 }
 
 #[derive(Clone)]

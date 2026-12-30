@@ -2,7 +2,7 @@
 //! and period. Mica checks the shape, typed keys and required measures.
 //! same_metric also checks the bound row filters and the value column.
 use super::*;
-use crate::{integers::WideField, stream::reference_key, ExpectedRequest, InputSha256};
+use crate::{integers::WideField, stream::ReferenceKey, ExpectedRequest, InputSha256};
 use serde::{
     de::{value::MapAccessDeserializer, DeserializeSeed, MapAccess, Visitor},
     Deserializer,
@@ -379,6 +379,29 @@ fn rows_for_sum(
     Ok((hits + least, hits + most))
 }
 
+impl CountIf {
+    // A test on key columns alone is constant throughout one group.
+    // A non-key operand can vary independently on each contributing row.
+    fn key_match(&self, group: &GroupColumns, key: &ReferenceKey<'_>) -> Result<Option<bool>> {
+        let Some(i) = group.position(self.field()) else {
+            return Ok(None);
+        };
+        Ok(Some(match self {
+            Self::Equals(c) => key.text(i)? == c.value,
+            Self::CompareInt(c) => {
+                let Some(j) = group.position(&c.other) else {
+                    return Ok(None);
+                };
+                c.op.matches(key.integer(i)?, key.integer(j)?)
+            }
+            Self::AtLeast(_) | Self::Above(_) | Self::EqualsInt(_) => {
+                let n = key.integer(i)?;
+                self.hit_bounds().is_some_and(|range| range.contains(n))
+            }
+        }))
+    }
+}
+
 impl Report<'_> {
     fn check_metric(
         &self,
@@ -623,7 +646,10 @@ impl Report<'_> {
             }
             _ => None,
         };
-        let restricted = bounds.min != i64::MIN || bounds.max != i64::MAX;
+        // A cross-metric comparison can use a different summand today.
+        // Only the reference's own value column fixes a historical amount.
+        let value_key = self.value.as_deref().and_then(|v| group.position(v));
+        let test = self.indicator.as_ref().or(self.count_if.as_ref());
         let (mut minimum_rows, mut maximum_rows) = (0i128, 0i128);
         let mut values = BTreeMap::new();
         for Named(Item {
@@ -642,20 +668,50 @@ impl Report<'_> {
             if let (Some(range), Some(total)) = (sum_range, sum) {
                 ensure!(range.contains(total), "reference sum outside require_sum");
             }
+            let key = ReferenceKey::decode(&key, group.columns())?;
+            let bounds = if let Some(i) = value_key {
+                let n = key.integer(i)?;
+                ensure!(
+                    bounds.contains(n),
+                    "reference key is inconsistent with the row filters"
+                );
+                IntegerBounds { min: n, max: n }
+            } else {
+                bounds
+            };
+            let restricted = bounds.min != i64::MIN || bounds.max != i64::MAX;
+            let hit = match test {
+                Some(t) => t.key_match(group, &key)?,
+                None => None,
+            };
+            if let (true, Some(hit)) = (conditional, hit) {
+                ensure!(
+                    (count != Some(0)) == hit,
+                    "reference count_if contradicts the group key"
+                );
+            }
             if let Some(peak) = max {
                 ensure!(
                     bounds.contains(peak),
                     "reference max is inconsistent with the row filters"
                 );
             }
-            if let Some(n) = count.filter(|_| !conditional) {
+            // If every row hits, the conditional count is the exact group size.
+            if let Some(n) = count.filter(|_| !conditional || hit == Some(true)) {
                 ensure!(n > 0, "an ordinary group count must be positive");
                 minimum_rows += i128::from(n);
+                maximum_rows += i128::from(n);
                 if indicator {
                     ensure!(
                         sum.is_some_and(|s| (0..=i64::from(n)).contains(&s)),
                         "invalid reference indicator total"
                     );
+                    if let Some(hit) = hit {
+                        ensure!(
+                            sum == Some(if hit { i64::from(n) } else { 0 }),
+                            "reference indicator contradicts the group key"
+                        );
+                    }
                 } else if let Some(s) = sum.filter(|_| restricted) {
                     let min = i128::from(n) * i128::from(bounds.min);
                     let max = i128::from(n) * i128::from(bounds.max);
@@ -685,9 +741,7 @@ impl Report<'_> {
                 rule.check_growth_base(base)?;
             }
             ensure!(
-                values
-                    .insert(reference_key(&key, group.columns())?, measures)
-                    .is_none(),
+                values.insert(key.into_key(), measures).is_none(),
                 "duplicate reference key"
             );
         }

@@ -131,7 +131,8 @@ case "$mode" in
             tests::report_bound_reuses_statistics_and_checks_indicator tests::bind_saved_reference_once_per_argument \
             tests::saved_conditional_counts_keep_zero_and_net_totals tests::saved_hit_counts_must_fit_the_sums_and_row_budget \
             tests::same_metric_checks_only_the_requested_measures tests::same_metric_matches_typed_filters_after_binding \
-            tests::reference_items_require_named_measures tests::reference_filters_must_explain_unmatched_rows tests::reference_ranges_cover_every_group \
+            tests::reference_items_require_named_measures tests::reference_filters_must_explain_unmatched_rows tests::reference_measures_follow_typed_keys \
+            tests::reference_ranges_cover_every_group \
             tests::prior_rows_span_parts_and_preserve_exact_ids tests::prior_rows_compare_means_counts_and_shares \
             tests::prior_count_precedes_cutoff_and_ties tests::prior_count_checks_population_and_budget tests::prior_count_uses_checked_report_counts \
             tests::prior_count_checks_the_prior_predicate \

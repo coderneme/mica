@@ -4316,6 +4316,79 @@ jsonl.at_least(.count,same_metric($old))";
 }
 
 #[test]
+fn reference_measures_follow_typed_keys() -> Result<()> {
+    use serde_json::{json, Value};
+    let check = |source: &str, rows: &str, field: &str, changed: Value| -> Result<()> {
+        let prior = Program::compile(&format!("{source}\njsonl.report(\"quote_wide\")"))?;
+        let good: Value = serde_json::from_slice(&prior.run(rows.as_bytes())?)?;
+        let mut bad = good.clone();
+        bad["top"][0][field] = changed;
+        for mode in ["same_metric", "per_group"] {
+            let program =
+                Template::compile(&format!("{source}\njsonl.above(.{field},{mode}($old))"))?;
+            let bind = |report: &Value| program.bind(&[&format!("old={report}")]);
+            assert!(bind(&bad).is_err(), "{mode}: {bad}");
+            let original = bind(&good)?;
+            assert_eq!(original.counts(rows.as_bytes())?.groups, 0);
+        }
+        Ok(())
+    };
+
+    // Even with no count, a subtotal for a fixed price must be an exact
+    // multiple of that price. Both groups must fit in the matched rows.
+    let amounts = r#"{"price":-3}
+{"price":-3}
+{"price":0}"#;
+    let prices = "jsonl.sum_by(.price:int,.price,all)";
+    check(prices, amounts, "sum", json!(-1))?;
+    let refunds = "{\"price\":-3}\n{\"price\":-3}";
+    check(prices, refunds, "sum", json!(-5))?;
+    check(prices, refunds, "sum", json!(-9))?;
+    check(
+        "jsonl.max_by(.price:int,.price,all)",
+        refunds,
+        "max",
+        json!(-2),
+    )?;
+
+    let rows = "{\"state\":\"late\",\"ms\":7,\"limit\":5,\"fee\":0}\n".repeat(2);
+    check(
+        "jsonl.group_by([.state,.ms:int],indicator(.state == \"late\"),.mean,all)",
+        &rows,
+        "sum",
+        json!(1),
+    )?;
+    check(
+        "jsonl.group_by([.limit:int,.ms:int],.fee,.sum,all,count_if(.ms > .limit))",
+        &rows,
+        "count",
+        json!(1),
+    )?;
+    check(
+        "jsonl.group_by(.ms:int,.fee,.sum,all,count_if(.ms == 6))",
+        &rows,
+        "count",
+        json!(1),
+    )?;
+
+    // One operand outside the key allows a partial hit. A different
+    // current summand must not constrain the prior report.
+    let rows = b"{\"ms\":7,\"limit\":5,\"fee\":3}\n{\"ms\":7,\"limit\":9,\"fee\":4}";
+    let producer = Program::compile(
+        "jsonl.group_by(.ms:int,.fee,.sum,all,count_if(.ms > .limit))\njsonl.report(\"quote_wide\")"
+    )?;
+    let report = String::from_utf8(producer.run(rows.as_slice())?)?;
+    let consumer=Template::compile(
+        "jsonl.group_by(.ms:int,.ms,.sum,all,count_if(.ms > .limit))\njsonl.above(.sum,per_group($old))"
+    )?;
+    let now = consumer.bind(&[&format!("old={report}")])?;
+    let output: Value = serde_json::from_slice(&now.run(rows.as_slice())?)?;
+    assert_eq!(output["top"][0]["sum"], 14);
+    assert_eq!(output["top"][0]["count"], 1);
+    Ok(())
+}
+
+#[test]
 fn reference_ranges_cover_every_group() -> Result<()> {
     use serde_json::{json, Value};
     let rows = br#"{"k":"a","seq":1,"n":0,"floor":0}

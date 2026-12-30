@@ -677,6 +677,8 @@ If two payments each meet a minimum of 100, a forwarded total of 100 would make 
 
 The reference may also record `require_range` checks. A ceiling of `9007199254740995` on the prior observations rules out a forwarded peak of `9007199254740996`, even if that would hide an increase of one. Mica uses each fixed endpoint on the value column. A bound supplied by another column needs the original rows. A `complete` interval must cover `rows` before filtering. A range on `.sum` applies to each finished group, including groups that would miss the current cutoff. The current period can have different limits.
 
+When the reference groups by its own value column, the key fixes the value of every contributing row. Three rows at price `3002399751580331` have a sum of `9007199254740993`. Rounding just this sum down by one can make unchanged sales look like growth. Mica rejects that reference when binding `same_metric` or `per_group`. It also checks the maximum against the key. If the key determines every operand of an `indicator` or `count_if`, the whole group must hit or miss. A test on a non-key column can still match some rows. Keep checking the approved digest even when the figures agree.
+
 Applying JavaScript `String(Number(sum))` to the budgets alone changes which account needs review. Here the rule is strictly greater than the budget.
 
 | Account | Usage | Budget | Converted budget | Review with original | Review after conversion |

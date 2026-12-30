@@ -2950,6 +2950,24 @@ return report(run, review, reply)"""
         def arg(report):
             return "prior=" + json.dumps(report, separators=(",", ":"))
 
+        # Each price fits in binary64. Only the subtotal loses a unit.
+        prices = "jsonl.group_by([.service,.price:int],.price,.sum,all)"
+        rows = b'{"service":"ship","price":3002399751580331}\n' * 3
+        prior_prices = baseline(prices, rows)
+        item, = prior_prices["top"]
+        self.assertEqual(item["sum"], "9007199254740993")
+        rounded_prices = dict(prior_prices, top=[dict(item, sum=str(int(float(item["sum"]))))])
+        rise = prices + "\njsonl.above(.sum,same_metric($prior))"
+        checked = m.tool("check", script=rise, args=[arg(prior_prices)], pin=True)
+        with self.assertRaisesRegex(ValueError, "reference sum"):
+            m.tool("check", script=rise, args=[arg(rounded_prices)], pin=True)
+        self.assertEqual(self.cli("check", "--pin", "-e", rise, "--arg", arg(prior_prices)), checked)
+        failed = sp.run([*self.args, "run", "-e", rise, "--arg", arg(rounded_prices)],
+                        input=rows, capture_output=True)
+        self.assertEqual((failed.returncode, failed.stdout), (1, b""))
+        self.assertIn("reference sum", json.loads(failed.stderr)["error"])
+
+
         # Two payments at the minimum. Forwarding just the sum through
         # binary64 turns a decline of one into an apparent increase of one.
         floor = 2**53 + 1
