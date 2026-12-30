@@ -1224,6 +1224,22 @@ The same test finds files that grew. Have the host pair the [old](examples/files
 * [Preserve both integers](#reading-integers-forwarded-by-a-host) before forwarding. JavaScript may already have read an unquoted `9007199254740993` as `9007199254740992`. Converting that value to `BigInt` still misses the overrun.
 * Check `"indicator":{"compare_int":{"field":"duration_ms","op":"above","other":"budget_ms"}}` in the plan and report. For a conditional count, look inside `count_if`. For a row filter, look at the top level. Rust hosts inspect `above` and `compare_int` on `MatchConditions` and `RowRequirement` and use `CountIf::Above` or `CountIf::CompareInt` for a measure. Verify operand order, operator, units and the source of the budget.
 
+**Check whether any row can match.** Suppose a service should go to review when a call exceeds its limit. The following rule also requires the warning threshold to be at least the elapsed time. The three tests together make a match impossible.
+
+```mica
+jsonl.above(.duration_ms, .limit_ms)
+jsonl.at_least(.limit_ms, .warn_ms)
+jsonl.at_least(.warn_ms, .duration_ms)
+jsonl.count_by(.service, 1)
+await llm.analyze()
+```
+
+`check` points to the strict comparison on line 1 and shows `.duration_ms > .limit_ms >= .warn_ms >= .duration_ms`. Submission fails before a job is created. If the last comparison was unintended, remove it and approve the revised rule. A valid rule can still return an empty ranking and finish without waiting.
+
+* Mica follows integer column comparisons through `>=`, `>` and either direction of `==`. A loop of inclusive comparisons allows equality. A strict step makes the loop impossible.
+* Column bounds in `require_range` apply to every row. For example, requiring `paid <= invoiced <= approved` rules out filtering for `paid > approved`. Each `require_row` is checked separately against the ranges. Different rows can satisfy different requirements.
+* A zero-hit `count_if` can still have a sum, and a zero-hit `indicator` keeps its denominator. A conflicting comparison matters when the rule requires positive hits. This check does not prove that matching input exists.
+
 ### Rank by two measures
 
 Which extension has the most files in the [inventory](examples/files.jsonl)? When counts tie, review the larger total first. Both `css` and `js` have two files. With `.count` alone, `css` wins by key. With `.sum` alone, `map` wins with just one file. To put the 6,144 bytes of `js` ahead of the 1,984 bytes of `css`, list both measures in priority order.

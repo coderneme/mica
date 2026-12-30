@@ -29,18 +29,6 @@ pub struct ColumnTest {
     pub other: String,
 }
 
-impl ColumnTest {
-    // Only reason about this pair. For example a > b conflicts with
-    // b >= a, while a >= b and b >= a can both hold at equality.
-    fn conflicts(&self, left: &str, op: ColumnOp, right: &str) -> bool {
-        use ColumnOp::{Above, Equals};
-        if self.field == left && self.other == right {
-            return matches!((self.op, op), (Above, Equals) | (Equals, Above));
-        }
-        self.field == right && self.other == left && (self.op == Above || op == Above)
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Purpose {
     Range,
@@ -64,41 +52,152 @@ impl InputRequirements {
     }
 }
 
-impl Predicates {
-    pub(super) fn excludes_pair(
-        &self,
-        row: &RowRequirement,
-        test: &ColumnTest,
-    ) -> Option<&'static str> {
-        for range in self.required_ranges() {
-            if let InputBound::Field { field } = &range.bounds.min {
-                if test.conflicts(&range.field, ColumnOp::AtLeast, field) {
-                    return Some("jsonl.require_range");
+impl RequiredLayout {
+    // A column needs one more level than its lower bound for >, and
+    // the same level suffices for >= or ==. Equality can raise either end.
+    // These are relative ranks, never arithmetic on the input integers.
+    fn cycle(&self, scope: Purpose) -> Option<Vec<ColumnCheck>> {
+        let edges = self.comparisons.iter().filter(|c| {
+            c.purpose == Purpose::Range
+                || c.purpose == scope
+                || (scope == Purpose::Measure && c.purpose == Purpose::Filter)
+        });
+        if self.comparisons.len() < 2
+            || !edges.clone().any(|c| c.op == ColumnOp::Above)
+            || edges.clone().nth(1).is_none()
+        {
+            return None;
+        }
+
+        // Without a strict cycle the longest necessary path is simple,
+        // so at most N-1 passes can raise a rank among N columns.
+        let mut ranks = vec![(0, None); self.fields.len()];
+        let mut last = 0;
+        for _ in 0..ranks.len() {
+            let mut changed = None;
+            for mut edge in edges.clone().copied() {
+                if edge.op == ColumnOp::Equals && ranks[edge.left].0 > ranks[edge.right].0 {
+                    std::mem::swap(&mut edge.left, &mut edge.right);
+                }
+                let needed = ranks[edge.right].0 + usize::from(edge.op == ColumnOp::Above);
+                if needed > ranks[edge.left].0 {
+                    ranks[edge.left] = (needed, Some(edge));
+                    changed = Some(edge.left);
                 }
             }
-            if let InputBound::Field { field } = &range.bounds.max {
-                if test.conflicts(field, ColumnOp::AtLeast, &range.field) {
-                    return Some("jsonl.require_range");
+            last = changed?;
+        }
+
+        // Follow the reasons past any dependent columns into the cycle.
+        // Start the diagnostic at a strict comparison from the script.
+        for _ in 0..ranks.len() {
+            last = ranks[last].1?.right;
+        }
+        let mut path = Vec::new();
+        let mut at = last;
+        loop {
+            let edge = ranks[at].1?;
+            path.push(edge);
+            at = edge.right;
+            if at == last {
+                break;
+            }
+        }
+        let strict = path.iter().position(|c| c.op == ColumnOp::Above)?;
+        path.rotate_left(strict);
+        Some(path)
+    }
+
+    // Look up the strict comparison only on failure. The left operand is
+    // unique within a filter or one require_row, even after canonical sorting.
+    #[cold]
+    fn conflict(&self, source: &str, path: &[ColumnCheck]) -> Result<()> {
+        use std::fmt::Write;
+        let first = path[0];
+        let field = &self.fields[first.left].name;
+        let mut reason = format!(".{field}");
+        for edge in path {
+            let op = match edge.op {
+                ColumnOp::Above => ">",
+                ColumnOp::AtLeast => ">=",
+                ColumnOp::Equals => "==",
+            };
+            write!(reason, " {op} .{}", self.fields[edge.right].name)?;
+        }
+        if path.iter().any(|c| c.purpose == Purpose::Range) {
+            reason.push_str(" (including jsonl.require_range)");
+        }
+        let source = syntax::without_comments(source);
+        let mut calls = Calls::new(&source, 1);
+        let mut row = 0;
+        while let Some(Call { head, args, .. }) = calls.next()? {
+            let (op, start) = head
+                .split_once('=')
+                .map_or((head, 0), |(_, rhs)| (rhs.trim(), 1));
+            if op == "jsonl.require_row" {
+                if first.purpose == Purpose::Required(row) {
+                    for (i, arg) in args.iter().enumerate().skip(start) {
+                        if arg
+                            .split(">")
+                            .is_some_and(|(a, _)| a.text.strip_prefix('.') == Some(field))
+                        {
+                            bail!(
+                                "line {}, argument {}: jsonl.require_row #{} cannot match: {reason}",
+                                arg.line,
+                                i + 1,
+                                row + 1
+                            );
+                        }
+                    }
+                }
+                row += 1;
+            } else if first.purpose == Purpose::Filter && op == "jsonl.above" {
+                if let Some(arg) = args
+                    .get(start)
+                    .filter(|a| a.text.strip_prefix('.') == Some(field))
+                {
+                    bail!(
+                        "line {}, argument {}: row filter cannot match: {reason}",
+                        arg.line,
+                        start + 1
+                    );
                 }
             }
         }
-        row.compare_int
-            .iter()
-            .any(|p| test.conflicts(&p.field, p.op, &p.other))
-            .then_some("integer comparison")
+        bail!("column comparisons cannot match: {reason}")
     }
+}
 
-    fn check_pairs(&self, row: &RowRequirement, role: impl std::fmt::Display) -> Result<()> {
-        for pair in &row.compare_int {
-            if let Some(why) = self.excludes_pair(row, pair) {
-                bail!(
-                    "{role}: comparison of .{} and .{} conflicts with {why}",
-                    pair.field,
-                    pair.other
-                );
+impl Predicates {
+    pub(super) fn check_pairs(&self, source: &str) -> Result<()> {
+        let Some(r) = &self.required else {
+            return Ok(());
+        };
+        // Ranges apply to every row. Two presence requirements may be
+        // satisfied by different rows, and neither has to pass the filter.
+        for scope in
+            std::iter::once(Purpose::Filter).chain((0..r.require_rows.len()).map(Purpose::Required))
+        {
+            if let Some(path) = r.layout.cycle(scope) {
+                return r.layout.conflict(source, &path);
             }
         }
         Ok(())
+    }
+
+    // Only the existing positive-hit checks use this fact. A zero-hit
+    // count or share can still have a valid total or denominator.
+    pub(super) fn excluded_measure(&self) -> Option<&'static str> {
+        let path = self.required.as_ref()?.layout.cycle(Purpose::Measure)?;
+        // A contradiction among the filters alone has its own diagnostic.
+        if !path.iter().any(|c| c.purpose == Purpose::Measure) {
+            return None;
+        }
+        Some(if path.iter().any(|c| c.purpose == Purpose::Range) {
+            "jsonl.require_range"
+        } else {
+            "integer comparison"
+        })
     }
 
     pub(crate) fn comparisons(&self) -> &[ColumnCheck] {
@@ -110,21 +209,17 @@ impl Predicates {
     // Positions are final only once all roles (including private bounds,
     // row requirements and the measure) have been registered. The compiled
     // layout is shared across bindings. Only scalar values can be rebound.
-    pub(super) fn indexed(self, measure: Option<&CountIf>) -> Result<Self> {
+    pub(super) fn indexed(self, measure: Option<&CountIf>) -> Self {
         if self.required.is_none()
             && self.row.compare_int.is_empty()
             && !matches!(measure, Some(CountIf::CompareInt(_)))
         {
-            return Ok(self);
+            return self;
         }
         self.index_fields(measure)
     }
 
-    fn index_fields(mut self, measure: Option<&CountIf>) -> Result<Self> {
-        self.check_pairs(&self.row, "row filter")?;
-        for (i, row) in self.required_rows().iter().enumerate() {
-            self.check_pairs(row, format_args!("jsonl.require_row #{}", i + 1))?;
-        }
+    fn index_fields(mut self, measure: Option<&CountIf>) -> Self {
         let pair = match measure {
             Some(CountIf::CompareInt(pair)) => Some(pair),
             _ => None,
@@ -133,7 +228,7 @@ impl Predicates {
             self.required.get_or_insert_default().register_pair(test);
         }
         let Some(r) = &mut self.required else {
-            return Ok(self);
+            return self;
         };
         let layout = Arc::make_mut(&mut r.layout);
         let slot = |name: &str| {
@@ -171,6 +266,6 @@ impl Predicates {
         if let Some(test) = pair {
             compare(test, Purpose::Measure);
         }
-        Ok(self)
+        self
     }
 }

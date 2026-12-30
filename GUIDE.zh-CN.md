@@ -1224,6 +1224,22 @@ jsonl.above(.mean, ratio(1, 2))'
 * 转发前按[大整数约定](#读回宿主转发的大整数)保留两列。JavaScript 读入未加引号的 `9007199254740993` 后可能已经得到 `9007199254740992`。此时再转 `BigInt` 也会漏掉一次超限。
 * 在计划和报告中核对 `"indicator":{"compare_int":{"field":"duration_ms","op":"above","other":"budget_ms"}}`。只限制计数时检查 `count_if` 内的条件，筛行时检查顶层。Rust 宿主在 `MatchConditions` 和 `RowRequirement` 检查 `above` 和 `compare_int`，在指标中检查 `CountIf::Above` 或 `CountIf::CompareInt`。同时核对左右列、运算符、单位和时限来源。
 
+**先检查是否有可能命中。** 假设服务只要出现超时就要复核。下面的规则还要求预警线不低于实际耗时。三个条件放在一起，任何记录都无法命中。
+
+```mica
+jsonl.above(.duration_ms, .limit_ms)
+jsonl.at_least(.limit_ms, .warn_ms)
+jsonl.at_least(.warn_ms, .duration_ms)
+jsonl.count_by(.service, 1)
+await llm.analyze()
+```
+
+`check` 会指出第 1 行的严格比较，列出 `.duration_ms > .limit_ms >= .warn_ms >= .duration_ms`。提交失败，不创建任务。如果最后一个比较是误加的，删去后重新核准规则。有效规则在实际数据上仍可能得到空榜，直接完成而无需等待。
+
+* Mica 沿同一行的整数列追踪 `>=`、`>` 和两个方向的 `==`。绕一圈都允许相等时，各列可以取相同值。只要其中一步要求严格大于，就会矛盾。
+* `require_range` 的列边界对每一行都有效。例如，要求付款额不超过发票额，发票额不超过批准额，再筛选付款额超过批准额的行，就会报错。每条 `require_row` 分别结合范围条件检查，不同要求可以由不同行满足。
+* `count_if` 零命中时仍可有合计，`indicator` 零命中时仍保留分母。只有规则要求正命中时，指标中的冲突才影响交付。通过这项检查不能保证实际存在匹配数据。
+
 ### 按两项排序
 
 [文件清单](examples/files.jsonl)中，哪种扩展名的文件最多？数量相同时，优先复核总字节数较大的那种。`css` 和 `js` 都有两个文件。单按 `.count` 排名，`css` 因为键名靠前胜出。单按 `.sum` 排名，只有一个文件的 `map` 胜出。要让 `js` 的 6,144 字节排在 `css` 的 1,984 字节前面，把两项按优先级写在一起。

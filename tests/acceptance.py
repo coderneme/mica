@@ -3772,6 +3772,35 @@ reply = await llm.analyze(review)
 return report(run, review, reply)"""
         m = MCP(self.args)
         self.addCleanup(m.close)
+        # A contradictory rule must not complete as if every call were on time.
+        cycle = """jsonl.above(.duration_ms,.budget_ms)
+jsonl.at_least(.budget_ms,.warn_ms)
+jsonl.at_least(.warn_ms,.duration_ms)
+jsonl.count_by(.signature,1)
+await llm.analyze()"""
+        message = self.cli("check", "--pin", "-e", cycle, code=1)["error"]
+        self.assertIn("line 1, argument 1", message)
+        self.assertIn(".duration_ms > .budget_ms >= .warn_ms >= .duration_ms", message)
+        path = self.inputs / "limits.jsonl"
+        path.write_text('{"signature":"auth","duration_ms":90,"budget_ms":90,"warn_ms":90}\n')
+        with self.assertRaisesRegex(ValueError, "row filter cannot match"):
+            m.tool("check", script=cycle, pin=True)
+        with self.assertRaisesRegex(ValueError, "row filter cannot match"):
+            m.tool("submit", id="limits", input=path.name, script=cycle)
+        with self.assertRaisesRegex(ValueError, "job not found"):
+            m.tool("show", id="limits")
+
+        # A valid rule can still have no hits, or wait on a tie at the limit.
+        valid = cycle.replace("jsonl.at_least(.warn_ms,.duration_ms)\n", "")
+        empty = m.tool("submit", id="limits", input=path.name, script=valid)
+        self.assertEqual((empty["state"], empty["summary"]["top"]), ("done", []))
+        inclusive = cycle.replace("above", "at_least")
+        pinned = m.tool("check", script=inclusive, pin=True)
+        self.assertEqual(pinned, self.cli("check", "--pin", "-e", inclusive))
+        tied = m.tool("submit", id="tie", input=path.name, program_sha256=pinned["program_sha256"])
+        self.assertEqual((tied["state"], tied["summary"]["top"]), ("waiting", [dict(key="auth", count=1)]))
+        m.tool("resolve", id="tie", request=tied["request"], answer="checked")
+
         sender = self.home/"forward.mica"
         sender.write_text(over)
         command = ["check", "--from-select", sender, "--preserve-matches", "--pin", "-e", rule]

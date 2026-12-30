@@ -1741,6 +1741,35 @@ fn pair_checks_keep_all_observations() -> Result<()> {
     let opposite = format!("jsonl.at_least(.budget,.ms)\n{by_share}");
     assert_eq!(run(&Program::compile(&opposite)?)?["top"][0]["sum"], 0);
     assert!(Program::compile(&format!("{opposite}\njsonl.above(.sum,0)")).is_err());
+
+    // A forced zero affects the hit count, not the unfiltered sum or population.
+    let base = "jsonl.at_least(.cap,.budget)\njsonl.at_least(.budget,.ms)";
+    let row = br#"{"k":"a","ms":3,"budget":4,"cap":5}"#.as_slice();
+    for (measure, expected, bound) in [
+        (
+            ".ms,.sum,all,count_if(.ms > .cap)",
+            json!({"key":"a","count":0,"sum":3}),
+            ".count",
+        ),
+        (
+            "indicator(.ms > .cap),.mean,all",
+            json!({"key":"a","count":1,"sum":0}),
+            ".sum",
+        ),
+    ] {
+        let source = format!("{base}\njsonl.group_by(.k,{measure})\njsonl.at_least({bound},$min)");
+        let template = Template::compile(&source)?;
+        let result = template.bind(&["min=0"])?.run(row)?;
+        assert_eq!(
+            serde_json::from_slice::<Value>(&result)?["top"][0],
+            expected
+        );
+        assert!(template.bind(&["min=1"]).is_err());
+    }
+    // The strict edge can belong to the filter, not the measure.
+    let source = "jsonl.above(.ms,.budget)\njsonl.at_least(.budget,.min)\njsonl.group_by(.k,indicator(.min == .ms),.mean,all)";
+    Program::compile(source)?;
+    assert!(Program::compile(&format!("{source}\njsonl.above(.mean,0)")).is_err());
     Ok(())
 }
 
@@ -1817,6 +1846,75 @@ fn column_filter_coverage_and_errors() -> Result<()> {
             "{bad}"
         );
     }
+
+    // All order types of three integers have a representative in 0..3.
+    // Enumerate actual values independently of the compiler's proof.
+    type Compare = fn(i32, i32) -> bool;
+    let ops: [(&str, Compare); 3] = [
+        ("above", |a, b| a > b),
+        ("at_least", |a, b| a >= b),
+        ("equals", |a, b| a == b),
+    ];
+    let mut accepted = 0;
+    for (a, ab) in ops {
+        for (b, bc) in ops {
+            for (c, ca) in ops {
+                let possible = (0..3)
+                    .any(|x| (0..3).any(|y| (0..3).any(|z| ab(x, y) && bc(y, z) && ca(z, x))));
+                let source =
+                    format!("jsonl.{a}(.x,.y)\njsonl.{b}(.y,.z)\njsonl.{c}(.z,.x)\n{tail}");
+                let compiled = Template::compile(&source);
+                assert_eq!(compiled.is_ok(), possible, "{source}");
+                if let Err(e) = compiled {
+                    assert!(e.to_string().contains("row filter cannot match"), "{e}");
+                } else {
+                    accepted += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(accepted, 8);
+
+    let ranges =
+        "jsonl.require_range(.paid,0,.invoiced)\njsonl.require_range(.invoiced,0,.approved)";
+    let rule = format!("{ranges}\njsonl.above(.paid,.approved)\njsonl.sum_by(.supplier,.paid,all)");
+    let message = Program::compile(&rule).err().unwrap().to_string();
+    assert!(message.contains("line 3, argument 1"));
+    assert!(message.contains(".paid > .approved >= .invoiced >= .paid"));
+    // The second requirement depends on a range declared later.
+    let required = format!(
+        "jsonl.require_row(.paid == 1)\njsonl.require_row(.k == \"a\",\n# overpayment\n .paid > .approved)\n{ranges}\n{select}"
+    );
+    let message = Template::compile(&required).err().unwrap().to_string();
+    assert!(
+        message.contains("line 4, argument 2: jsonl.require_row #2"),
+        "{message}"
+    );
+    assert!(message.contains("jsonl.require_range"));
+
+    // The equality is traversed right to left. Point at the actual
+    // operand in the named form even across comments and line breaks.
+    let reversed = "rows = jsonl.read(run)
+low = jsonl.require_range(rows,.x,.y,10)
+high = jsonl.require_range(low,.z,.w,10)
+linked = jsonl.equals(high,.z,.y)
+hits = jsonl.above(linked,
+# compare the endpoints
+ .w,.x)
+groups = jsonl.count_by(hits,.k,1)
+return report(run,groups)";
+    let message = Program::compile(reversed).err().unwrap().to_string();
+    assert!(message.contains("line 7, argument 2"), "{message}");
+    assert!(message.contains(".w > .x >= .y == .z >= .w"), "{message}");
+
+    // Neither the filter nor another requirement has to use the same row.
+    let source = "jsonl.require_row(.x > .y)\njsonl.require_row(.y >= .z)\njsonl.equals(.z,.x)";
+    let bytes = b"{\"k\":\"a\",\"x\":2,\"y\":1,\"z\":3}\n{\"k\":\"a\",\"x\":1,\"y\":3,\"z\":2}\n";
+    let result = Program::compile(&format!("{source}\n{tail}"))?.run(&bytes[..])?;
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&result)?["matched"],
+        0
+    );
     Ok(())
 }
 

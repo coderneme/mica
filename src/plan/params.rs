@@ -840,6 +840,9 @@ impl Prepared {
             ..Parameters::default()
         };
         let mut local = super::pipeline(source, lookup, &mut params)?;
+        if let Some(filters) = local.input_filters() {
+            filters.check_pairs(source)?;
+        }
         if let Local::Report(Plan {
             query: Query::Records(cols),
             output_integers,

@@ -1758,7 +1758,7 @@ impl Selection {
             select,
             output_integers,
             output_counted,
-            filters: filters.indexed(None)?,
+            filters: filters.indexed(None),
         })
     }
 }
@@ -2232,7 +2232,7 @@ impl Columns {
         test: &'a CountIf,
     ) -> Option<(&'a str, &'static str)> {
         let comparison = match test {
-            CountIf::CompareInt(c) => self.filters.excludes_pair(row, c),
+            CountIf::CompareInt(_) => self.filters.excluded_measure(),
             CountIf::Equals(c) if row.excludes(&c.field, &c.value) => Some("jsonl.equals"),
             CountIf::Above(c) if c.value == i64::MAX => Some("signed 64-bit maximum"),
             CountIf::Above(c)
@@ -3155,7 +3155,7 @@ impl Predicates {
             Aggregate::Group { measures, .. } => measures.test(),
             _ => None,
         };
-        let filters = std::mem::take(self).indexed(test)?;
+        let filters = std::mem::take(self).indexed(test);
         let mut columns = Columns {
             aggregate,
             require_sum: None,
