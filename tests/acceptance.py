@@ -5809,6 +5809,20 @@ jsonl.require_group_keys(.decreases,$down)"""
                           b'{"groups":1,"top":[{"key":"a","sum":92,"su\\u006d":2}]}'):
             with self.assertRaisesRegex(ValueError, "duplicate"):
                 read_report(b'{"id":"peak",' + ambiguous[1:] + b"\n", "peak", rankings=True)
+        # A forwarded decimal can round down to the exact budget in binary64.
+        # Reject the token before a host decides whether the peak exceeds it.
+        def peak(token):
+            return b'{"id":"peak","groups":1,"top":[{"key":"a","max":' + token + b'}]}\n'
+
+        self.assertEqual(json.loads(peak(b"9007199254740993.0"))["top"][0]["max"], 2**53)
+        for token in (b"9007199254740993.0", b"9.007199254740993e15", b"1e400",
+                      b"NaN", b"Infinity", b"-Infinity"):
+            with self.assertRaisesRegex(ValueError, "JSON integer"):
+                read_report(peak(token), "peak", rankings=True)
+        for token, want in [(b"9007199254740993", 2**53+1), (b'"9007199254740993"', str(2**53+1))]:
+            value = read_report(peak(token), "peak", rankings=True)["top"][0]["max"]
+            self.assertIs(type(value), type(want))
+            self.assertEqual(value, want)
         self.assertIn("2 qualifying groups", json.loads(lines[1])["error"])
         self.assertIn("mismatch", json.loads(lines[2])["error"])
         separate = read_report(lines[3], "pair", approvals["pair"], rankings=True)

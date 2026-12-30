@@ -14,9 +14,19 @@ def unique_fields(pairs):
     return obj
 
 
+def reject_number(token):
+    raise ValueError("expected a JSON integer in the Mica reply")
+
+
+# A session can return many short reports. Reuse the decoder, keeping
+# duplicate checks at every depth and exact integers throughout.
+_REPLY = json.JSONDecoder(object_pairs_hook=unique_fields, parse_float=reject_number,
+                          parse_constant=reject_number)
+
+
 def decode_reply(wire):
-    """Reject ambiguous IDs and values, including in nested ranking entries."""
-    return json.loads(wire, object_pairs_hook=unique_fields)
+    """Decode a UTF-8 reply without rounding a forwarded number."""
+    return _REPLY.decode(wire if isinstance(wire, str) else wire.decode("utf-8"))
 
 
 def read_batch(wire, array_sha256, program_sha256=None):
