@@ -7,6 +7,7 @@ use serde_json::value::RawValue;
 use std::{
     collections::{hash_map::Entry, HashMap, HashSet},
     io::{BufRead, Read, Write},
+    ops::Range,
     rc::Rc,
 };
 
@@ -110,8 +111,6 @@ impl Script {
 #[derive(Serialize)]
 struct Output<T> {
     scripts_compiled: usize,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    input_scans: Option<usize>,
     items: Vec<T>,
 }
 
@@ -182,7 +181,6 @@ pub fn check_scripts(input: impl Read, integers: JsonIntegers, pin: bool) -> Res
     }
     Output {
         scripts_compiled: templates.len(),
-        input_scans: None,
         items,
     }
     .encode()
@@ -236,19 +234,66 @@ fn reports(
     }
     let scripts_compiled = templates.len();
     drop(templates);
-    let mut items = Vec::with_capacity(ready.len());
+    let mut items = Reports::new(Some(scripts_compiled), ready.len())?;
     for (id, raw, local) in ready {
         let plan::Local::Report(plan) = &*local else {
             anyhow::bail!("--scripts needs a synchronous report");
         };
-        items.push(scan(id, raw, plan, integers).with_context(|| format!("script {id}"))?);
+        items
+            .scan(id, raw, plan, integers)
+            .with_context(|| format!("script {id}"))?;
     }
-    Output {
-        scripts_compiled,
-        input_scans: Some(items.len()),
-        items,
+    Ok(items.finish())
+}
+
+// Assemble the complete batch in private. Only the summary writer supplies
+// raw JSON. IDs still go through serde and no prefix escapes on a late error.
+pub(crate) struct Reports {
+    bytes: Vec<u8>,
+    first: bool,
+}
+
+impl Reports {
+    pub(crate) fn new(compiled: Option<usize>, scans: usize) -> Result<Self> {
+        let mut bytes = Vec::with_capacity(256);
+        bytes.push(b'{');
+        if let Some(n) = compiled {
+            write!(bytes, "\"scripts_compiled\":{n},")?;
+        }
+        write!(bytes, "\"input_scans\":{scans},\"items\":[")?;
+        Ok(Self { bytes, first: true })
     }
-    .encode()
+
+    fn separate(&mut self) {
+        if !self.first {
+            self.bytes.push(b',');
+        }
+        self.first = false;
+    }
+
+    pub(crate) fn scan(
+        &mut self,
+        id: &str,
+        raw: &[u8],
+        plan: &plan::Plan,
+        integers: JsonIntegers,
+    ) -> Result<Range<usize>> {
+        self.separate();
+        append_report(&mut self.bytes, id, None, raw, plan, integers)
+    }
+
+    pub(crate) fn repeat(&mut self, id: &str, range: &Range<usize>) -> Result<()> {
+        self.separate();
+        start_report(&mut self.bytes, id, None)?;
+        self.bytes.extend_from_within(range.clone());
+        self.bytes.push(b'}');
+        Ok(())
+    }
+
+    pub(crate) fn finish(mut self) -> Vec<u8> {
+        self.bytes.extend_from_slice(b"]}\n");
+        self.bytes
+    }
 }
 
 // One receipt covers all IDs in order, the verified programs (inside the
@@ -310,23 +355,38 @@ pub fn verify_batch_receipt(
     Ok(bytes)
 }
 
-#[derive(Serialize)]
-struct Report<'a> {
-    id: &'a str,
-    summary: Box<RawValue>,
+// Match the session receipt's field order. Escape every string, including
+// validated IDs and pins. The checked summary is already JSON.
+fn start_report(bytes: &mut Vec<u8>, id: &str, pins: Option<(&str, &str)>) -> Result<()> {
+    bytes.push(b'{');
+    if let Some((program, input)) = pins {
+        bytes.extend_from_slice(b"\"program_sha256\":");
+        serde_json::to_writer(&mut *bytes, &program.to_ascii_lowercase())?;
+        bytes.extend_from_slice(b",\"input_sha256\":");
+        serde_json::to_writer(&mut *bytes, input)?;
+        bytes.push(b',');
+    }
+    bytes.extend_from_slice(b"\"id\":");
+    serde_json::to_writer(&mut *bytes, id)?;
+    bytes.extend_from_slice(b",\"summary\":");
+    Ok(())
 }
 
-fn scan<'a>(
-    id: &'a str,
+// Only the summary can be reused. Its byte offsets survive buffer growth.
+fn append_report(
+    bytes: &mut Vec<u8>,
+    id: &str,
+    pins: Option<(&str, &str)>,
     mut raw: &[u8],
     plan: &plan::Plan,
     integers: JsonIntegers,
-) -> Result<Report<'a>> {
-    let (summary, _) = stream::read_counted(&mut raw, plan, integers)?;
-    Ok(Report {
-        id,
-        summary: RawValue::from_string(summary)?,
-    })
+) -> Result<Range<usize>> {
+    start_report(bytes, id, pins)?;
+    let start = bytes.len();
+    stream::append_summary(&mut raw, plan, integers, bytes)?;
+    let summary = start..bytes.len();
+    bytes.push(b'}');
+    Ok(summary)
 }
 
 // A session retains one unbound template and the IDs used so far. A frame
@@ -380,7 +440,6 @@ pub struct Ranking<T> {
 #[derive(Serialize)]
 #[serde(untagged)]
 enum Reply<'a> {
-    Report(Report<'a>),
     Ranking {
         id: &'a str,
         groups: usize,
@@ -409,20 +468,25 @@ struct Receipt<'a> {
 }
 
 impl<'a> Reply<'a> {
+    // Full reports go directly into the private reply buffer. Return a
+    // projection only when the host needs a different representation.
     fn run(
         id: &'a str,
         mut raw: &[u8],
         local: &plan::Local,
         options: SessionOptions,
-    ) -> Result<Self> {
+        pins: Option<(&str, &str)>,
+        bytes: &mut Vec<u8>,
+    ) -> Result<Option<Self>> {
         match local {
             plan::Local::Report(plan) if options.rankings => {
                 let (summary, _) = stream::read_counted(&mut raw, plan, options.integers)?;
                 let Ranking { groups, top } = serde_json::from_str(&summary)?;
-                return Ok(Self::Ranking { id, groups, top });
+                return Ok(Some(Self::Ranking { id, groups, top }));
             }
             plan::Local::Report(plan) if !options.summary_text => {
-                return Ok(Self::Report(scan(id, raw, plan, options.integers)?));
+                append_report(bytes, id, pins, raw, plan, options.integers)?;
+                return Ok(None);
             }
             plan::Local::Rows(_) => {
                 ensure!(options.allow_select, "--session needs a synchronous report");
@@ -436,7 +500,7 @@ impl<'a> Reply<'a> {
             .receipts
             .then(|| InputSha256::of(&bytes).to_string());
         let text = String::from_utf8(bytes)?;
-        Ok(match local {
+        Ok(Some(match local {
             plan::Local::Report(_) => Self::SummaryText {
                 id,
                 summary_text: text,
@@ -447,24 +511,32 @@ impl<'a> Reply<'a> {
                 jsonl: text,
                 output_sha256,
             },
-        })
+        }))
     }
 
-    fn encode(self, pins: Option<(&str, &str)>) -> Result<Vec<u8>> {
-        let bytes = match pins {
-            None => serde_json::to_vec(&self)?,
-            Some((program, input_sha256)) => serde_json::to_vec(&Receipt {
-                program_sha256: program.to_ascii_lowercase(),
-                input_sha256,
-                result: self,
-            })?,
-        };
-        // Reserve the final newline. Escaping embedded text can expand the frame.
+    fn finish(
+        projection: Option<Self>,
+        pins: Option<(&str, &str)>,
+        bytes: &mut Vec<u8>,
+    ) -> Result<()> {
+        match (projection, pins) {
+            (None, _) => (),
+            (Some(result), None) => serde_json::to_writer(&mut *bytes, &result)?,
+            (Some(result), Some((program, input_sha256))) => serde_json::to_writer(
+                &mut *bytes,
+                &Receipt {
+                    program_sha256: program.to_ascii_lowercase(),
+                    input_sha256,
+                    result,
+                },
+            )?,
+        }
+        // Reserve the newline after escaping any text fields.
         ensure!(
             (bytes.len() as u64) < parts::INLINE_LIMIT,
             "session reply over 256 KiB"
         );
-        Ok(bytes)
+        Ok(())
     }
 }
 
@@ -505,6 +577,7 @@ pub fn session<G>(
     let mut last = None;
     let mut errors = 0;
     let mut line = Vec::new();
+    let mut reply = Vec::with_capacity(256);
     loop {
         line.clear();
         let n = input
@@ -535,6 +608,7 @@ pub fn session<G>(
             stream::valid_id(id) && ids.insert(id.clone()),
             "invalid or duplicate session id"
         );
+        reply.clear();
         let result = {
             let _guard = acquire()?;
             options
@@ -544,23 +618,27 @@ pub fn session<G>(
                 .and_then(|pins| {
                     let result = match &frame {
                         Frame::Fixed(local, item) => {
-                            Reply::run(id, item.checked_bytes()?, local, options)?
+                            Reply::run(id, item.checked_bytes()?, local, options, pins, &mut reply)?
                         }
                         Frame::Script(job) => {
                             let (raw, local) = Last::bind(&mut last, job, options)?;
-                            Reply::run(id, raw, &local, options)?
+                            Reply::run(id, raw, &local, options, pins, &mut reply)?
                         }
                     };
                     Ok((result, pins))
                 })
         };
-        let mut reply = match result.and_then(|(result, pins)| result.encode(pins)) {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                errors += 1;
-                serde_json::to_vec(&serde_json::json!({"id":id, "error":format!("{error:#}")}))?
-            }
-        };
+        if let Err(error) =
+            result.and_then(|(projection, pins)| Reply::finish(projection, pins, &mut reply))
+        {
+            // A failed summary may have written a prefix. Never expose it.
+            errors += 1;
+            reply.clear();
+            serde_json::to_writer(
+                &mut reply,
+                &serde_json::json!({"id":id, "error":format!("{error:#}")}),
+            )?;
+        }
         reply.push(b'\n');
         output.write_all(&reply)?;
         output.flush()?;
@@ -694,6 +772,52 @@ mod tests {
                 "summary_text":expected,"output_sha256":InputSha256::of(&bytes).to_string()})
             );
         }
+
+        // A size error happens after part of the report has been encoded.
+        // The next frame must not inherit any of its bytes or its receipt.
+        let source = "jsonl.sum_by(.k,.v,all)";
+        let (program, pin) =
+            crate::Program::compile_with_digest(source, &[], JsonIntegers::Numbers)?;
+        let over: String = (0..96)
+            .map(|i| format!("{{\"k\":\"{i:02}{}\",\"v\":1}}\n", "x".repeat(80)))
+            .collect();
+        let good = "{\"k\":\"账\\\"\\\\\",\"v\":9007199254740993}";
+        let mut frames = String::new();
+        for (id, text) in [("too-big", over.as_str()), ("next", good)] {
+            let frame =
+                json!({"id":id,"jsonl":text,"input_sha256":InputSha256::of(text.as_bytes())});
+            frames.push_str(&format!("{frame}\n"));
+        }
+        let mut out = Vec::new();
+        let errors = session(
+            frames.as_bytes(),
+            &mut out,
+            Some((&program.local, Some(&pin.to_ascii_uppercase()))),
+            SessionOptions {
+                receipts: true,
+                ..Default::default()
+            },
+            || Ok(()),
+        )?;
+        assert_eq!(errors, 1);
+        let lines = std::str::from_utf8(&out)?.lines().collect::<Vec<_>>();
+        assert_eq!(lines.len(), 2);
+        let failure: Value = serde_json::from_str(lines[0])?;
+        assert_eq!(failure.as_object().unwrap().len(), 2);
+        assert_eq!(failure["id"], "too-big");
+        assert!(failure["error"]
+            .as_str()
+            .unwrap()
+            .contains("summary over 8 KiB"));
+        let expected = String::from_utf8(program.run(good.as_bytes())?)?;
+        let input = InputSha256::of(good.as_bytes());
+        let summary = expected.strip_suffix('\n').unwrap();
+        assert_eq!(
+            lines[1],
+            format!(
+                r#"{{"program_sha256":"{pin}","input_sha256":"{input}","id":"next","summary":{summary}}}"#
+            )
+        );
         Ok(())
     }
 
@@ -747,16 +871,18 @@ mod tests {
         assert_eq!(rows[4], denied[4]);
         assert_eq!(rows[4]["summary"]["matched"], 1);
 
-        let size = |n| {
-            Reply::Selection {
+        let size = |n| -> Result<usize> {
+            let projection = Reply::Selection {
                 id: "s",
                 jsonl: "a".repeat(n),
                 output_sha256: None,
-            }
-            .encode(None)
+            };
+            let mut bytes = Vec::new();
+            Reply::finish(Some(projection), None, &mut bytes)?;
+            Ok(bytes.len())
         };
-        let space = parts::INLINE_LIMIT as usize - size(0)?.len() - 1;
-        assert_eq!(size(space)?.len() + 1, parts::INLINE_LIMIT as usize);
+        let space = parts::INLINE_LIMIT as usize - size(0)? - 1;
+        assert_eq!(size(space)? + 1, parts::INLINE_LIMIT as usize);
         assert!(size(space + 1).is_err());
         Ok(())
     }

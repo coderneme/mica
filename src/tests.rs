@@ -8875,6 +8875,36 @@ fn complete_lists_respect_the_encoded_byte_budget() -> Result<()> {
             serde_json::from_slice::<serde_json::Value>(&output)?["groups"],
             64
         );
+        // One full-size report must not spend the next report's budget.
+        // Repeating it also tests the saved byte offsets after reallocation.
+        let same = serde_json::json!([{"id":"a","jsonl":data},{"id":"b","jsonl":data}]);
+        let raw = std::str::from_utf8(output.strip_suffix(b"\n").unwrap())?;
+        let items =
+            format!("[{{\"id\":\"a\",\"summary\":{raw}}},{{\"id\":\"b\",\"summary\":{raw}}}]");
+        let both = |mut jobs: serde_json::Value| {
+            let fixed = pinned.run_inputs(jobs.to_string().as_bytes(), None, format);
+            for job in jobs.as_array_mut().unwrap() {
+                job["script"] = rule.into();
+            }
+            let separate = run_scripts(jobs.to_string().as_bytes(), None, format);
+            (fixed, separate)
+        };
+        let (fixed, separate) = both(same.clone());
+        assert_eq!(
+            fixed?,
+            format!("{{\"input_scans\":1,\"items\":{items}}}\n").as_bytes()
+        );
+        assert_eq!(
+            separate?,
+            format!("{{\"scripts_compiled\":1,\"input_scans\":2,\"items\":{items}}}\n").as_bytes()
+        );
+        let mut oversized = same;
+        oversized[1]["jsonl"] = input(extra + 1).into();
+        let (fixed, separate) = both(oversized);
+        for result in [fixed, separate] {
+            assert!(format!("{:#}", result.unwrap_err()).contains("summary over 8 KiB"));
+        }
+
         let counts = pinned.counts(data.as_bytes())?;
         assert_eq!(counts.groups, 64);
         for (data, fits) in [(data, true), (input(extra + 1), false)] {

@@ -7,7 +7,7 @@ use serde::de::DeserializeSeed;
 use serde::{Deserialize, Serialize};
 use serde_json::{value::RawValue, Value};
 use std::{
-    collections::{hash_map::Entry, HashMap, HashSet},
+    collections::{HashMap, HashSet},
     fs::File,
     io::Read,
     os::unix::fs::MetadataExt,
@@ -58,52 +58,41 @@ pub fn run_inputs(
     let bytes = inline_bytes(input, expected)?;
     let inputs: Vec<plan::Named<InlineInput>> =
         serde_json::from_slice(&bytes).context("expected an array of {id,jsonl,input_sha256?}")?;
+    drop(bytes);
     ensure!(
         (1..=MAX_PARTS).contains(&inputs.len()),
         "expected 1..{MAX_PARTS} inputs"
     );
     let mut ids = HashSet::new();
+    let mut unique = HashMap::new();
+    let mut ready = Vec::with_capacity(inputs.len());
     for plan::Named(item) in &inputs {
         ensure!(
             stream::valid_id(&item.id) && ids.insert(&item.id),
             "invalid or duplicate input id"
         );
-        item.checked_bytes()
+        let raw = item
+            .checked_bytes()
             .with_context(|| format!("input {}", item.id))?;
+        // Only identical bytes under this one fixed rule share a scan.
+        let next = unique.len();
+        let index = *unique.entry(raw).or_insert(next);
+        ready.push((item.id.as_str(), raw, index));
     }
-    // The key covers the entire raw input, including whitespace, final
-    // count and line endings. Each distinct input owns one encoded report.
-    let mut summaries = HashMap::new();
-    for plan::Named(item) in &inputs {
-        if let Entry::Vacant(slot) = summaries.entry(item.jsonl.as_str()) {
-            let (summary, _) = stream::read_counted(&mut item.jsonl.as_bytes(), report, integers)
-                .with_context(|| format!("input {}", item.id))?;
-            slot.insert(RawValue::from_string(summary)?);
+    let mut items = crate::scripts::Reports::new(None, unique.len())?;
+    let mut summaries = Vec::with_capacity(unique.len());
+    for (id, raw, index) in ready {
+        if let Some(range) = summaries.get(index) {
+            items.repeat(id, range)?;
+        } else {
+            debug_assert_eq!(index, summaries.len());
+            let range = items
+                .scan(id, raw, report, integers)
+                .with_context(|| format!("input {id}"))?;
+            summaries.push(range);
         }
     }
-    #[derive(Serialize)]
-    struct Item<'a> {
-        id: &'a str,
-        summary: &'a RawValue,
-    }
-    #[derive(Serialize)]
-    struct Output<'a> {
-        input_scans: usize,
-        items: Vec<Item<'a>>,
-    }
-    let items = inputs
-        .iter()
-        .map(|plan::Named(s)| Item {
-            id: &s.id,
-            summary: &summaries[s.jsonl.as_str()],
-        })
-        .collect();
-    let mut output = serde_json::to_vec(&Output {
-        input_scans: summaries.len(),
-        items,
-    })?;
-    output.push(b'\n');
-    Ok(output)
+    Ok(items.finish())
 }
 
 // The CLI verifies the fixed pin at compile time. Embedded callers can only

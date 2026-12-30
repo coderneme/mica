@@ -307,6 +307,18 @@ pub(crate) fn counts(
     Ok(write_summary(reader, plan, integers, None)?.counts)
 }
 
+// A fresh budget applies to each summary, independent of the surrounding
+// envelope. On error the caller discards the incomplete frame or batch.
+pub(crate) fn append_summary(
+    mut input: &mut dyn Read,
+    plan: &Plan,
+    integers: JsonIntegers,
+    bytes: &mut Vec<u8>,
+) -> Result<()> {
+    write_summary(&mut input, plan, integers, Some(bytes))?;
+    Ok(())
+}
+
 fn write_summary(
     reader: &mut dyn Source,
     plan: &Plan,
