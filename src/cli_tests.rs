@@ -200,6 +200,79 @@ fn plain_invocations_match_clap() {
             "{tail}"
         );
     }
+    // Independently supplied bindings must remain attached to their stage.
+    // Compare full parsed values, including both choices of integer format.
+    let pair = |tail: &[&str]| {
+        ["mica", "--home", "home", "check"]
+            .iter()
+            .chain(tail)
+            .map(OsString::from)
+            .collect::<Vec<_>>()
+    };
+    for mut args in [
+        pair(&["--from-select", "pick", "--preserve-matches", "-e", "top"]),
+        pair(&[
+            "--pin",
+            "top",
+            "--from-select",
+            "pick",
+            "--from-quote-wide-ints",
+            "--fields",
+            ".x:int",
+            "--arg",
+            "lo=2",
+            "--from-arg",
+            "lo=1",
+            "--arg",
+            "hi=9007199254740993",
+            "--from-arg",
+            "hi=12",
+        ]),
+        pair(&[
+            "--from-partials",
+            "sum",
+            "--from-arg",
+            "min=0",
+            "--pin",
+            "--code",
+            "merge",
+            "--requests",
+            "jobs",
+        ]),
+        pair(&["source", "--requests", "jobs", "--arg", "x=1", "--pin"]),
+        pair(&["--fields", ".x:int", "--arg", "x=1", "-e", "sum"]),
+    ] {
+        for _ in 0..2 {
+            assert_eq!(
+                Cli::plain(&args).unwrap(),
+                Cli::try_parse_from(&args).unwrap()
+            );
+            args.push("--quote-wide-ints".into());
+        }
+    }
+    for args in [
+        pair(&["--from-select", "pick", "--from-partials", "sum", "top"]),
+        pair(&["--from-partials", "sum", "--preserve-matches", "top"]),
+        pair(&["--from-partials", "sum", "--from-quote-wide-ints", "top"]),
+        pair(&["--from-arg", "x=1", "top"]),
+        pair(&["--from-select", "pick", "--from-select", "other", "top"]),
+        pair(&[
+            "--from-select",
+            "pick",
+            "--preserve-matches",
+            "--preserve-matches",
+            "top",
+        ]),
+        pair(&["--requests", "jobs", "top"]),
+        pair(&["--pin", "--requests", "jobs", "--requests", "more", "top"]),
+        pair(&["--pin", "--scripts", "--requests", "jobs"]),
+        pair(&["--from-select", "--pin", "top"]),
+        pair(&["--pin", "top", "--pin"]),
+        pair(&["--pin", "--from-partials", "sum", "--arg", "x=1"]),
+    ] {
+        assert!(Cli::plain(&args).is_none(), "{args:?}");
+        assert!(Cli::try_parse_from(&args).is_err(), "{args:?}");
+    }
     let guarded = ["mica", "show", "one", "--request", "pinned"].map(OsString::from);
     assert!(Cli::plain(&guarded).is_none());
     assert!(Cli::try_parse_from(&guarded).is_ok());

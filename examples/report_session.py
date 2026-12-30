@@ -104,7 +104,8 @@ def read_report(line, request_id, expected=None, *, select=False, summary_text=F
 
 
 @contextmanager
-def report_session(command, *, approvals=None, allow_select=False, summary_text=False, rankings=False):
+def report_session(command, *, approvals=None, allow_select=False, summary_text=False, rankings=False,
+                   popen=sp.Popen):
     """For forwarded replies keep (program, input) digests by ID in the host."""
     options = ["--session"]
     if rankings:
@@ -117,7 +118,7 @@ def report_session(command, *, approvals=None, allow_select=False, summary_text=
         options.append("--summary-text")
     if approvals is not None:
         options.append("--receipts")
-    with sp.Popen([*command, *options], stdin=sp.PIPE, stdout=sp.PIPE) as proc:
+    with popen([*command, *options], stdin=sp.PIPE, stdout=sp.PIPE) as proc:
         def report(request_id, raw, *, select=False, **rule):
             if select and not allow_select:
                 raise ValueError("selection requires allow_select")

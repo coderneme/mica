@@ -160,7 +160,7 @@ class Acceptance(unittest.TestCase):
             stack = ExitStack()
             self.addCleanup(stack.close)
             self._send_inline = stack.enter_context(report_session(
-                [*self.args, "run", "--scripts"], allow_select=True, summary_text=True))
+                [*self.args, "run", "--scripts"], allow_select=True, summary_text=True, popen=sp.popen))
             self._inline_seq = 0
         self._inline_seq += 1
         return self._send_inline(f"case-{self._inline_seq}", data, script=script, select=select)

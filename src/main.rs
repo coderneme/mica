@@ -1061,16 +1061,68 @@ impl Run {
     }
 }
 
+fn plain_value(s: &OsStr) -> bool {
+    !s.is_empty() && !s.as_encoded_bytes().starts_with(b"-")
+}
+
+impl Check {
+    // A single consumer may be checked against a selection or partial
+    // reports. Keep both sets of bindings in source order. Defer policy
+    // references, merge requests and ambiguous combinations to clap.
+    fn single(&mut self, args: &[OsString]) -> Option<()> {
+        let mut args = args.iter();
+        let mut source = false;
+        while let Some(flag) = args.next() {
+            if !source && plain_value(flag) {
+                self.script.script = Some(flag.into());
+                source = true;
+                continue;
+            }
+            let mut value = || args.next().filter(|s| plain_value(s));
+            match flag.to_str()? {
+                "-e" | "--code" if !source => {
+                    self.script.code = Some(value()?.to_str()?.to_owned());
+                    source = true;
+                }
+                "--pin" if !self.pin => self.pin = true,
+                "--fields" if self.fields.is_none() => {
+                    self.fields = Some(value()?.to_str()?.to_owned())
+                }
+                "--arg" => self.values.pairs.push(value()?.to_str()?.to_owned()),
+                "--requests" if self.requests.is_none() => self.requests = Some(value()?.into()),
+                "--from-select" if self.from_select.is_none() => {
+                    self.from_select = Some(value()?.into())
+                }
+                "--from-partials" if self.from_partials.is_none() => {
+                    self.from_partials = Some(value()?.into())
+                }
+                "--from-arg" => self.from_args.push(value()?.to_str()?.to_owned()),
+                "--preserve-matches" if !self.preserve_matches => self.preserve_matches = true,
+                "--from-quote-wide-ints" if !self.from_quote_wide_ints => {
+                    self.from_quote_wide_ints = true
+                }
+                _ => return None,
+            }
+        }
+        let selection = self.from_select.is_some();
+        let partials = self.from_partials.is_some();
+        (source
+            && (self.pin || self.requests.is_none())
+            && !(selection && partials)
+            && (selection || !(self.preserve_matches || self.from_quote_wide_ints))
+            && (selection || partials || self.from_args.is_empty()))
+        .then_some(())
+    }
+}
+
 impl Cli {
     // Recognize simple script calls with their output flags. Leave all
     // diagnostics, extra options and ambiguous forms to clap.
     fn plain(args: &[OsString]) -> Option<Self> {
-        fn value(s: &OsStr) -> bool {
-            !s.is_empty() && !s.as_encoded_bytes().starts_with(b"-")
-        }
-
         let (home, tail) = match args.get(1..)? {
-            [key, path, tail @ ..] if key == "--home" && value(path) => (path.as_os_str(), tail),
+            [key, path, tail @ ..] if key == "--home" && plain_value(path) => {
+                (path.as_os_str(), tail)
+            }
             tail => (OsStr::new(DEFAULT_HOME), tail),
         };
         let (name, args, quote_wide_ints) = match tail {
@@ -1090,7 +1142,7 @@ impl Cli {
         };
         let flag = match name.to_str()? {
             "serve" if args.is_empty() => return Some(cli(Command::Serve)),
-            "show" if args.len() == 1 && value(&args[0]) => {
+            "show" if args.len() == 1 && plain_value(&args[0]) => {
                 return Some(cli(Command::Stored(Stored::Show {
                     id: args[0].to_str()?.to_owned(),
                     request: None,
@@ -1105,10 +1157,20 @@ impl Cli {
             [rest @ .., key] if key == flag => (true, rest),
             _ => (false, args),
         };
-        let (mode, args) = match args {
-            [mode, rest @ ..] if name == "run" && (mode == "--inputs" || mode == "--session") => {
-                (Some(mode), rest)
+        if name == "check" {
+            let mut check = Check {
+                pin: project,
+                ..Check::default()
+            };
+            if matches!(args, [flag] if flag == "--scripts") {
+                check.script.scripts = true;
+            } else {
+                check.single(args)?;
             }
+            return Some(cli(Command::Check(check)));
+        }
+        let (mode, args) = match args {
+            [mode, rest @ ..] if mode == "--inputs" || mode == "--session" => (Some(mode), rest),
             _ => (None, args),
         };
         let mut script = Script::default();
@@ -1117,47 +1179,27 @@ impl Cli {
                 script.scripts = true;
                 rest
             }
-            [path, rest @ ..] if value(path) => {
+            [path, rest @ ..] if plain_value(path) => {
                 script.script = Some(path.into());
                 rest
             }
-            [key, code, rest @ ..] if (key == "-e" || key == "--code") && value(code) => {
+            [key, code, rest @ ..] if (key == "-e" || key == "--code") && plain_value(code) => {
                 script.code = Some(code.to_str()?.to_owned());
                 rest
             }
             _ => return None,
         };
-        // Each argument belongs to a single source. Keep its exact bytes
-        // and order for the regular binding and approval checks.
         let mut values = Values::default();
-        let mut fields = None;
         let mut rest = rest;
         while let [key, arg, tail @ ..] = rest {
-            if script.scripts || !value(arg) {
+            if script.scripts || key != "--arg" || !plain_value(arg) {
                 break;
             }
-            match key.to_str()? {
-                "--arg" => values.pairs.push(arg.to_str()?.to_owned()),
-                "--fields" if name == "check" && fields.is_none() => {
-                    fields = Some(arg.to_str()?.to_owned());
-                }
-                _ => break,
-            }
+            values.pairs.push(arg.to_str()?.to_owned());
             rest = tail;
         }
-        if (project || name == "check") && !rest.is_empty() {
-            return None;
-        }
-        let command = if name == "check" {
-            Command::Check(Check {
-                script,
-                values,
-                fields,
-                pin: project,
-                ..Default::default()
-            })
-        } else if project {
-            if mode.is_some() || script.scripts {
+        let command = if project {
+            if !rest.is_empty() || mode.is_some() || script.scripts {
                 return None;
             }
             Command::Run(Run {

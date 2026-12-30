@@ -70,3 +70,4 @@ opt-level = "s"
 # Keep full diagnostics and help, but favor smaller code for CLI parsing.
 [profile.release.package.clap_builder]
 opt-level = "s"
+codegen-units = 2
