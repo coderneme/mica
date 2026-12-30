@@ -397,13 +397,13 @@ fn append_report(
     bytes: &mut Vec<u8>,
     id: &str,
     pins: Option<(&str, &str)>,
-    mut raw: &[u8],
+    raw: &[u8],
     plan: &plan::Plan,
     integers: JsonIntegers,
 ) -> Result<Range<usize>> {
     start_report(bytes, id, pins)?;
     let start = bytes.len();
-    stream::append_summary(&mut raw, plan, integers, bytes)?;
+    stream::append_summary(raw, plan, integers, bytes)?;
     let summary = start..bytes.len();
     bytes.push(b'}');
     Ok(summary)

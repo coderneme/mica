@@ -3,14 +3,14 @@
 use super::reference::Named;
 use super::*;
 use crate::integers::WideField;
-use crate::{input::Source, stream, ExpectedRequest, PartialList};
+use crate::{
+    input::{Block, Source},
+    stream, ExpectedRequest, PartialList,
+};
 use serde::de::DeserializeSeed;
 use serde::{ser::SerializeMap, Serializer};
 use serde_json::{Map, Value};
-use std::{
-    collections::HashSet,
-    io::{Read, Write},
-};
+use std::{collections::HashSet, io::Write};
 
 // Positional names also work when a producer groups by sum or count.
 fn key_position(name: &str, width: usize) -> Option<usize> {
@@ -452,7 +452,7 @@ impl Source for Approved<'_> {
         true
     }
 
-    fn each(&mut self, scan: &mut dyn FnMut(&mut dyn Read) -> Result<()>) -> Result<()> {
+    fn each(&mut self, scan: &mut dyn FnMut(Block<'_>) -> Result<()>) -> Result<()> {
         let Aggregate::Group {
             measures: Measures::Totals { totals, .. },
             ..
@@ -499,7 +499,7 @@ impl Source for Approved<'_> {
                 rows.clear();
                 report.write_rows(self.keys, &mut rows)?;
                 rule.get_or_insert(std::borrow::Cow::Owned(report.rule));
-                scan(&mut rows.as_slice())
+                scan(Block::Bytes(&rows))
             };
             consume().with_context(|| format!("partial job {}", receipt.id))?;
         }

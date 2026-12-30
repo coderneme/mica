@@ -24,6 +24,19 @@ impl<R> InputPart<R> {
     }
 }
 
+// A complete slice can lend its bytes directly to the normal row checks.
+pub(crate) struct Inline<'a>(pub(crate) &'a [u8]);
+pub(crate) enum Block<'a> {
+    Stream(&'a mut dyn Read),
+    Bytes(&'a [u8]),
+}
+
+impl Source for Inline<'_> {
+    fn each(&mut self, scan: &mut dyn FnMut(Block<'_>) -> Result<()>) -> Result<()> {
+        scan(Block::Bytes(self.0))
+    }
+}
+
 // Dispatch at the input boundary so all sources share the same row loop.
 pub(crate) trait Source {
     // Only a lookup by stored receipt can verify the original measure
@@ -32,12 +45,12 @@ pub(crate) trait Source {
         false
     }
 
-    fn each(&mut self, scan: &mut dyn FnMut(&mut dyn Read) -> Result<()>) -> Result<()>;
+    fn each(&mut self, scan: &mut dyn FnMut(Block<'_>) -> Result<()>) -> Result<()>;
 }
 
 impl<R: Read> Source for R {
-    fn each(&mut self, scan: &mut dyn FnMut(&mut dyn Read) -> Result<()>) -> Result<()> {
-        scan(self)
+    fn each(&mut self, scan: &mut dyn FnMut(Block<'_>) -> Result<()>) -> Result<()> {
+        scan(Block::Stream(self))
     }
 }
 
@@ -51,7 +64,7 @@ pub(crate) struct Parts<'a, I> {
 }
 
 impl<R: Read, I: Iterator<Item = Result<InputPart<R>>>> Source for Parts<'_, I> {
-    fn each(&mut self, scan: &mut dyn FnMut(&mut dyn Read) -> Result<()>) -> Result<()> {
+    fn each(&mut self, scan: &mut dyn FnMut(Block<'_>) -> Result<()>) -> Result<()> {
         let mut count = 0;
         for input in &mut self.inputs {
             count += 1;
@@ -62,9 +75,9 @@ impl<R: Read, I: Iterator<Item = Result<InputPart<R>>>> Source for Parts<'_, I> 
                     expected,
                 } = input?;
                 if self.receipts.is_none() && expected.is_none() {
-                    return scan(&mut reader);
+                    return scan(Block::Stream(&mut reader));
                 }
-                let ((), digest) = hashed(&mut reader, &mut *scan)?;
+                let ((), digest) = hashed(&mut reader, |r| scan(Block::Stream(r)))?;
                 if let Some(expected) = expected {
                     expected.check(&digest)?;
                 }

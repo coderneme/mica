@@ -1360,6 +1360,32 @@ jsonl.sum_by(.tool,.units,1)"#,
             "{bad}"
         );
     }
+    // In-memory batches and a streaming reader must agree at the line
+    // limit, including CRLF and a final row without a newline.
+    let plain = "{\"tool\":\"茶\"}";
+    let full = format!("{}{}\r\n", " ".repeat(16384 - plain.len() - 2), plain);
+    let input = format!("{full}{full}{plain}");
+    let batch = |text: &str| {
+        let payload = json!([{"id":"first","jsonl":valid},{"id":"last","jsonl":text}]);
+        one.run_inputs(payload.to_string().as_bytes(), None, Numbers)
+    };
+    let direct: Value = serde_json::from_slice(&one.run(input.as_bytes())?)?;
+    let reports: Value = serde_json::from_slice(&batch(&input)?)?;
+    assert_eq!(reports["items"][1]["summary"], direct);
+    assert_eq!(direct["top"][0]["count"], 3);
+    assert_eq!(direct["input_bytes"], input.len());
+    for tail in [
+        format!(" {full}"),
+        format!(" {plain}{}", " ".repeat(16384 - plain.len())),
+        "{\"tool\":1}".to_string(),
+    ] {
+        let bad = format!("{full}{full}{tail}");
+        let error = one.run(bad.as_bytes()).unwrap_err();
+        let inline = batch(&bad).unwrap_err();
+        assert!(format!("{inline:#}").contains("input last"));
+        assert!(error.to_string().contains("row 3"));
+        assert_eq!(format!("{inline:#}"), format!("input last: {error:#}"));
+    }
     Ok(())
 }
 

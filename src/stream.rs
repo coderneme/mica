@@ -310,12 +310,12 @@ pub(crate) fn counts(
 // A fresh budget applies to each summary, independent of the surrounding
 // envelope. On error the caller discards the incomplete frame or batch.
 pub(crate) fn append_summary(
-    mut input: &mut dyn Read,
+    input: &[u8],
     plan: &Plan,
     integers: JsonIntegers,
     bytes: &mut Vec<u8>,
 ) -> Result<()> {
-    write_summary(&mut input, plan, integers, Some(bytes))?;
+    write_summary(&mut input::Inline(input), plan, integers, Some(bytes))?;
     Ok(())
 }
 
@@ -455,13 +455,39 @@ enum Line<'a> {
     Bytes(&'a [u8]),
 }
 
-// Borrow complete lines while the reader owns them. Only a split
-// or unterminated line needs a separate, bounded buffer.
+// A complete input may lend an unterminated last line directly.
+// A streaming reader keeps the prefix for the bounded read below.
+fn lines(bytes: &[u8], last: bool, line: &mut dyn FnMut(Line<'_>) -> Result<()>) -> Result<usize> {
+    // Check a whole window at once. A split code point or a bad
+    // later row must not change which record fails first.
+    let text = std::str::from_utf8(bytes).ok();
+    let mut rest = bytes;
+    let mut start = 0;
+    while !rest.is_empty() {
+        let end = start + rest.skip_until(b'\n')?;
+        if !last && bytes[end - 1] != b'\n' {
+            break;
+        }
+        // Newline boundaries and the end of a valid window delimit valid text.
+        line(match text {
+            Some(s) => Line::Text(&s[start..end]),
+            None => Line::Bytes(&bytes[start..end]),
+        })?;
+        start = end;
+    }
+
+    Ok(start)
+}
+
 fn read_lines(
-    input: &mut dyn Read,
+    input: input::Block<'_>,
     scratch: &mut Vec<u8>,
     line: &mut dyn FnMut(Line<'_>) -> Result<()>,
 ) -> Result<()> {
+    let input = match input {
+        input::Block::Stream(input) => input,
+        input::Block::Bytes(bytes) => return lines(bytes, true, line).map(|_| ()),
+    };
     let mut reader = BufReader::with_capacity(32768, input);
     loop {
         let bytes = match reader.fill_buf() {
@@ -471,23 +497,7 @@ fn read_lines(
         if bytes.is_empty() {
             return Ok(());
         }
-        // Check a whole window at once. A split code point or a bad
-        // later row must not change which record fails first.
-        let text = std::str::from_utf8(bytes).ok();
-        let mut rest = bytes;
-        let mut start = 0;
-        while !rest.is_empty() {
-            let end = start + rest.skip_until(b'\n')?;
-            if bytes[end - 1] != b'\n' {
-                break;
-            }
-            // Both offsets follow a newline or start the buffer.
-            line(match text {
-                Some(s) => Line::Text(&s[start..end]),
-                None => Line::Bytes(&bytes[start..end]),
-            })?;
-            start = end;
-        }
+        let start = lines(bytes, false, line)?;
         // Consume only the complete lines. The bounded read below must
         // still see the entire prefix of a split or unterminated line.
         let split = start != bytes.len();
