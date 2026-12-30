@@ -4322,6 +4322,41 @@ fn reference_filters_must_explain_unmatched_rows() -> Result<()> {
             assert!(bind(t, &damaged).is_err());
         }
     }
+    // A sum_by report omits per-key counts. Each key needs a positive
+    // integer number of rows, and together they must account for matched.
+    for (test, amount, wrong) in [
+        ("equals(.units,-2)", -2, [-3, -3]),
+        ("equals(.units,0)", 0, [-1, 1]),
+        ("at_least(.units,-2)", -2, [-5, -2]),
+        ("above(.units,1)", 2, [3, 3]),
+    ] {
+        let input = format!(
+            r#"{{"tool":"a","units":{amount}}}
+{{"tool":"a","units":{amount}}}
+{{"tool":"b","units":{amount}}}"#
+        );
+        let src =
+            format!("jsonl.{test}\njsonl.sum_by(.tool,.units,all)\njsonl.report(\"quote_wide\")");
+        let mut report: Value =
+            serde_json::from_slice(&Program::compile(&src)?.run(input.as_bytes())?)?;
+        bind(&loose, &report)?;
+        for (item, total) in report["top"].as_array_mut().unwrap().iter_mut().zip(wrong) {
+            item["sum"] = json!(total);
+        }
+        assert!(bind(&loose, &report).is_err(), "{test}");
+    }
+
+    // A different value column in the consumer cannot lower the
+    // minimum peak promised by the producer.
+    let max = Program::compile(
+        "jsonl.above(.units,3)\njsonl.max_by(.tool,.units,all)\njsonl.report(\"quote_wide\")",
+    )?;
+    let mut peak: Value =
+        serde_json::from_slice(&max.run(br#"{"tool":"x","units":4}"#.as_slice())?)?;
+    let t = Template::compile("jsonl.max_by(.tool,.used,1)\njsonl.above(.max,per_group($prior))")?;
+    bind(&t, &peak)?;
+    peak["top"][0]["max"] = json!(3);
+    assert!(bind(&t, &peak).is_err());
     // Presence alone cannot establish that some input rows were filtered.
     for value in [
         json!(null),
@@ -4668,6 +4703,20 @@ fn saved_hit_counts_must_fit_the_sums_and_row_budget() -> Result<()> {
     prior["rows"] = json!(7);
     prior["matched"] = json!(7);
     bind(&prior)?;
+
+    // One hit and one miss. With the row filter, even the miss must
+    // add at least 2. The result is possible with just one matched row.
+    let filtered = "jsonl.at_least(.n,2)\njsonl.group_by(.k,.n,.sum,all,count_if(.n >= 3))";
+    let input = b"{\"k\":\"x\",\"n\":3}\n{\"k\":\"x\",\"n\":2}";
+    let p = Program::compile(&format!("{filtered}\njsonl.report(\"quote_wide\")"))?;
+    let mut report: Value = serde_json::from_slice(&p.run(input.as_slice())?)?;
+    let t = Template::compile(&format!("{filtered}\njsonl.above(.sum,same_metric($old))"))?;
+    let check = |r: &Value| t.bind(&[&format!("old={r}")]);
+    check(&report)?;
+    report["top"][0]["sum"] = json!(4);
+    assert!(check(&report).is_err());
+    report["matched"] = json!(1);
+    check(&report)?;
 
     // Both ends of the signed range are real amounts. Check a valid report
     // first, then change only the number of observations it claims to cover.

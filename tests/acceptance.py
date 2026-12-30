@@ -2950,6 +2950,31 @@ return report(run, review, reply)"""
         def arg(report):
             return "prior=" + json.dumps(report, separators=(",", ":"))
 
+        # Two payments at the minimum. Forwarding just the sum through
+        # binary64 turns a decline of one into an apparent increase of one.
+        floor = 2**53 + 1
+        previous = (f'{{"tool":"x","units":{floor}}}\n' * 2).encode()
+        current = f'{{"tool":"x","units":{2*floor-1}}}\n'.encode()
+        filtered = f"jsonl.at_least(.units,{floor})\n" + group
+        original = baseline(filtered, previous)
+        total = original["top"][0]["sum"]
+        rounded = str(int(float(total)))
+        self.assertEqual((total, rounded), (str(2*floor), str(2*floor-2)))
+        damaged = dict(original, top=[dict(original["top"][0], sum=rounded)])
+        source = filtered + "\njsonl.above(.sum,same_metric($prior))"
+        why = "reference sum is inconsistent"
+        pin = m.tool("check", script=source, args=[arg(original)], pin=True)
+        self.assertIn(why, self.cli("check", "-e", source, "--arg", arg(damaged), code=1)["error"])
+        with self.assertRaisesRegex(ValueError, why):
+            m.tool("check", script=source, args=[arg(damaged)], pin=True)
+        (self.inputs / "decline.jsonl").write_bytes(current)
+        job = dict(id="decline", input="decline.jsonl")
+        with self.assertRaisesRegex(ValueError, why):
+            m.tool("submit", **job, script=source, args=[arg(damaged)])
+        self.assertIn("job not found", self.cli("show", "decline", code=1)["error"])
+        self.assertEqual(m.tool("check", script=source, args=[arg(original)], pin=True), pin)
+        self.assertEqual(m.tool("submit", **job, program_sha256=pin["program_sha256"])["summary"]["top"], [])
+
         # A host attached counts in key order to groups still ranked by sum.
         # The roster, hit total and all sums survive, but lint has net 9 with no charges.
         charges = "jsonl.group_by(.tool,.units,.sum,all,count_if(.units > 0))"

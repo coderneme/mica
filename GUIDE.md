@@ -673,6 +673,8 @@ The result is `[{"key":"build","sum":8,"thresholds":{"sum":7}}]`. Use `require_u
 
 Keep each `top` item as an object with named fields. Both `[key, sum, count]` and `[key, count, sum]` can pass a count check while giving different means. A composite key itself can still be an array. Keep zeroes in row filters too. In the [usage log](examples/usage.jsonl), `.units > 0` keeps 5 of 8 rows and changes the `build` total from 8 to 10. Losing that filter can hide an increase to 9. At binding time, `same_metric` and `per_group` reject positional items and references with `matched != rows` but no row filters. Leave the decision pending on error.
 
+If two payments each meet a minimum of 100, a forwarded total of 100 would make this period’s 150 look like an increase. Both forms of reference check sums and maxima against the **prior report’s own** integer `at_least`, `above` and `equals` filters on the value column. For `sum_by` and `count_if`, Mica checks whether the possible group sizes can add up to `matched`. A hit count can be zero. A different but plausible total can still pass. Verify the approved original before forwarding.
+
 Applying JavaScript `String(Number(sum))` to the budgets alone changes which account needs review. Here the rule is strictly greater than the budget.
 
 | Account | Usage | Budget | Converted budget | Review with original | Review after conversion |

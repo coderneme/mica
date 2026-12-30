@@ -120,7 +120,7 @@ fn check_filter<T: serde::de::DeserializeOwned, U: PartialEq>(
     raw: Option<&RawValue>,
     expected: Option<&[U]>,
     decode: fn(T) -> U,
-    valid: fn(&U) -> bool,
+    mut valid: impl FnMut(&U) -> bool,
 ) -> Result<()> {
     let mismatch = || match expected {
         Some(_) => format!("same_metric requires matching {name} row filters"),
@@ -288,66 +288,96 @@ struct Report<'a> {
     extra: BTreeMap<String, serde::de::IgnoredAny>,
 }
 
-// A hit adds [first, i64::MAX] to the sum, a miss adds [i64::MIN, first-1].
-// Bound the unknown number of misses without assuming all amounts are positive.
-// i128 covers a u32 count times either endpoint and the sum over GROUP_LIMIT keys.
-fn rows_for_sum(count: u32, sum: i64, first: i128) -> Result<(i128, i128)> {
-    const LOW: i128 = i64::MIN as i128;
-    const HIGH: i128 = i64::MAX as i128;
-    const IMPOSSIBLE: &str = "reference count_if is inconsistent with the group sum";
-    let hits = i128::from(count);
-    let total = i128::from(sum);
-    ensure!(hits == 0 || first <= HIGH, IMPOSSIBLE);
+const BAD_SUM: &str = "reference sum is inconsistent with the row filters and matched rows";
 
-    // A present key needs a row even when its count and sum are both zero.
-    let mut least = i128::from(count == 0);
-    let last_miss = first - 1;
-    if total < hits * first {
-        // Even the smallest hits need offsets. Round up the required refunds.
-        least = least.max(1 + (hits * first - total - 1) / -LOW);
-    } else if total > hits * HIGH {
-        // With zero hits a positive total must come entirely from misses.
-        ensure!(last_miss > 0, IMPOSSIBLE);
-        least = 1 + (total - hits * HIGH - 1) / last_miss;
-    }
-    let most = if first == LOW {
-        0
-    } else if last_miss < 0 {
-        // Every miss reduces even the largest possible total.
-        (hits * HIGH - total) / -last_miss
-    } else {
-        i128::from(MAX_ROWS)
+// The number of rows is missing from sum_by and from conditional counts.
+// With a cutoff on the summand, reserve the known hits first. Otherwise
+// all rows contribute in the same interval and count is just a lower bound.
+fn rows_for_sum(
+    count: u32,
+    sum: i64,
+    bounds: IntegerBounds,
+    first_hit: Option<i128>,
+) -> Result<(i128, i128)> {
+    let low = i128::from(bounds.min);
+    let high = i128::from(bounds.max);
+    let total = i128::from(sum);
+    let (hits, first, last, error) = match first_hit {
+        Some(cutoff) => (
+            i128::from(count),
+            low.max(cutoff),
+            high.min(cutoff - 1),
+            "reference count_if is inconsistent with the group sum",
+        ),
+        None => (0, low, high, BAD_SUM),
     };
-    ensure!(least <= most, IMPOSSIBLE);
+    ensure!(hits == 0 || first <= high, error);
+    // Even a key with no hits and a zero sum needs one matching row.
+    let mut least = i128::from(count.max(1)) - hits;
+    let mut most = if last < low { 0 } else { i128::from(MAX_ROWS) };
+
+    // Each inequality is factor * remaining_rows <= limit. Euclidean
+    // division rounds down for a positive factor and up for a negative
+    // factor. Widen before multiplying or negating either signed endpoint.
+    for (factor, limit) in [(low, total - hits * first), (-last, hits * high - total)] {
+        match factor.cmp(&0) {
+            std::cmp::Ordering::Greater => most = most.min(limit.div_euclid(factor)),
+            std::cmp::Ordering::Less => least = least.max(limit.div_euclid(factor)),
+            std::cmp::Ordering::Equal => ensure!(limit >= 0, error),
+        }
+    }
+    ensure!(least <= most, error);
     Ok((hits + least, hits + most))
 }
 
 impl Report<'_> {
-    fn check_metric(&self, cols: &Columns, compare_rows: bool, compare_value: bool) -> Result<()> {
+    fn check_metric(
+        &self,
+        cols: &Columns,
+        compare_rows: bool,
+        compare_value: bool,
+    ) -> Result<IntegerBounds> {
         let original = cols.original_metric();
         let row = original.map_or(&cols.filters.row, |m| &m.row);
         let integer = |c: IntegerCondition| c.0;
-        let field = |c: &Condition<i64>| identifier(&c.field);
+        // Even per_group can check a report against its own filters. Collect
+        // bounds while decoding, before discarding the bound operands.
+        let mut bounds = IntegerBounds {
+            min: i64::MIN,
+            max: i64::MAX,
+        };
+        let mut restrict = |c: &Condition<i64>, op: ColumnOp| {
+            if !identifier(&c.field) || (op == ColumnOp::Above && c.value == i64::MAX) {
+                return false;
+            }
+            if self.value.as_ref() == Some(&c.field) {
+                bounds.min = bounds.min.max(c.value + i64::from(op == ColumnOp::Above));
+                if op == ColumnOp::Equals {
+                    bounds.max = bounds.max.min(c.value);
+                }
+            }
+            true
+        };
         check_filter(
             "at_least",
             self.at_least,
             compare_rows.then_some(&row.at_least),
             integer,
-            field,
+            |c| restrict(c, ColumnOp::AtLeast),
         )?;
         check_filter(
             "above",
             self.above,
             compare_rows.then_some(&row.above),
             integer,
-            |c| identifier(&c.field) && c.value != i64::MAX,
+            |c| restrict(c, ColumnOp::Above),
         )?;
         check_filter(
             "equals_int",
             self.equals_int,
             compare_rows.then_some(&row.equals_int),
             integer,
-            field,
+            |c| restrict(c, ColumnOp::Equals),
         )?;
         check_filter(
             "equals",
@@ -386,11 +416,12 @@ impl Report<'_> {
                 );
             }
         }
-        Ok(())
+        Ok(bounds)
     }
 
     fn bind(
         self,
+        bounds: IntegerBounds,
         cols: &Columns,
         name: &str,
         arg: &params::Argument<'_>,
@@ -507,6 +538,7 @@ impl Report<'_> {
             }
             _ => None,
         };
+        let restricted = bounds.min != i64::MIN || bounds.max != i64::MAX;
         let (mut minimum_rows, mut maximum_rows) = (0i128, 0i128);
         let mut values = BTreeMap::new();
         for Named(Item {
@@ -522,23 +554,34 @@ impl Report<'_> {
                     && max.is_some() == has_max,
                 "reference item does not match report measures"
             );
-            if let Some(n) = count {
+            if let Some(peak) = max {
                 ensure!(
-                    conditional || n > 0,
-                    "an ordinary group count must be positive"
+                    bounds.contains(peak),
+                    "reference max is inconsistent with the row filters"
                 );
-                let (min, max) = match (sum, first_hit) {
-                    (Some(s), Some(first)) => rows_for_sum(n, s, first)?,
-                    _ => (i128::from(n.max(1)), i128::from(MAX_ROWS)),
-                };
-                minimum_rows += min;
-                maximum_rows += max;
+            }
+            if let Some(n) = count.filter(|_| !conditional) {
+                ensure!(n > 0, "an ordinary group count must be positive");
+                minimum_rows += i128::from(n);
                 if indicator {
                     ensure!(
                         sum.is_some_and(|s| (0..=i64::from(n)).contains(&s)),
                         "invalid reference indicator total"
                     );
+                } else if let Some(s) = sum.filter(|_| restricted) {
+                    let min = i128::from(n) * i128::from(bounds.min);
+                    let max = i128::from(n) * i128::from(bounds.max);
+                    ensure!((min..=max).contains(&i128::from(s)), BAD_SUM);
                 }
+            } else if let Some(s) = sum {
+                let n = count.unwrap_or(0);
+                let (min, max) = if restricted || first_hit.is_some() {
+                    rows_for_sum(n, s, bounds, first_hit)?
+                } else {
+                    (i128::from(n.max(1)), i128::from(MAX_ROWS))
+                };
+                minimum_rows += min;
+                maximum_rows += max;
             }
             // A historical observation can be at the domain maximum.
             // A prior 100% share can never increase, but it must not
@@ -575,6 +618,8 @@ impl Report<'_> {
                 minimum_rows == matched,
                 "reference counts disagree with matched rows"
             );
+        } else if has_sum {
+            ensure!((minimum_rows..=maximum_rows).contains(&matched), BAD_SUM);
         }
         if let Some(expected) = self.group_keys_sha256 {
             crate::stream::check_group_keys(group, values.keys().map(String::as_str), &expected)?;
@@ -609,8 +654,8 @@ impl Columns {
                     || same_metric(GroupField::Mean)
                     || same_metric(GroupField::Max);
                 let compare_rows = compare_value || same_metric(GroupField::Count);
-                report.check_metric(self, compare_rows, compare_value)?;
-                report.bind(self, &name, arg, &raw)
+                let bounds = report.check_metric(self, compare_rows, compare_value)?;
+                report.bind(bounds, self, &name, arg, &raw)
             })
             .with_context(|| format!("invalid value for {name}"))?;
         for rule in &mut self.per_group {
