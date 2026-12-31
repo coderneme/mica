@@ -374,6 +374,47 @@ printf '%s' 1  | python3 "$host" submit "$ledger" fresh "$@"
 
 一起读取 `result.accepted` 和 `result.total`。首次请求返回第 2 版的 `false, 10`。释放一个单位后返回第 3 版的 `true, 9`。重试 `queued` 仍得到第 2 版的拒绝。只有 `fresh` 占用释放的额度，返回第 4 版的 `true, 10`。原请求 `start` 的回执仍以数字表示结果。按每个请求当时审阅的返回类型读取。接收方无法精确表示宽整数时，加上 `--quote-wide-ints`。
 
+## 按笔归还额度
+
+需要区分额度归属时，使用[分配账本](../../examples/transactions/total/allocations/main.mica)。上限为 8，A 和 B 各占 4。第二次归还 A 时，B 的 4 必须保留。连续两个 `-4` 无法说明归还的是哪一笔。调用方已管理归属时，仍可使用原整数示例。
+
+运行[五项测试](../../examples/transactions/total/allocations/tests.mica)，再用新库验证。调用方先确认 A 已获分配，再取出回执中的分配编号和对应库与规则的 `contract`。
+
+```sh
+(
+set -e
+host=examples/transactions/host.py
+rule=examples/transactions/total/allocations/main.mica
+./target/release/mica app test "$rule"
+store=$(mktemp -d)/units.sqlite
+python3 "$host" init "$store" "$rule" --context --config '{"limit":8}' --check '{"op":"verify"}'
+selected=$(python3 "$host" store-id "$store")
+submit_allocation() {
+    printf '%s' "$2" | python3 "$host" submit "$store" "$1" "$rule" --context --expect-store "${selected:?}"
+}
+first=$(submit_allocation a '{"op":"take","job":"A","units":4}')
+printf '%s\n' "$first"
+submit_allocation b '{"op":"take","job":"B","units":4}'
+release=$(printf '%s' "$first" | python3 -c '
+import json, sys
+reply = json.load(sys.stdin)
+if reply["result"]["event"] != "allocated":
+    sys.exit("A was not allocated")
+print(json.dumps(dict(op="release", job="A", ticket=reply["result"]["ticket"], contract=reply["contract"])))')
+submit_allocation free "$release"
+submit_allocation free "$release"
+submit_allocation again "$release"
+submit_allocation c '{"op":"take","job":"C","units":5}'
+submit_allocation check '{"op":"get","job":"B"}'
+)
+```
+
+一起读取 `result.event` 和 `result.total`。前两次分配后总用量分别是 4 和 8。请求号 `free` 两次都取回第 3 版的同一份 `released` 回执。用新请求号 `again` 再次归还得到 `stale`，C 得到 `denied`，查询 B 仍是 `present`，编号 2，占 4。最后三次各保存一份回执，版本仍为 3。
+
+* `take` 需要非空 ASCII 任务名和正整数用量。每个任务同时只能占一笔，重复申请返回 `duplicate`。`release` 要求任务名、编号和 `contract` 全部匹配，按原记录整笔归还。旧编号不能释放新分配。整数精度不足的客户端请使用 `--quote-wide-ints`。编号最多发到 9,007,199,254,740,991。
+* 重试使用原请求号和原请求字节。要取得新决定，连 `get` 也要换请求号。变更规则后，先核对新查询得到的 `present` 回执再归还。归还时缺少或传错 `contract` 会报错，不记回执。访问授权仍由宿主决定。排队前请固定目标库和规则。
+* 建议使用新账本。升级可以保留经核验的空列表。已存的总数即使是 `[0]`，也不能证明归属或历史编号。迁移存量前需有可信明细。保留原回执，恢复备份请用新路径。第一份新回执产生后，不能再直接回退。
+
 ## 写入前检查下一次要读取的字段
 
 订单程序可能要求输入同时有编号和数量，却只保存编号。第一次请求看似成功，下次打开就会失败。可以让 Mica 检查准备再次传入的字段。

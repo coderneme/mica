@@ -374,6 +374,47 @@ printf '%s' 1  | python3 "$host" submit "$ledger" fresh "$@"
 
 Read `result.accepted` and `result.total` together. The first request returns `false, 10` at revision 2. Releasing one unit returns `true, 9` at revision 3. Retrying `queued` gives the original denial at revision 2. Only `fresh` consumes the available unit, returning `true, 10` at revision 4. The original `start` receipt still has a numeric result. Use the reviewed response type for each request. Add `--quote-wide-ints` for consumers that cannot represent wide integers.
 
+## Release one allocation
+
+Use the [allocation ledger](../../examples/transactions/total/allocations/main.mica) when capacity belongs to a job. With a limit of 8 and two jobs using 4 each, a second release of A must leave B's 4 untouched. Two integer adjustments of `-4` cannot tell us which job to release. Keep the integer example for callers that already track ownership.
+
+Run the [five tests](../../examples/transactions/total/allocations/tests.mica) and try a fresh store. The first reply supplies the ticket and the store and policy contract for A. The caller checks the decision before using either value.
+
+```sh
+(
+set -e
+host=examples/transactions/host.py
+rule=examples/transactions/total/allocations/main.mica
+./target/release/mica app test "$rule"
+store=$(mktemp -d)/units.sqlite
+python3 "$host" init "$store" "$rule" --context --config '{"limit":8}' --check '{"op":"verify"}'
+selected=$(python3 "$host" store-id "$store")
+submit_allocation() {
+    printf '%s' "$2" | python3 "$host" submit "$store" "$1" "$rule" --context --expect-store "${selected:?}"
+}
+first=$(submit_allocation a '{"op":"take","job":"A","units":4}')
+printf '%s\n' "$first"
+submit_allocation b '{"op":"take","job":"B","units":4}'
+release=$(printf '%s' "$first" | python3 -c '
+import json, sys
+reply = json.load(sys.stdin)
+if reply["result"]["event"] != "allocated":
+    sys.exit("A was not allocated")
+print(json.dumps(dict(op="release", job="A", ticket=reply["result"]["ticket"], contract=reply["contract"])))')
+submit_allocation free "$release"
+submit_allocation free "$release"
+submit_allocation again "$release"
+submit_allocation c '{"op":"take","job":"C","units":5}'
+submit_allocation check '{"op":"get","job":"B"}'
+)
+```
+
+Read `result.event` and `result.total`. The first two grants use 4 and 8 in total. Both calls with ID `free` return the same `released` receipt at revision 3. ID `again` records `stale`, C gets `denied` and B is still `present` with 4 units on ticket 2. Those last three decisions each save a receipt without changing revision 3.
+
+* `take` requires a nonempty ASCII job ID and positive integer units. Each job can hold one allocation. A second take returns `duplicate`. `release` frees the entire recorded amount only for the matching job, ticket and contract. An old ticket cannot free a later grant. Use `--quote-wide-ints` for clients that lose integer precision. Tickets stop at 9,007,199,254,740,991.
+* Reuse the same ID and request bytes for a retry. A new decision needs a fresh ID, even for `get`. After a policy change, review a fresh `present` reply before releasing. Missing or mismatched contracts on release fail without a receipt. The host still controls access. For queued requests, pin the store and policy before dispatch.
+* Start with a new ledger. An upgrade can preserve a verified empty list. A saved total, even `[0]`, cannot establish ownership or the last ticket. Check an authoritative ledger before moving any live usage. Preserve receipts and use a new path for a restored backup. Immediate rollback closes on the first new receipt.
+
 ## Check a field before saving it
 
 An application may read orders with an ID and a quantity but return only the ID. A successful first request would then prevent the next one from opening its saved orders. Ask Mica to check a field you plan to send back.

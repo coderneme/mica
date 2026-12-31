@@ -16,6 +16,20 @@ The application work started at `f57a14c` and was integrated with `34c08ad`. Its
 
 The integrated CLI replayed both policies on one build. Each implementation passed 14 baseline and 23 final cases. Replay checks the source manifest, application files, test names, case IDs, failure codes and binary stability within the run. Different machines can produce different binary digests. Historical timings below describe the development branch.
 
+## 一笔额度只能归还一次 / Release an allocation once
+
+在上限 8 的账本里，A、B 各占 4。归还 A，再用另一请求号归还 A，最后让 C 申请 5。原整数规则无法区分第二次归还 A 和首次归还 B，按新需求有两步结果不符。新示例只增加两份 `.mica` 文件，沿用原宿主和可执行文件。按[示例](README.zh-CN.md#按笔归还额度)复核，A 只能归还一次，C 被拒绝。临时去掉编号比较后，换号重新分配测试以 `E_TEST` 失败。
+
+With a limit of 8, A and B each take 4. Release A twice under different request IDs, then request 5 for C. The integer rule cannot distinguish the second release of A from the first release of B. Two decisions differ from the new requirement. The [example](README.md#release-one-allocation) adds two `.mica` files and keeps the host and executable unchanged. Only one release succeeds and C is denied. Omitting the ticket comparison in a temporary copy made the reallocation test fail with `E_TEST`.
+
+独立 Python 账本核对了 51 步，包括原三组各五步、重新分配和精确整数。另有八组受控交错和一组提前归还，核对了两个请求读到同一旧状态、变更规则、迟到重试等情况。22 项切换与拒绝检查覆盖空账本回退、原回执、过期预览和无归属明细的旧累计值。未做压力测试。
+
+An independent Python ledger matched 51 steps, including the original three five-step sequences, reallocation and wide integers. Eight controlled interleavings and one early release covered requests reading the same state, changed policy and late retries. Another 22 transition and rejection checks covered rollback of an empty ledger, historical receipts, stale approvals and old totals without ownership. Load behavior remains untested.
+
+在结果一致的五步中，依次分配 A、B，再分别归还，最后分配 C。两种规则各测六轮，交替先后，同一 Python 进程预先选定程序，每步重开连接提交，再重开读回。按笔流程五轮较慢，整组配对中位多 0.857 毫秒。五次请求正文共从 7 增至 329 字节，回执从 1,500 增至 1,623 字节，最大状态从 3 增至 91 字节。只需要总数时保留原规则。
+
+For a matched sequence, take A and B, release each once, then take C. Six pairs alternated order in one Python process with the application staged in advance. Each step opened a connection to submit and reopened to check the receipt. Tracking ownership took longer in five pairs. The median paired increase was 0.857 ms for all five steps. Request bodies grew from 7 to 329 bytes in total, receipts from 1,500 to 1,623 bytes, and the largest encoded state from 3 to 91 bytes. Keep the original rule for totals alone.
+
 ## 排队请求投错库 / A queued request reaches a different store
 
 两份额度账本上限均为 10，版本均为 1，分别用掉 9 和 5。申请 2 在原库应被拒绝，误投另一库却成功。同一预约时段在两库分别冲突和空闲。版本与规则检查都能通过。现在可以在排队前保留目标库标识，提交和读取时用 `--expect-store` 核对。错库已有同号同内容回执时也不会取回它。

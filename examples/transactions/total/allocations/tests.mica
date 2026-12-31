@@ -1,0 +1,75 @@
+import main;
+
+fn apply(state: [Ledger], r: Request) -> Commit {
+    return main(Input { state: state, request: r, config: Limits { limit: 8 },
+                        contract: "here", reviewing: false });
+}
+
+fn take(job: text, units: int) -> Request {
+    return Request { op: "take", job: job, units: units };
+}
+
+fn release(job: text, ticket: int) -> Request {
+    return Request { op: "release", job: job, ticket: ticket, contract: "here" };
+}
+
+test a_second_release_cannot_spend_another_job {
+    let both: Commit = apply(apply([], take("A", 4)).state, take("B", 4));
+    let first: Commit = apply(both.state, release("A", 1));
+    let again: Commit = apply(first.state, release("A", 1));
+    let denied: Commit = apply(again.state, take("C", 5));
+    return first.result == [Reply { event: "released", total: 4, ticket: 1, units: 4 }]
+        && again == Commit { state: first.state, result: [Reply { event: "stale", total: 4 }] }
+        && denied == Commit { state: first.state, result: [Reply { event: "denied", total: 4 }] }
+        && apply(denied.state, release("B", 2)).result == [Reply { event: "released", total: 0, ticket: 2, units: 4 }];
+}
+
+test a_new_allocation_needs_its_own_ticket {
+    let first: Commit = apply([], take("A", 3));
+    let empty: Commit = apply(first.state, release("A", 1));
+    let next: Commit = apply(empty.state, take("A", 8));
+    let stale: Commit = Commit { state: next.state, result: [Reply { event: "stale", total: 8 }] };
+    return empty.state == [Ledger { issued: 1, active: [] }]
+        && next.result == [Reply { event: "allocated", total: 8, ticket: 2, units: 8 }]
+        && apply(next.state, release("A", 1)) == stale
+        && apply(next.state, release("B", 2)) == stale
+        && apply(next.state, take("A", 1)) == Commit { state: next.state, result: [Reply { event: "duplicate", total: 8 }] }
+        && apply(next.state, Request { op: "get", job: "A" }).result == [Reply { event: "present", total: 8, ticket: 2, units: 8 }];
+}
+
+test reject_unreviewed_or_partial_release {
+    let state: [Ledger] = apply([], take("A", 3)).state;
+    let missing: Request = Request { op: "release", job: "A", ticket: 1 };
+    let other: Request = Request { op: "release", job: "A", ticket: 1, contract: "elsewhere" };
+    let partial: Request = Request { op: "release", job: "A", ticket: 1, contract: "here", units: 1 };
+    return recover(apply(state, missing).review, "stop") == "stop"
+        && recover(apply(state, other).review, "stop") == "stop"
+        && recover(apply(state, partial).review, "stop") == "stop";
+}
+
+fn review(book: Ledger, limit: int) -> Commit {
+    return main(Input { state: [book], request: Request { op: "verify" }, config: Limits { limit: limit },
+                        contract: "", reviewing: true });
+}
+
+test review_the_entire_ledger {
+    let a: Allocation = Allocation { job: "A", ticket: 1, units: 3 };
+    let b: Allocation = Allocation { job: "B", ticket: 2, units: 5 };
+    let again: Allocation = Allocation { job: "A", ticket: 3, units: 1 };
+    let both: Ledger = Ledger { issued: 3, active: [a, b] };
+    return review(both, 8) == Commit { state: [both], result: [], review: "compatible" }
+        && recover(review(both, 7).review, "stop") == "stop"
+        && recover(review(Ledger { issued: 3, active: [a, b, again] }, 9).review, "stop") == "stop"
+        && recover(review(Ledger { issued: 2, active: [b, a] }, 8).review, "stop") == "stop"
+        && recover(review(Ledger { issued: 1, active: [b] }, 8).review, "stop") == "stop";
+}
+
+test never_wrap_a_total_or_ticket {
+    let max: int = 9223372036854775807;
+    let last: Ledger = Ledger { issued: 9007199254740991, active: [] };
+    let full: Ledger = Ledger { issued: 1, active: [Allocation { job: "A", ticket: 1, units: max }] };
+    let denied: Commit = main(Input { state: [full], request: take("B", 1), config: Limits { limit: max },
+                                       contract: "here", reviewing: false });
+    return denied == Commit { state: [full], result: [Reply { event: "denied", total: max }] }
+        && recover(apply([last], take("A", 1)).review, "stop") == "stop";
+}

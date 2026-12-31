@@ -1,0 +1,98 @@
+needs stdin;
+
+record Allocation { job: text, ticket: int, units: int }
+record Ledger { issued: int, active: [Allocation] }
+record Limits { limit: int }
+record Request { op: text, job: text = "", units: int = 0, ticket: int = 0, contract: text = "" }
+record Input { state: [Ledger], config: Limits, request: Request, contract: text, reviewing: bool }
+record Reply { event: text, total: int, ticket: int = 0, units: int = 0 }
+record Commit { state: [Ledger], result: [Reply], review: text = "" }
+
+fn ledger(state: [Ledger]) -> Ledger {
+    let book: Ledger = Ledger { issued: 0, active: [] };
+    for saved in state {
+        if book.issued != 0 || saved.issued <= 0 || saved.issued > 9007199254740991 {
+            fail "invalid allocation counter";
+        }
+        book = saved;
+    }
+    return book;
+}
+
+fn usage(book: Ledger, limit: int) -> int {
+    if limit < 0 { fail "negative limit"; }
+    let used: int = 0;
+    let last: int = 0;
+    let jobs: [text] = [];
+    for item in book.active {
+        if item.ticket <= last || item.ticket > book.issued { fail "invalid ticket sequence"; }
+        if item.job == "" || !ascii(item.job) { fail "invalid job"; }
+        if item.units <= 0 || item.units > limit - used { fail "allocation outside quota"; }
+        used = used + item.units;
+        last = item.ticket;
+        jobs = append(jobs, item.job);
+    }
+    let previous: text = "";
+    for job in sorted(jobs) {
+        if job == previous { fail "duplicate active job"; }
+        previous = job;
+    }
+    return used;
+}
+
+fn main(input: Input) -> Commit {
+    let book: Ledger = ledger(input.state);
+    let used: int = usage(book, input.config.limit);
+    let r: Request = input.request;
+    if input.reviewing {
+        if r != Request { op: "verify" } { fail "verify the whole ledger"; }
+        return Commit { state: input.state, result: [], review: "compatible" };
+    }
+    if r.job == "" || !ascii(r.job) { fail "invalid job"; }
+    if r.contract != "" && r.contract != input.contract { fail "review the store and policy"; }
+    if r.op == "release" {
+        if r.contract == "" || r.ticket <= 0 || r.ticket > 9007199254740991 || r.units != 0 {
+            fail "release requires a contract and ticket without an amount";
+        }
+        // Release the stored amount only for this occurrence of the job.
+        let kept: [Allocation] = [];
+        let freed: int = 0;
+        for item in book.active {
+            if item.job == r.job && item.ticket == r.ticket { freed = item.units; }
+            else { kept = append(kept, item); }
+        }
+        if freed == 0 {
+            return Commit { state: input.state, result: [Reply { event: "stale", total: used }] };
+        }
+        let next: Ledger = Ledger { issued: book.issued, active: kept };
+        let released: Reply = Reply { event: "released", total: used - freed, ticket: r.ticket, units: freed };
+        return Commit { state: [next], result: [released] };
+    }
+    if r.ticket != 0 { fail "unexpected ticket"; }
+    if r.op == "get" {
+        if r.units != 0 { fail "get takes no amount"; }
+        for item in book.active {
+            if item.job == r.job {
+                let found: Reply = Reply { event: "present", total: used, ticket: item.ticket, units: item.units };
+                return Commit { state: input.state, result: [found] };
+            }
+        }
+        return Commit { state: input.state, result: [Reply { event: "missing", total: used }] };
+    }
+    if r.op != "take" { fail "unknown operation"; }
+    if r.units <= 0 { fail "take requires positive units"; }
+    for item in book.active {
+        if item.job == r.job {
+            return Commit { state: input.state, result: [Reply { event: "duplicate", total: used }] };
+        }
+    }
+    if r.units > input.config.limit - used {
+        return Commit { state: input.state, result: [Reply { event: "denied", total: used }] };
+    }
+    // Even an empty ledger retains the last ticket. Keep it exact for JSON clients.
+    if book.issued == 9007199254740991 { fail "ticket limit"; }
+    let entry: Allocation = Allocation { job: r.job, ticket: book.issued + 1, units: r.units };
+    let updated: Ledger = Ledger { issued: entry.ticket, active: append(book.active, entry) };
+    let granted: Reply = Reply { event: "allocated", total: used + r.units, ticket: entry.ticket, units: r.units };
+    return Commit { state: [updated], result: [granted] };
+}
