@@ -779,9 +779,17 @@ Check `set_config` is `gap` and verify `target_config` against the SHA-256 of th
 python3 "$host" upgrade "$restored" "$@" --context --check "$probe" --set-config gap 10 --approve "$setting_approval"
 ```
 
-The host sets one top-level field, leaving other bytes intact. A nested value replaces that whole field. For text, pass a JSON string such as `--set-config recovery_id '"restore-2"'`. In Python use `set_config=("gap", b"10")` with `host.change`. The candidate application still checks the result. The changed contract requires a fresh review before a new booking.
+Here the host sets one top-level field, leaving other bytes intact. Selecting a record replaces the whole record. For text, pass a JSON string such as `--set-config recovery_id '"restore-2"'`. In Python use `set_config=("gap", b"10")` with `host.change`. The candidate application still checks the result. The changed contract requires a fresh review before a new booking.
 
 `--config` replaces the entire configuration. In this example `--config '{"gap":10}'` would remove the recovery ID. When switching between records, a replacement or rollback lists omitted top-level field names in `removed_config_fields` if any. Review such transitions again before applying them. Use only one `--set-config` per upgrade and never combine it with `--config`.
+
+### Update one setting inside a record
+
+For an application with `{"policy":{"gap":5,"recovery_id":"restore-1"}}`, use `--set-config policy.gap 10` to change just the gap. In Python pass `set_config=("policy.gap", b"10")`. Check the full `set_config` path and compare `target_config` with the digest of the expected bytes. The original booking example keeps `gap` at the top level.
+
+Use up to 32 field names separated by dots. Each parent must already be a record. The final field may be new. The host leaves all other bytes intact. The candidate still has to accept the resulting configuration.
+
+Replacing the entire `policy` with `{"gap":10}` would drop the recovery ID. In a preview or change receipt, `"removed_config_members":{"policy":{"recovery_id":true}}` identifies the omission without including the old value. This comparison covers matching nested records during an upgrade or rollback. It skips arrays and changes of type. A changed value, including an empty string, still counts as present. Review the full configuration and any relevant defaults. New omission warnings change the approval digest. Obtain a fresh preview before applying the change.
 
 ## Change a policy without losing bookings
 

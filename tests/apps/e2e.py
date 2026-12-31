@@ -2038,7 +2038,7 @@ test check_gap {
     def test_one_setting_keeps_other_tokens_and_uses_the_reviewed_bytes(self):
         entry = self.folder / "main.mica"
         entry.write_text("""needs stdin;
-record Details { cap: int, note: text }
+record Details { cap: int, note: text = "" }
 record Config { details: Details, gap: int }
 record Input { state: [int], config: Config, request: int }
 record Result { state: [int], result: text }
@@ -2065,6 +2065,30 @@ fn main(i: Input) -> Result {
             self.assertEqual(preview["target_config"], sha256(expected).hexdigest())
             with patch.object(host, "evaluate", reuse):
                 host.change(db, app, preview["approval"], **options)
+            self.assertEqual(host.snapshot(db)[1], expected)
+
+        # Replacing the parent would silently select the default note.
+        change = ("upgrade", "--check", "1", "--set-config", "details.note", '"已核对"')
+        before = self.store.read_bytes()
+        proposal = json.loads(self.call(*change))
+        amended = expected.replace(r'"房间 }, \"gap\":3"'.encode(), '"已核对"'.encode())
+        self.assertEqual(proposal["set_config"], "details.note")
+        self.assertEqual(proposal["target_config"], sha256(amended).hexdigest())
+        self.assertNotIn("removed_config_members", proposal)
+        parent = '{"cap":9007199254740993}'
+        replace = ("upgrade", "--check", "1", "--set-config", "details", parent)
+        warning = json.loads(self.call(*replace))
+        self.assertEqual(warning["removed_config_members"], {"details": {"note": True}})
+        self.assertIn("approval", self.call(*replace, "--approve", proposal["approval"], error=True))
+        for path in ("details..note", "missing.note", "details.cap.note", ".note", "details."):
+            self.call(*change[:-2], path, '"other"', error=True)
+        self.assertEqual(self.store.read_bytes(), before)
+        applied = self.call(*change, "--approve", proposal["approval"])
+        self.assertEqual(self.call("change-receipt", proposal["approval"]), applied)
+        with closing(host.connect(self.store, readonly=True)) as db:
+            self.assertEqual(host.snapshot(db)[1], amended)
+        self.call("rollback", "--approve", self.preview("rollback"))
+        with closing(host.connect(self.store, readonly=True)) as db:
             self.assertEqual(host.snapshot(db)[1], expected)
 
     def test_setting_rejects_ambiguous_input_and_stale_approval(self):

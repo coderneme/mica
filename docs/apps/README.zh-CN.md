@@ -779,9 +779,17 @@ python3 "$host" upgrade "$restored" "$@" --context --check "$probe" --set-config
 python3 "$host" upgrade "$restored" "$@" --context --check "$probe" --set-config gap 10 --approve "$setting_approval"
 ```
 
-宿主只设置一个顶层字段，其余原文保持不变。指定嵌套值会替换该字段的全部内容。文本值要带 JSON 引号，例如 `--set-config recovery_id '"restore-2"'`。在 Python 中给 `host.change` 传入 `set_config=("gap", b"10")`。候选应用仍会核验结果。配置改变后，新预约要重新核对摘要。
+本例只设置一个顶层字段，其余原文保持不变。选中记录时会替换整份记录。文本值要带 JSON 引号，例如 `--set-config recovery_id '"restore-2"'`。在 Python 中给 `host.change` 传入 `set_config=("gap", b"10")`。候选应用仍会核验结果。配置改变后，新预约要重新核对摘要。
 
 `--config` 会整份替换配置。本例使用 `--config '{"gap":10}'` 会移除恢复标识。在两份记录之间切换时，整份替换或回退若移除了顶层字段，预览会在 `removed_config_fields` 中列出字段名。这类操作要重新预览并核准。一次升级只能用一次 `--set-config`，不能与 `--config` 混用。
+
+### 只改嵌套记录中的一项设置
+
+如果应用的配置是 `{"policy":{"gap":5,"recovery_id":"restore-1"}}`，可用 `--set-config policy.gap 10` 只改间隔。Python 中传 `set_config=("policy.gap", b"10")`。核对 `set_config` 的完整路径，再用独立预期原文的摘要核对 `target_config`。前面的预约示例仍用顶层 `gap`。
+
+用点分隔字段名，最多 32 段。每一级父记录都须已经存在，最后的字段可新增。宿主保留其余字节，候选程序仍要核验配置。
+
+若用 `{"gap":10}` 替换整个 `policy`，就会删掉恢复标识。预览和变更回执中的 `"removed_config_members":{"policy":{"recovery_id":true}}` 指出遗漏的字段，不含旧值。这项比较覆盖升级或回退中两边对应的嵌套记录，跳过数组和类型切换。即使改成空字符串，字段也仍存在。请核对完整配置和相关默认值。新出现的遗漏提示会改变核准摘要，应用变更前须重新预览。
 
 ## 保留预约并更换规则
 

@@ -499,27 +499,48 @@ def _update_field(policy, name, raw):
 
     text = policy.decode()
     record = json.loads(text, object_pairs_hook=unique)
-    if not isinstance(record, dict):
-        raise ValueError("a field update needs a configuration record")
-    if name not in record:
-        pos = text.rindex("}")
-        prefix = (b"," if record else b"") + encode(name) + b":"
-        changed = text[:pos].encode() + prefix + raw + text[pos:].encode()
-    else:
-        # The whole object is valid. Let the decoder locate complete keys and
-        # values, including escaped names and nested records containing commas.
-        decoder = json.JSONDecoder()
-        end = 0
+    decoder = json.JSONDecoder()
+    start, end = 0, len(text)
+    path = name.split(".")
+    for index, part in enumerate(path):
+        if not isinstance(record, dict):
+            raise ValueError("a field update needs a configuration record")
+        if part not in record:
+            if index + 1 != len(path):
+                raise ValueError("missing parent configuration record")
+            start = end = text.rindex("}", start, end)
+            raw = (b"," if record else b"") + encode(part) + b":" + raw
+            break
+        # Keep offsets into the original text, even for escaped field names.
+        cursor = start
         for field in record:
-            _, end = decoder.raw_decode(text, text.index('"', end))
-            start = text.index(":", end) + 1
+            _, cursor = decoder.raw_decode(text, text.index('"', cursor))
+            start = text.index(":", cursor) + 1
             while text[start] in " \n\t\r":
                 start += 1
-            _, end = decoder.raw_decode(text, start)
-            if field == name:
+            _, cursor = decoder.raw_decode(text, start)
+            if field == part:
+                end = cursor
+                record = record[field]
                 break
-        changed = text[:start].encode() + raw + text[end:].encode()
+    changed = text[:start].encode() + raw + text[end:].encode()
     return input_bytes(changed, "configuration", 65536)
+
+
+def _removed_fields(old, new):
+    """Compare corresponding records. Array positions cannot identify the same item."""
+    removed = {}
+    if isinstance(old, dict) and isinstance(new, dict):
+        for key in sorted(old):
+            if not FIELD.fullmatch(key):
+                continue
+            if key not in new:
+                removed[key] = True
+            elif isinstance(old[key], dict):
+                nested = _removed_fields(old[key], new[key])
+                if nested:
+                    removed[key] = nested
+    return removed
 
 
 def _test_upgrade(entry, suite):
@@ -550,8 +571,9 @@ def change(db, app, approval, *, check=None, config=None, state_change=None, set
         if check is None or config is not None:
             raise ValueError("set_config requires an upgrade without a replacement configuration")
         name, raw = set_config
-        if not isinstance(name, str) or not FIELD.fullmatch(name):
-            raise ValueError("expected one configuration field name")
+        if (not isinstance(name, str) or name.count(".") >= 32
+                or not all(FIELD.fullmatch(part) for part in name.split("."))):
+            raise ValueError("expected one configuration field name or path")
         # Whitespace around a token belongs to the existing record. Repeating
         # the same edit must not keep changing the contract by adding spaces.
         raw = json_input(raw, "field value", 65536).strip(b" \n\t\r")
@@ -628,12 +650,14 @@ def change(db, app, approval, *, check=None, config=None, state_change=None, set
         report["suite_sha256"] = digest(suite)
     if set_config is not None:
         report["set_config"] = name
-    elif config != policy:
-        old_config, new_config = json.loads(policy), json.loads(config)
-        if isinstance(old_config, dict) and isinstance(new_config, dict):
-            removed = [key for key in old_config.keys() - new_config.keys() if FIELD.fullmatch(key)]
-            if removed:
-                report["removed_config_fields"] = sorted(removed)
+    if config != policy:
+        removed = _removed_fields(json.loads(policy), json.loads(config))
+        fields = [key for key, value in removed.items() if value is True]
+        if fields:
+            report["removed_config_fields"] = fields
+        nested = {key: value for key, value in removed.items() if value is not True}
+        if nested:
+            report["removed_config_members"] = nested
     if state_change is not None:
         report["target_state"] = digest(next_state)
     if convert_with is not None:
@@ -711,7 +735,7 @@ def main():
                              help="Mica entry and modules converting the pinned source state to the pinned target")
             cmd.add_argument("--config", action=Once, help="replace the entire configuration")
             cmd.add_argument("--set-config", nargs=2, action=Once, metavar=("FIELD", "JSON"),
-                             help="set one top-level field and keep the other settings")
+                             help="set one field, such as gap or policy.gap, and keep other settings")
             cmd.add_argument("--check", action=Once, required=True, help="JSON request to validate existing state")
     history = sub.add_parser("receipt", help="read a past response from the selected store only")
     history.add_argument("store", type=Path)

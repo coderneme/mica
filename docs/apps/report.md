@@ -16,6 +16,12 @@ The application work started at `f57a14c` and was integrated with `34c08ad`. Its
 
 The integrated CLI replayed both policies on one build. Each implementation passed 14 baseline and 23 final cases. Replay checks the source manifest, application files, test names, case IDs, failure codes and binary stability within the run. Different machines can produce different binary digests. Historical timings below describe the development branch.
 
+## 保留嵌套的恢复标识 / Keep a nested recovery identifier
+
+在预约和额度的合成变体中，将策略放在 `policy` 记录下。`27da706` 要求调用方重写整个记录才能更改单项设置。替换时省略恢复标识，原先被拒绝的未核对请求就能成功。改用[嵌套字段](README.zh-CN.md#只改嵌套记录中的一项设置)后，两份配置均与手工保留标识的完整原文相同。整块替换仍可执行，核准前须审阅遗漏的字段。
+
+Run `python3 tests/apps/e2e.py Upgrades.test_one_setting_keeps_other_tokens_and_uses_the_reviewed_bytes`. The [field update](README.md#update-one-setting-inside-a-record) keeps a wide integer, escaped keys and surrounding whitespace. Replacing the parent instead identifies an omitted field and cannot use the approval for the single change. Rollback restores the original bytes.
+
 ## 核对预约编号归属 / Check which booking owns the ticket
 
 `39b38de` 的正常规则保留了正确的预约。在副本中把 `calendar.mica` 的取消条件缩为 `slot.ticket == ticket`，两个入口的 Mica 测试仍通过。用第一笔的 ID 配第二笔的编号，实际被取消的是第二笔。另一个只在核验入口拒绝所有取消的候选也通过了升级预览。[两笔有效预约的正反检查](README.zh-CN.md#用两笔有效预约核对取消)使三次错误放行都被拦住。原业务代码、宿主和编译器未改。
