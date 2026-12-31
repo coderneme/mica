@@ -1,0 +1,27 @@
+import main;
+
+test empty {
+    return main(Request { minimum: 0, jsonl: "" }).decision == "clear";
+}
+
+test inclusive {
+    let req: Request = Request { minimum: 4, jsonl: "{\"extension\":\"js\",\"bytes\":4}\n" };
+    return main(req).decision == "review";
+}
+
+test many {
+    return classify(2, 1) == "split" && classify(3, 2) == "split";
+}
+
+test raised {
+    let req: Request = Request {
+        minimum: 1, review_limit: 2,
+        jsonl: "{\"bytes\":1,\"extension\":\"js\"}\n{\"bytes\":3,\"extension\":\"js\"}\n"
+    };
+    return main(req).decision == "review";
+}
+
+test invalid_limit {
+    let bad: Request = Request { minimum: 0, review_limit: 0, jsonl: "" };
+    return recover(main(bad).decision, "rejected") == "rejected";
+}

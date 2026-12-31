@@ -1,0 +1,38 @@
+{
+  "D07": {
+    "file": "main.mica",
+    "line": 17,
+    "column": 21,
+    "code": "E_SCAN",
+    "phase": "runtime",
+    "message": "invalid record at row 7: EOF while parsing a value at line 2 column 0",
+    "hint": "Check every JSONL row and the bound query parameters."
+  },
+  "D11": {
+    "file": "main.mica",
+    "line": 15,
+    "column": 34,
+    "code": "E_REJECT",
+    "phase": "runtime",
+    "message": "review_limit must be positive",
+    "hint": "Correct the rejected value or handle this rejection with recover."
+  },
+  "grant": {
+    "file": "main.mica",
+    "line": 1,
+    "column": 1,
+    "code": "E_CAP",
+    "phase": "static",
+    "message": "stdin has not been granted by the host",
+    "hint": "Check the entry declaration and the host's grant. External effects are unavailable."
+  },
+  "steps": {
+    "file": "main.mica",
+    "line": 14,
+    "column": 22,
+    "code": "E_LIMIT",
+    "phase": "runtime",
+    "message": "step budget exceeded",
+    "hint": "Reduce the workload or ask the host to review the budget."
+  }
+}

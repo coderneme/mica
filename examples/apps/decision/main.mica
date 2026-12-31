@@ -1,0 +1,21 @@
+needs stdin;
+
+record Request { minimum: int, jsonl: text, review_limit: int = 1 }
+record Filter { minimum: int }
+record Review { decision: text }
+
+fn classify(hits: int, limit: int) -> text {
+    if hits == 0 { return "clear"; }
+    if hits <= limit { return "review"; }
+    return "split";
+}
+
+fn main(input: Request) -> Review {
+    if input.minimum < 0 { fail "minimum must be nonnegative"; }
+    if input.review_limit <= 0 { fail "review_limit must be positive"; }
+    if input.jsonl == "" { return Review { decision: classify(0, input.review_limit) }; }
+    let hits: int = matched(input.jsonl,
+        "jsonl.require_range(.bytes,0,9223372036854775807)\njsonl.at_least(.bytes,$minimum:int)\njsonl.count_value(.extension,\"js\")",
+        Filter { minimum: input.minimum });
+    return Review { decision: classify(hits, input.review_limit) };
+}

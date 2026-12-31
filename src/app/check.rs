@@ -1,0 +1,290 @@
+//! Check every body, including branches that the current input would skip.
+use super::*;
+use std::collections::{BTreeMap, BTreeSet};
+
+type Scope = BTreeMap<String, String>;
+
+fn literal_type(v: &Value) -> &'static str {
+    if v.is_string() {
+        "text"
+    } else if v.is_boolean() {
+        "bool"
+    } else {
+        "int"
+    }
+}
+
+pub(super) fn item(ty: &str) -> Option<&str> {
+    ty.strip_prefix('[')?.strip_suffix(']')
+}
+
+impl Project {
+    pub fn check(&self) -> Result<()> {
+        let first = Pos::start("main.mica");
+        for (cap, pos) in &self.needs {
+            if cap != "stdin" {
+                return Err(pos.error("E_CAP", format!("unsupported capability {cap}")));
+            }
+        }
+        let main = self
+            .defs
+            .get("main")
+            .ok_or_else(|| first.error("E_NAME", "define main in main.mica"))?;
+        if main.pos.file != "main.mica" || main.record() || main.test || main.fields.len() != 1 {
+            return Err(main
+                .pos
+                .error("E_TYPE", "main takes exactly one typed input"));
+        }
+        if !self.needs.contains_key("stdin") {
+            return Err(main.pos.error("E_CAP", "missing needs stdin declaration"));
+        }
+        for def in self.defs.values() {
+            for f in &def.fields {
+                self.ty(&def.pos, &f.ty)?;
+                if let Some(v) = &f.default {
+                    expect(&def.pos, literal_type(v), &f.ty)?;
+                }
+            }
+            if !def.record() {
+                self.ty(&def.pos, &def.result)?;
+            }
+        }
+        for def in self.defs.values().filter(|d| !d.record()) {
+            let mut scope = def
+                .fields
+                .iter()
+                .map(|f| (f.name.clone(), f.ty.clone()))
+                .collect();
+            if !self.block(&mut scope, &def.body, &def.result)? {
+                return Err(def
+                    .pos
+                    .error("E_TYPE", "not all paths return a value or fail"));
+            }
+        }
+        Ok(())
+    }
+    fn resolve(&self, p: &Pos, name: &str, record: bool) -> Result<&Def> {
+        let def = self
+            .defs
+            .get(name)
+            .filter(|d| d.record() == record && !d.test)
+            .ok_or_else(|| {
+                p.error(
+                    "E_NAME",
+                    format!(
+                        "unknown {} {name}",
+                        if record { "type" } else { "function" }
+                    ),
+                )
+            })?;
+        if p.file != def.pos.file && !self.imports[&p.file].contains(&def.pos.file) {
+            return Err(p.error("E_MODULE", format!("import {} to use {name}", def.pos.file)));
+        }
+        Ok(def)
+    }
+    fn ty(&self, p: &Pos, ty: &str) -> Result<()> {
+        let t = item(ty).unwrap_or(ty);
+        if !matches!(t, "int" | "bool" | "text") {
+            self.resolve(p, t, true)?;
+        }
+        Ok(())
+    }
+    fn block(&self, env: &mut Scope, body: &[Stmt], result: &str) -> Result<bool> {
+        let mut ends = false;
+        for Stmt(p, action) in body {
+            if ends {
+                return Err(p.error("E_TYPE", "unreachable statement"));
+            }
+            match action {
+                Action::Bind(name, ann, x) => {
+                    let ty = if let Some(ty) = ann {
+                        if env.contains_key(name) {
+                            return Err(p.error("E_NAME", format!("already bound {name}")));
+                        }
+                        self.ty(p, ty)?;
+                        ty
+                    } else {
+                        lookup(env, p, name)?
+                    };
+                    self.want(env, x, ty)?;
+                    if let Some(t) = ann {
+                        env.insert(name.clone(), t.clone());
+                    }
+                }
+                Action::If(cond, a, b) => {
+                    self.want(env, cond, "bool")?;
+                    let left = self.block(&mut env.clone(), a, result)?;
+                    let right = self.block(&mut env.clone(), b, result)?;
+                    ends = left && right;
+                }
+                Action::For(name, x, block) => {
+                    let ty = self.infer(env, x, None)?;
+                    let elem =
+                        item(&ty).ok_or_else(|| x.0.error("E_TYPE", "for requires a list"))?;
+                    let mut inner = env.clone();
+                    if inner.insert(name.clone(), elem.into()).is_some() {
+                        return Err(p.error("E_NAME", "loop variable shadows an existing name"));
+                    }
+                    self.block(&mut inner, block, result)?;
+                }
+                Action::Return(x) => {
+                    self.want(env, x, result)?;
+                    ends = true;
+                }
+                Action::Fail(x) => {
+                    self.want(env, x, "text")?;
+                    ends = true;
+                }
+            }
+        }
+        Ok(ends)
+    }
+    fn want(&self, env: &Scope, x: &Expr, ty: &str) -> Result<()> {
+        expect(&x.0, &self.infer(env, x, Some(ty))?, ty)
+    }
+    fn infer(&self, env: &Scope, Expr(p, k): &Expr, hint: Option<&str>) -> Result<String> {
+        Ok(match k {
+            Kind::Lit(v) => literal_type(v).into(),
+            Kind::Var(n) => lookup(env, p, n)?.into(),
+            Kind::Not(x) => {
+                self.want(env, x, "bool")?;
+                "bool".into()
+            }
+            Kind::Get(x, f) => {
+                let t = self.infer(env, x, None)?;
+                self.defs
+                    .get(&t)
+                    .and_then(|d| d.fields.iter().find(|field| &field.name == f))
+                    .ok_or_else(|| p.error("E_NAME", format!("no field {f} on {t}")))?
+                    .ty
+                    .clone()
+            }
+            Kind::Binary(op, x, y) => {
+                let arg = match op.as_str() {
+                    "==" | "!=" => {
+                        let t = self.infer(env, x, None)?;
+                        self.want(env, y, &t)?;
+                        return Ok("bool".into());
+                    }
+                    "&&" | "||" => "bool",
+                    _ => "int",
+                };
+                self.want(env, x, arg)?;
+                self.want(env, y, arg)?;
+                if matches!(op.as_str(), "+" | "-" | "*") {
+                    "int"
+                } else {
+                    "bool"
+                }
+                .into()
+            }
+            Kind::Make(ty, fields) => {
+                let def = self.resolve(p, ty, true)?;
+                let mut seen = BTreeSet::new();
+                for (n, x) in fields {
+                    let f = def
+                        .fields
+                        .iter()
+                        .find(|f| f.name == *n)
+                        .ok_or_else(|| x.0.error("E_NAME", format!("no field {n} on {ty}")))?;
+                    if !seen.insert(n) {
+                        return Err(x.0.error("E_NAME", format!("duplicate field {n}")));
+                    }
+                    self.want(env, x, &f.ty)?;
+                }
+                for f in &def.fields {
+                    if !seen.contains(&f.name) && f.default.is_none() {
+                        return Err(p.error("E_TYPE", format!("missing {ty}.{}", f.name)));
+                    }
+                }
+                ty.clone()
+            }
+            Kind::List(xs) => {
+                let t = if let Some(t) = hint.and_then(item) {
+                    t.to_owned()
+                } else if let Some(x) = xs.first() {
+                    self.infer(env, x, None)?
+                } else {
+                    return Err(p.error("E_TYPE", "empty list needs a declared list type"));
+                };
+                if item(&t).is_some() {
+                    return Err(p.error("E_TYPE", "wrap nested lists in a record"));
+                }
+                for x in xs {
+                    self.want(env, x, &t)?;
+                }
+                format!("[{t}]")
+            }
+            Kind::Call(name, args) => match (name.as_str(), args.as_slice()) {
+                ("append", [xs, x]) => {
+                    let t = self.infer(env, xs, hint)?;
+                    self.want(
+                        env,
+                        x,
+                        item(&t).ok_or_else(|| p.error("E_TYPE", "append expects a list"))?,
+                    )?;
+                    t
+                }
+                ("sorted", [x]) => {
+                    self.want(env, x, "[text]")?;
+                    "[text]".into()
+                }
+                ("ascii", [x]) => {
+                    self.want(env, x, "text")?;
+                    "bool".into()
+                }
+                ("recover", [a, b]) => {
+                    let t = self.infer(env, a, hint)?;
+                    self.want(env, b, &t)?;
+                    t
+                }
+                ("matched", [data, src, params]) => {
+                    self.want(env, data, "text")?;
+                    let Kind::Lit(Value::String(query)) = &src.1 else {
+                        return Err(src.0.error("E_TYPE", "use a literal JSONL query"));
+                    };
+                    let t = self.infer(env, params, None)?;
+                    let spec = self.resolve(p, &t, true)?;
+                    if spec.fields.iter().any(|f| f.ty != "int") {
+                        return Err(params.0.error("E_TYPE", "query bindings must be integers"));
+                    }
+                    mica_runtime::Template::compile(query)
+                        .map_err(|e| src.0.error("E_SCAN", e.to_string()))?;
+                    "int".into()
+                }
+                (n, _) if BUILTINS.contains(&n) => {
+                    return Err(p.error("E_TYPE", format!("wrong argument count for {name}")))
+                }
+                _ => {
+                    let def = self.resolve(p, name, false)?;
+                    if def.fields.len() != args.len() {
+                        return Err(p.error(
+                            "E_TYPE",
+                            format!(
+                                "{} expects {} arguments, got {}",
+                                name,
+                                def.fields.len(),
+                                args.len()
+                            ),
+                        ));
+                    }
+                    for (arg, f) in args.iter().zip(&def.fields) {
+                        self.want(env, arg, &f.ty)?;
+                    }
+                    def.result.clone()
+                }
+            },
+        })
+    }
+}
+fn lookup<'a>(env: &'a Scope, p: &Pos, n: &str) -> Result<&'a str> {
+    env.get(n)
+        .map(String::as_str)
+        .ok_or_else(|| p.error("E_NAME", format!("unknown local {n}")))
+}
+fn expect(p: &Pos, actual: &str, expected: &str) -> Result<()> {
+    if actual != expected {
+        return Err(p.error("E_TYPE", format!("expected {expected}, found {actual}")));
+    }
+    Ok(())
+}

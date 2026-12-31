@@ -1,0 +1,62 @@
+{
+  "source_matches_freeze": true,
+  "binary_sha256": "e34fea8a065aaa5a0408605c30b9e93e146c39f3883ef6fc14f1245711156961",
+  "agent": null,
+  "base": {
+    "sources_match": true,
+    "decision_tests": [
+      "empty",
+      "inclusive",
+      "many"
+    ],
+    "booking_tests": [
+      "adjacent",
+      "empty",
+      "isolation",
+      "rejected",
+      "released"
+    ],
+    "mica": {
+      "passed": 14,
+      "failed": [],
+      "elapsed_ns": 507136541
+    },
+    "python": {
+      "passed": 14,
+      "failed": [],
+      "elapsed_ns": 528134875
+    }
+  },
+  "final": {
+    "sources_match": true,
+    "decision_tests": [
+      "empty",
+      "inclusive",
+      "invalid_limit",
+      "many",
+      "raised"
+    ],
+    "booking_tests": [
+      "adjacent",
+      "empty",
+      "exact_gap_both_orders",
+      "invalid_gap",
+      "isolation",
+      "rejected",
+      "release_gap",
+      "released",
+      "too_close_both_orders"
+    ],
+    "mica": {
+      "passed": 23,
+      "failed": [],
+      "elapsed_ns": 231996791
+    },
+    "python": {
+      "passed": 23,
+      "failed": [],
+      "elapsed_ns": 1097468042
+    }
+  },
+  "unchanged_during_replay": true
+}

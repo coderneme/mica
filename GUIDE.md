@@ -20,6 +20,10 @@ jsonl.sum_by(.extension, .bytes, 3)
 
 Both inputs give the same 196-byte [count report](examples/files.mica). The size report catches the change. Swap the fields to total [tool usage](examples/usage.jsonl) or [test time](examples/ci.jsonl) with the same two lines.
 
+**Experimental applications**　Start with [build review](examples/apps/decision/main.mica) or [room booking](examples/apps/booking/main.mica). Build from source to use the separate `mica app` entry. Released builds and ordinary scripts keep their existing interfaces. [Run, check and modify the applications](docs/apps/README.md).
+
+After building from this checkout, run `./target/release/mica app check examples/apps/booking/main.mica --allow stdin`. Checking reads no business input. The host grants access again when running. Applications have no file, network, process, model or waiting-job API. Use `app context` for contracts and related tests, then `app test` for the full suite. [Changes and offline verification](docs/apps/report.md).
+
 ## Quickstart
 
 Clone with `git clone https://github.com/coderneme/mica.git` and open the `mica` directory. Use a Unix shell, Rust 1.89+ with Cargo and a C compiler for bundled SQLite. Cargo needs a populated cache or access to its dependencies. The default CLI includes SQLite. Hosts that already provide it can [use system SQLite](#use-system-sqlite). The replay examples use Python 3.10+ and its standard library.

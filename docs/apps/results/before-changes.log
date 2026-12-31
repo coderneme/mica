@@ -1,0 +1,10 @@
+D08 FAIL unexpected exit 1
+D09 FAIL unexpected exit 1
+D10 FAIL unexpected exit 1
+D11 PASS
+B08 FAIL unexpected exit 1
+B09 FAIL unexpected exit 1
+B10 FAIL unexpected exit 1
+B11 FAIL unexpected exit 1
+B12 FAIL unexpected exit 1
+1/9 passed

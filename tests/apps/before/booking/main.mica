@@ -1,0 +1,19 @@
+needs stdin;
+import rules;
+import state;
+
+record Request { ops: [Op] }
+record Schedule { events: [text], active: [text] }
+
+fn main(input: Request) -> Schedule {
+    let active: [Op] = [];
+    let events: [text] = [];
+    for entry in input.ops {
+        let step: Change = apply(active, entry);
+        active = step.active;
+        events = append(events, step.event);
+    }
+    let ids: [text] = [];
+    for saved in active { ids = append(ids, saved.id); }
+    return Schedule { events: events, active: sorted(ids) };
+}

@@ -1,0 +1,324 @@
+//! Only value transformations run here. The CLI grants a single request.
+use super::*;
+use serde::de::{self, Deserialize, MapAccess, Visitor};
+use serde_json::value::RawValue;
+use std::collections::BTreeMap;
+use std::fmt;
+
+type Env = BTreeMap<String, Value>;
+
+// Do not let a JSON map silently discard an earlier ID, parameter or operation.
+struct Object<'a>(BTreeMap<String, &'a RawValue>);
+impl<'de> Deserialize<'de> for Object<'de> {
+    fn deserialize<D: de::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        struct Fields;
+        impl<'de> Visitor<'de> for Fields {
+            type Value = Object<'de>;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a record")
+            }
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let mut out = BTreeMap::new();
+                while let Some((name, v)) = map.next_entry::<String, &RawValue>()? {
+                    if out.insert(name, v).is_some() {
+                        return Err(de::Error::custom("duplicate field"));
+                    }
+                }
+                Ok(Object(out))
+            }
+        }
+        d.deserialize_map(Fields)
+    }
+}
+
+pub(super) struct Machine<'a> {
+    pub project: &'a Project,
+    pub limits: &'a Args,
+    pub steps: usize,
+    pub depth: usize,
+    calls: usize,
+    frames: usize,
+    work: usize,
+}
+
+impl<'a> Machine<'a> {
+    pub fn new(project: &'a Project, limits: &'a Args) -> Self {
+        Self {
+            project,
+            limits,
+            steps: 0,
+            depth: 0,
+            calls: 0,
+            frames: 0,
+            work: 0,
+        }
+    }
+    fn tick(&mut self, p: &Pos) -> Result<()> {
+        self.steps += 1;
+        if self.steps > self.limits.steps {
+            return Err(p.error("E_LIMIT", "step budget exceeded"));
+        }
+        Ok(())
+    }
+    fn charge(&mut self, p: &Pos, size: usize) -> Result<()> {
+        self.work += size;
+        if self.work > 64 * 1024 * 1024 {
+            return Err(p.error("E_LIMIT", "value or scan work exceeds 64 MiB"));
+        }
+        Ok(())
+    }
+    fn account(&mut self, p: &Pos, v: &Value, level: usize) -> Result<()> {
+        if level > 32 {
+            return Err(p.error("E_LIMIT", "value nesting exceeds 32"));
+        }
+        self.charge(p, 32)?;
+        match v {
+            Value::String(s) => self.charge(p, s.len())?,
+            Value::Array(xs) => {
+                for x in xs {
+                    self.account(p, x, level + 1)?;
+                }
+            }
+            Value::Object(o) => {
+                for (k, x) in o {
+                    self.charge(p, k.len())?;
+                    self.account(p, x, level + 1)?;
+                }
+            }
+            _ => (),
+        }
+        Ok(())
+    }
+    pub fn input(&mut self, p: &Pos, raw: &str, t: &str, level: usize) -> Result<Value> {
+        if level > 32 {
+            return Err(p.error("E_LIMIT", "input nesting exceeds 32"));
+        }
+        let bad = |e: serde_json::Error| p.error("E_INPUT", format!("expected {t}: {e}"));
+        let val = match t {
+            "int" => Value::from(serde_json::from_str::<i64>(raw).map_err(bad)?),
+            "text" => Value::from(serde_json::from_str::<String>(raw).map_err(bad)?),
+            "bool" => Value::from(serde_json::from_str::<bool>(raw).map_err(bad)?),
+            _ if check::item(t).is_some() => {
+                let elem = check::item(t).unwrap();
+                let xs: Vec<&RawValue> = serde_json::from_str(raw).map_err(bad)?;
+                Value::Array(
+                    xs.into_iter()
+                        .map(|x| self.input(p, x.get(), elem, level + 1))
+                        .collect::<Result<_>>()?,
+                )
+            }
+            _ => {
+                let Object(mut fields) = serde_json::from_str(raw).map_err(bad)?;
+                let def = &self.project.defs[t];
+                let mut result = serde_json::Map::new();
+                for f in &def.fields {
+                    let v = if let Some(x) = fields.remove(&f.name) {
+                        self.input(&def.pos, x.get(), &f.ty, level + 1)?
+                    } else if let Some(default) = &f.default {
+                        self.account(&def.pos, default, 0)?;
+                        default.clone()
+                    } else {
+                        return Err(def.pos.error("E_INPUT", format!("missing {t}.{}", f.name)));
+                    };
+                    self.charge(&def.pos, 32 + f.name.len())?;
+                    result.insert(f.name.clone(), v);
+                }
+                if !fields.is_empty() {
+                    return Err(def.pos.error("E_INPUT", format!("unknown field on {t}")));
+                }
+                Value::Object(result)
+            }
+        };
+        self.charge(p, 32)?;
+        Ok(val)
+    }
+    pub fn call(&mut self, p: &Pos, name: &str, args: Vec<Value>) -> Result<Value> {
+        if self.calls >= self.limits.depth {
+            return Err(p.error("E_LIMIT", "call depth exceeded"));
+        }
+        self.calls += 1;
+        self.depth = self.depth.max(self.calls);
+        let def = &self.project.defs[name];
+        let mut env = def
+            .fields
+            .iter()
+            .zip(args)
+            .map(|(f, v)| (f.name.clone(), v))
+            .collect();
+        let result = self.block(&mut env, &def.body);
+        self.calls -= 1;
+        result?.ok_or_else(|| p.error("E_TYPE", "no return value"))
+    }
+    fn block(&mut self, env: &mut Env, body: &[Stmt]) -> Result<Option<Value>> {
+        if let Some(Stmt(p, _)) = body.first() {
+            if self.frames >= 80 {
+                return Err(p.error("E_LIMIT", "block stack exhausted"));
+            }
+        }
+        self.frames += 1;
+        let result = self.statements(env, body);
+        self.frames -= 1;
+        result
+    }
+    fn statements(&mut self, env: &mut Env, body: &[Stmt]) -> Result<Option<Value>> {
+        for Stmt(p, s) in body {
+            self.tick(p)?;
+            match s {
+                Action::Bind(name, _, x) => {
+                    let v = self.expr(env, x)?;
+                    env.insert(name.clone(), v);
+                }
+                Action::Return(x) => return self.expr(env, x).map(Some),
+                Action::Fail(x) => {
+                    let message = self.expr(env, x)?;
+                    let s = message.as_str().unwrap();
+                    return Err(p.error("E_REJECT", if s.is_empty() { "rejected" } else { s }));
+                }
+                Action::If(c, a, b) => {
+                    let branch = if self.expr(env, c)? == true { a } else { b };
+                    if let Some(v) = self.block(env, branch)? {
+                        return Ok(Some(v));
+                    }
+                }
+                Action::For(name, x, body) => {
+                    let Value::Array(xs) = self.expr(env, x)? else {
+                        unreachable!()
+                    };
+                    for v in xs {
+                        self.tick(p)?;
+                        env.insert(name.clone(), v);
+                        if let Some(v) = self.block(env, body)? {
+                            return Ok(Some(v));
+                        }
+                    }
+                    env.remove(name);
+                }
+            }
+        }
+        for stmt in body {
+            if let Action::Bind(n, Some(_), _) = &stmt.1 {
+                env.remove(n);
+            }
+        }
+        Ok(None)
+    }
+    fn expr(&mut self, env: &Env, x: &Expr) -> Result<Value> {
+        self.tick(&x.0)?;
+        if self.frames >= 80 {
+            return Err(x.0.error("E_LIMIT", "expression stack exhausted"));
+        }
+        self.frames += 1;
+        let result = self.eval(env, x);
+        self.frames -= 1;
+        result
+    }
+    fn eval(&mut self, env: &Env, Expr(p, k): &Expr) -> Result<Value> {
+        Ok(match k {
+            Kind::Lit(v) => {
+                self.account(p, v, 0)?;
+                v.clone()
+            }
+            Kind::Var(n) => {
+                self.account(p, &env[n], 0)?;
+                env[n].clone()
+            }
+            Kind::Get(x, f) => self.expr(env, x)?[f].take(),
+            Kind::Not(x) => Value::Bool(self.expr(env, x)? == false),
+            Kind::List(xs) => Value::Array(
+                xs.iter()
+                    .map(|x| self.expr(env, x))
+                    .collect::<Result<_>>()?,
+            ),
+            Kind::Make(name, fields) => {
+                let mut out = serde_json::Map::new();
+                for (f, x) in fields {
+                    out.insert(f.clone(), self.expr(env, x)?);
+                }
+                for f in &self.project.defs[name].fields {
+                    if !out.contains_key(&f.name) {
+                        let v = f.default.as_ref().unwrap();
+                        self.account(p, v, 0)?;
+                        out.insert(f.name.clone(), v.clone());
+                    }
+                }
+                let v = Value::Object(out);
+                self.account(p, &v, 0)?;
+                v
+            }
+            Kind::Binary(op, a, b) => {
+                let lhs = self.expr(env, a)?;
+                if (op == "&&" && lhs == false) || (op == "||" && lhs == true) {
+                    return Ok(lhs);
+                }
+                let rhs = self.expr(env, b)?;
+                match op.as_str() {
+                    "==" => Value::Bool(lhs == rhs),
+                    "!=" => Value::Bool(lhs != rhs),
+                    "&&" | "||" => rhs,
+                    _ => {
+                        let (x, y) = (lhs.as_i64().unwrap(), rhs.as_i64().unwrap());
+                        let n = match op.as_str() {
+                            "<" => return Ok(Value::Bool(x < y)),
+                            ">" => return Ok(Value::Bool(x > y)),
+                            "<=" => return Ok(Value::Bool(x <= y)),
+                            ">=" => return Ok(Value::Bool(x >= y)),
+                            "+" => x.checked_add(y),
+                            "-" => x.checked_sub(y),
+                            "*" => x.checked_mul(y),
+                            _ => unreachable!(),
+                        };
+                        Value::from(n.ok_or_else(|| p.error("E_ARITH", "integer overflow"))?)
+                    }
+                }
+            }
+            Kind::Call(n, xs) if n == "recover" => match self.expr(env, &xs[0]) {
+                Err(e) if e.code == "E_REJECT" => self.expr(env, &xs[1])?,
+                other => other?,
+            },
+            Kind::Call(n, xs) => {
+                let mut args = xs
+                    .iter()
+                    .map(|x| self.expr(env, x))
+                    .collect::<Result<Vec<_>>>()?;
+                match n.as_str() {
+                    "append" => {
+                        let v = args.pop().unwrap();
+                        let mut list = args.pop().unwrap();
+                        list.as_array_mut().unwrap().push(v);
+                        self.account(p, &list, 0)?;
+                        list
+                    }
+                    "ascii" => Value::Bool(args[0].as_str().unwrap().is_ascii()),
+                    "sorted" => {
+                        let mut list = args.pop().unwrap();
+                        list.as_array_mut()
+                            .unwrap()
+                            .sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+                        list
+                    }
+                    "matched" => {
+                        let data = args[0].as_str().unwrap();
+                        let query = args[1].as_str().unwrap();
+                        let values = args[2]
+                            .as_object()
+                            .unwrap()
+                            .iter()
+                            .map(|(k, v)| format!("{k}={v}"))
+                            .collect::<Vec<_>>();
+                        let pairs = values.iter().map(String::as_str).collect::<Vec<_>>();
+                        self.charge(p, data.len() + query.len())?;
+                        let count = mica_runtime::Template::compile(query)
+                            .and_then(|t| t.bind(&pairs))
+                            .and_then(|q| q.matched(data.as_bytes()))
+                            .map_err(|e| p.error("E_SCAN", format!("{e:#}")))?;
+                        Value::from(count)
+                    }
+                    _ => self.call(p, n, args)?,
+                }
+            }
+        })
+    }
+}

@@ -1,0 +1,30 @@
+{
+  "measured": false,
+  "summary": {
+    "tasks": 0,
+    "attempts": 0,
+    "retries": 0,
+    "first_passed": 0,
+    "final_passed": 0,
+    "first_rate": null,
+    "repair_rate": null,
+    "final_rate": null,
+    "total_tokens": null,
+    "cost_per_success_usd": null,
+    "read_context_tokens": null,
+    "retry_input_tokens": null,
+    "retry_output_tokens": null,
+    "totals": {
+      "input_tokens": null,
+      "output_tokens": null,
+      "tool_tokens": null,
+      "doc_tokens": null,
+      "cached_tokens": null,
+      "elapsed_ms": null,
+      "interventions": null,
+      "denied_actions": null,
+      "regressions": null,
+      "cost_microusd": null
+    }
+  }
+}

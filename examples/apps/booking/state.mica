@@ -1,0 +1,20 @@
+import rules;
+
+record Change { active: [Op], event: text }
+
+fn apply(active: [Op], entry: Op, gap: int) -> Change {
+    if entry.id == "" || !ascii(entry.id) { fail "invalid ID"; }
+    if entry.op == "book" {
+        let result: text = recover(admit(active, entry, gap), "invalid");
+        if result == "booked" { active = append(active, entry); }
+        return Change { active: active, event: result };
+    }
+    if entry.op != "get" && entry.op != "cancel" { fail "unknown operation"; }
+    if !present(active, entry.id) { return Change { active: active, event: "missing" }; }
+    if entry.op == "get" { return Change { active: active, event: "present" }; }
+    let kept: [Op] = [];
+    for saved in active {
+        if saved.id != entry.id { kept = append(kept, saved); }
+    }
+    return Change { active: kept, event: "cancelled" };
+}

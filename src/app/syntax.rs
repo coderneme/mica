@@ -1,0 +1,490 @@
+use super::*;
+use std::collections::{BTreeMap as Map, BTreeSet as Set};
+
+#[derive(Clone, Debug, Serialize)]
+pub(super) struct Pos {
+    pub file: String,
+    pub line: usize,
+    pub column: usize,
+    #[serde(skip)]
+    offset: usize,
+}
+
+impl Pos {
+    pub fn start(file: &str) -> Self {
+        Self {
+            file: file.into(),
+            line: 1,
+            column: 1,
+            offset: 0,
+        }
+    }
+    pub fn error(&self, code: &'static str, message: impl Into<String>) -> Box<Fault> {
+        let hint = match code {
+            "E_TYPE" => "Match the declared parameter, field or return type.",
+            "E_NAME" => "Check spelling, direct imports and local bindings.",
+            "E_CAP" => "Check the entry declaration and the host's grant. External effects are unavailable.",
+            "E_LIMIT" => "Reduce the workload or ask the host to review the budget.",
+            "E_INPUT" => "Supply one JSON value matching the entry record.",
+            "E_SCAN" => "Check every JSONL row and the bound query parameters.",
+            "E_REJECT" => "Correct the rejected value or handle this rejection with recover.",
+            "E_TEST" => "Inspect this test and the functions it calls.",
+            "E_ARITH" => "Keep integer calculations inside the signed 64-bit range.",
+            "E_MODULE" => "Use a regular sibling module and a direct import.",
+            _ => "Check this declaration and nearby delimiters."
+        };
+        Box::new(Fault {
+            at: self.clone(),
+            code,
+            message: message.into(),
+            hint,
+            phase: "static",
+            impact: None,
+        })
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Project {
+    pub defs: Map<String, Def>,
+    pub imports: Map<String, Set<String>>,
+    pub needs: Map<String, Pos>,
+    pub bytes: usize,
+}
+
+pub(super) struct Def {
+    pub pos: Pos,
+    pub signature: String,
+    pub source: String,
+    pub deps: Set<String>,
+    pub fields: Vec<Field>,
+    pub result: String,
+    pub body: Vec<Stmt>,
+    pub test: bool,
+}
+
+impl Def {
+    pub fn record(&self) -> bool {
+        self.result.is_empty()
+    }
+}
+
+pub(super) struct Field {
+    pub name: String,
+    pub ty: String,
+    pub default: Option<Value>,
+}
+
+pub(super) struct Stmt(pub Pos, pub Action);
+pub(super) enum Action {
+    Bind(String, Option<String>, Expr),
+    If(Expr, Vec<Stmt>, Vec<Stmt>),
+    For(String, Expr, Vec<Stmt>),
+    Return(Expr),
+    Fail(Expr),
+}
+
+pub(super) struct Expr(pub Pos, pub Kind);
+pub(super) enum Kind {
+    Lit(Value),
+    Var(String),
+    Get(Box<Expr>, String),
+    Call(String, Vec<Expr>),
+    List(Vec<Expr>),
+    Make(String, Vec<(String, Expr)>),
+    Binary(String, Box<Expr>, Box<Expr>),
+    Not(Box<Expr>),
+}
+
+struct Token {
+    pos: Pos,
+    word: String,
+}
+
+fn lex(file: &str, src: &str) -> Result<Vec<Token>> {
+    let mut tokens = Vec::new();
+    let mut pos = Pos::start(file);
+    while pos.offset < src.len() {
+        let tail = &src[pos.offset..];
+        let c = tail.as_bytes()[0];
+        if c.is_ascii_whitespace() {
+            if c == b'\n' {
+                pos.line += 1;
+                pos.column = 1;
+            } else {
+                pos.column += 1;
+            }
+            pos.offset += 1;
+            continue;
+        }
+        if tail.starts_with("//") {
+            pos.offset += tail.find('\n').unwrap_or(tail.len());
+            continue;
+        }
+        let n = if c.is_ascii_alphabetic() || c == b'_' {
+            tail.bytes()
+                .take_while(|x| x.is_ascii_alphanumeric() || *x == b'_')
+                .count()
+        } else if c.is_ascii_digit() {
+            tail.bytes().take_while(u8::is_ascii_digit).count()
+        } else if c == b'"' {
+            let mut i = 1;
+            while i < tail.len() && tail.as_bytes()[i] != b'"' {
+                if tail.as_bytes()[i] == b'\\' {
+                    i += 1;
+                }
+                i += 1;
+            }
+            if i >= tail.len() || serde_json::from_str::<String>(&tail[..=i]).is_err() {
+                return Err(pos.error("E_PARSE", "expected a closed JSON string"));
+            }
+            i + 1
+        } else if ["->", "==", "!=", "<=", ">=", "&&", "||"]
+            .iter()
+            .any(|s| tail.starts_with(s))
+        {
+            2
+        } else if b"{}()[],;.:+-*=<>!".contains(&c) {
+            1
+        } else {
+            return Err(pos.error("E_PARSE", "unexpected source character"));
+        };
+        let word = &tail[..n];
+        tokens.push(Token {
+            pos: pos.clone(),
+            word: word.into(),
+        });
+        pos.offset += n;
+        pos.column += word.chars().count();
+    }
+    tokens.push(Token {
+        pos,
+        word: String::new(),
+    });
+    Ok(tokens)
+}
+
+struct Parser {
+    tokens: std::vec::IntoIter<Token>,
+    now: Token,
+    deps: Set<String>,
+}
+impl Parser {
+    fn at(&self) -> Pos {
+        self.now.pos.clone()
+    }
+    fn peek(&self) -> &str {
+        &self.now.word
+    }
+    fn take(&mut self) -> String {
+        let next = self.tokens.next().expect("non-EOF token");
+        std::mem::replace(&mut self.now, next).word
+    }
+    fn eat(&mut self, w: &str) -> bool {
+        if self.peek() == w {
+            self.take();
+            true
+        } else {
+            false
+        }
+    }
+    fn need(&mut self, w: &str) -> Result<()> {
+        if self.eat(w) {
+            Ok(())
+        } else {
+            Err(self
+                .at()
+                .error("E_PARSE", format!("expected {w}, found {:?}", self.peek())))
+        }
+    }
+    fn name(&mut self) -> Result<String> {
+        if !self
+            .peek()
+            .starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+            || matches!(
+                self.peek(),
+                "true"
+                    | "false"
+                    | "let"
+                    | "return"
+                    | "for"
+                    | "in"
+                    | "if"
+                    | "else"
+                    | "fail"
+                    | "fn"
+                    | "test"
+                    | "record"
+                    | "needs"
+                    | "import"
+            )
+        {
+            return Err(self.at().error("E_PARSE", "expected an identifier"));
+        }
+        if self.peek().len() > 80 {
+            return Err(self.at().error("E_LIMIT", "name exceeds 80 bytes"));
+        }
+        Ok(self.take())
+    }
+    fn ty(&mut self) -> Result<String> {
+        let list = self.eat("[");
+        let t = self.name()?;
+        if !matches!(t.as_str(), "int" | "text" | "bool") {
+            self.deps.insert(t.clone());
+        }
+        if list {
+            self.need("]")?;
+            Ok(format!("[{t}]"))
+        } else {
+            Ok(t)
+        }
+    }
+    fn literal(&mut self) -> Result<Value> {
+        let pos = self.at();
+        let minus = self.eat("-");
+        if self.peek().is_empty() {
+            return Err(pos.error("E_PARSE", "expected literal"));
+        }
+        let mut s = self.take();
+        if minus {
+            s.insert(0, '-');
+        }
+        serde_json::from_str::<Value>(&s)
+            .ok()
+            .filter(|v| v.is_i64() || v.is_boolean() || v.is_string())
+            .ok_or_else(|| pos.error("E_PARSE", "expected text, bool or signed 64-bit integer"))
+    }
+    fn fields(&mut self, record: bool) -> Result<Vec<Field>> {
+        let end = if record { "}" } else { ")" };
+        self.need(if record { "{" } else { "(" })?;
+        let mut fields = Vec::new();
+        let mut names = Set::new();
+        while !self.eat(end) {
+            let pos = self.at();
+            let name = self.name()?;
+            if !names.insert(name.clone()) {
+                return Err(pos.error("E_NAME", "duplicate field or parameter"));
+            }
+            self.need(":")?;
+            let ty = self.ty()?;
+            let default = if record && self.eat("=") {
+                Some(self.literal()?)
+            } else {
+                None
+            };
+            fields.push(Field { name, ty, default });
+            if !self.eat(",") {
+                self.need(end)?;
+                break;
+            }
+        }
+        Ok(fields)
+    }
+    fn block(&mut self, d: usize) -> Result<Vec<Stmt>> {
+        if d > 24 {
+            return Err(self.at().error("E_LIMIT", "block nesting exceeds 24"));
+        }
+        self.need("{")?;
+        let mut body = Vec::new();
+        while !self.eat("}") {
+            let pos = self.at();
+            let action = if self.eat("if") {
+                let cond = self.expr(0, 0)?;
+                let yes = self.block(d + 1)?;
+                let no = if self.eat("else") {
+                    self.block(d + 1)?
+                } else {
+                    vec![]
+                };
+                Action::If(cond, yes, no)
+            } else if self.eat("for") {
+                let var = self.name()?;
+                self.need("in")?;
+                Action::For(var, self.expr(0, 0)?, self.block(d + 1)?)
+            } else {
+                let a = if self.eat("return") {
+                    Action::Return(self.expr(0, 0)?)
+                } else if self.eat("fail") {
+                    Action::Fail(self.expr(0, 0)?)
+                } else {
+                    let declare = self.eat("let");
+                    let var = self.name()?;
+                    let ty = if declare {
+                        self.need(":")?;
+                        Some(self.ty()?)
+                    } else {
+                        None
+                    };
+                    self.need("=")?;
+                    Action::Bind(var, ty, self.expr(0, 0)?)
+                };
+                self.need(";")?;
+                a
+            };
+            body.push(Stmt(pos, action));
+        }
+        Ok(body)
+    }
+    fn args(&mut self, end: &str, d: usize) -> Result<Vec<Expr>> {
+        let mut xs = vec![];
+        while !self.eat(end) {
+            xs.push(self.expr(0, d + 1)?);
+            if !self.eat(",") {
+                self.need(end)?;
+                break;
+            }
+        }
+        Ok(xs)
+    }
+    fn expr(&mut self, min: u8, d: usize) -> Result<Expr> {
+        let pos = self.at();
+        let before = self.tokens.len();
+        if d > 32 {
+            return Err(pos.error("E_LIMIT", "expression nesting exceeds 32"));
+        }
+        let kind = if self.eat("(") {
+            let inner = self.expr(0, d + 1)?;
+            self.need(")")?;
+            inner.1
+        } else if self.eat("[") {
+            Kind::List(self.args("]", d)?)
+        } else if self.eat("!") {
+            Kind::Not(Box::new(self.expr(7, d + 1)?))
+        } else if self
+            .peek()
+            .starts_with(|c: char| c.is_ascii_digit() || c == '"')
+            || matches!(self.peek(), "-" | "false" | "true")
+        {
+            Kind::Lit(self.literal()?)
+        } else {
+            let name = self.name()?;
+            if self.eat("(") {
+                self.deps.insert(name.clone());
+                Kind::Call(name, self.args(")", d)?)
+            } else if name.as_bytes()[0].is_ascii_uppercase() && self.eat("{") {
+                self.deps.insert(name.clone());
+                let mut fields = vec![];
+                while !self.eat("}") {
+                    let key = self.name()?;
+                    self.need(":")?;
+                    fields.push((key, self.expr(0, d + 1)?));
+                    if !self.eat(",") {
+                        self.need("}")?;
+                        break;
+                    }
+                }
+                Kind::Make(name, fields)
+            } else {
+                Kind::Var(name)
+            }
+        };
+        let mut lhs = Expr(pos, kind);
+        let mut count = d;
+        loop {
+            let at = self.at();
+            let prec = match self.peek() {
+                "." => 8,
+                "*" => 6,
+                "+" | "-" => 5,
+                "<" | ">" | "<=" | ">=" => 4,
+                "==" | "!=" => 3,
+                "&&" => 2,
+                "||" => 1,
+                _ => break,
+            };
+            if prec < min {
+                break;
+            }
+            count += 1;
+            if count > 32 {
+                return Err(at.error("E_LIMIT", "expression too long"));
+            }
+            let op = self.take();
+            lhs = if op == "." {
+                Expr(at, Kind::Get(Box::new(lhs), self.name()?))
+            } else {
+                Expr(
+                    at,
+                    Kind::Binary(op, Box::new(lhs), Box::new(self.expr(prec + 1, count)?)),
+                )
+            };
+        }
+        // Parentheses can make several short chains into one deep tree.
+        if before - self.tokens.len() > 256 {
+            return Err(lhs.0.error("E_LIMIT", "split expressions over 256 tokens"));
+        }
+        Ok(lhs)
+    }
+}
+
+impl Project {
+    pub fn parse(&mut self, file: &str, src: &str) -> Result<Vec<String>> {
+        let mut tokens = lex(file, src)?.into_iter();
+        let now = tokens.next().unwrap();
+        let mut p = Parser {
+            tokens,
+            now,
+            deps: Set::new(),
+        };
+        let mut imports = Set::new();
+        while !p.peek().is_empty() {
+            let pos = p.at();
+            if p.eat("import") {
+                let id = p.name()?;
+                if !imports.insert(format!("{id}.mica")) {
+                    return Err(pos.error("E_MODULE", "duplicate import"));
+                }
+                p.need(";")?;
+                continue;
+            }
+            if p.eat("needs") {
+                let name = p.name()?;
+                if file != "main.mica" || self.needs.insert(name, pos.clone()).is_some() {
+                    return Err(pos.error("E_CAP", "declare each capability once in main.mica"));
+                }
+                p.need(";")?;
+                continue;
+            }
+            let record = p.eat("record");
+            let test = !record && p.eat("test");
+            if !test && !record {
+                p.need("fn")?;
+            }
+            let name = p.name()?;
+            if self.defs.contains_key(&name)
+                || BUILTINS.contains(&name.as_str())
+                || matches!(name.as_str(), "int" | "bool" | "text")
+            {
+                return Err(pos.error("E_NAME", format!("duplicate or reserved name {name}")));
+            }
+            if record && !name.as_bytes()[0].is_ascii_uppercase() {
+                return Err(pos.error("E_NAME", "record names start with a capital"));
+            }
+            let fields = if test { vec![] } else { p.fields(record)? };
+            let result = if test {
+                "bool".into()
+            } else if record {
+                String::new()
+            } else {
+                p.need("->")?;
+                p.ty()?
+            };
+            let sig_end = p.at().offset;
+            let body = if record { vec![] } else { p.block(0)? };
+            let def = Def {
+                signature: src[pos.offset..sig_end].trim().into(),
+                source: src[pos.offset..p.at().offset].trim().into(),
+                pos,
+                fields,
+                result,
+                test,
+                body,
+                deps: std::mem::take(&mut p.deps),
+            };
+            self.defs.insert(name, def);
+        }
+        let children = imports.iter().cloned().collect();
+        self.imports.insert(file.into(), imports);
+        Ok(children)
+    }
+}
