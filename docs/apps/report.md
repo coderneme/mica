@@ -16,11 +16,21 @@ The application work started at `f57a14c` and was integrated with `34c08ad`. Its
 
 The integrated CLI replayed both policies on one build. Each implementation passed 14 baseline and 23 final cases. Replay checks the source manifest, application files, test names, case IDs, failure codes and binary stability within the run. Different machines can produce different binary digests. Historical timings below describe the development branch.
 
+## 排队请求投错库 / A queued request reaches a different store
+
+两份额度账本上限均为 10，版本均为 1，分别用掉 9 和 5。申请 2 在原库应被拒绝，误投另一库却成功。同一预约时段在两库分别冲突和空闲。版本与规则检查都能通过。现在可以在排队前保留目标库标识，提交和读取时用 `--expect-store` 核对。错库已有同号同内容回执时也不会取回它。
+
+Two ledgers at revision 1 share a limit of 10. A request for 2 should be denied at 9 but succeeds at 5. The same booking slot can also be busy in one store and free in the other. Checking the deployment, configuration and revision alone allowed both misrouted requests. A previously selected store ID now stops them, even if the other store already holds a receipt for the same ID and bytes.
+
+两款应用共 68 次命令行核对，其中 32 次预期拒绝，覆盖新写入、重放、搬移、同路径重建、升级、回退与变更回执。未指定时保留原行为。旧库切换之前不接受临时文件摘要来代替持久标识，切换后仍能读取原答复。常驻 Python 每款六对，从打开连接到提交和重开读回，中位配对耗时分别增加约 0.014 和 0.110 毫秒。回执大小不变。
+
+Across both applications 68 CLI checks included 32 expected refusals. These covered new writes, replay, moves, replacements, upgrade, rollback and change receipts. Unpinned access kept its behavior. A legacy file stamp could not stand in for a persistent ID. Its original reply remained readable after transition. In one Python process, six pairs per application measured opening, submitting and reopening to read the receipt. Median paired time rose by about 0.014 ms for quotas and 0.110 ms for bookings. Receipt sizes were unchanged.
+
 ## 减少回归准备时间 / Reduce test setup time
 
-三组用例分配不变，换库检查所在组在两轮中分别多用 2.11 和 1.99 秒。准备空库时直接调用已有 Python 宿主，每轮少启动 43 个 Python 进程。各用例仍建独立临时库，使用实际 Mica 程序。启动、命令行建库、重放和切换都有单独验证。对照两种建库方式时，两个入口的初始状态、权限、部署和首答一致，库标识各自独立。三种无效入口都在创建文件前停止。
+三组用例分配不变，换库检查所在组在两轮中分别多用 2.11 和 1.99 秒。准备空库时直接调用已有 Python 宿主，当时每轮少启动 43 个 Python 进程。各用例仍建独立临时库，使用实际 Mica 程序。启动、命令行建库、重放和切换都有单独验证。对照两种建库方式时，两个入口的初始状态、权限、部署和首答一致，库标识各自独立。三种无效入口都在创建文件前停止。
 
-The group covering database replacement grew by 2.11 s and 1.99 s in two runs. Calling the same Python host directly for empty test stores avoids 43 Python launches per run. Each store remains independent and uses the actual Mica executable. Dedicated CLI, restart, replay and transition checks still run. Both setup paths agreed on state, permissions, deployment and first responses for two entries, issued distinct IDs and rejected three invalid setups before file creation.
+The group covering database replacement grew by 2.11 s and 1.99 s in two runs. Calling the same Python host directly for empty test stores avoided 43 Python launches per run in this comparison. Each store remains independent and uses the actual Mica executable. Dedicated CLI, restart, replay and transition checks still run. Both setup paths agreed on state, permissions, deployment and first responses for two entries, issued distinct IDs and rejected three invalid setups before file creation.
 
 | 顺序 / Order | 日常 / Daily (s) | 100 项并行 / Applications (s) | 回放 / Replay (s) | 整轮 / Wall (s) | CPU (s) | 峰值 / Peak (MiB) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |

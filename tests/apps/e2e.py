@@ -647,7 +647,7 @@ class StoreCase(unittest.TestCase):
             host.initialize(self.store, app, b"{}")
 
     def call(self, *args, data=b"", error=False, program=host.__file__, full_error=False):
-        sources = [] if args[0] in ("receipt", "change-receipt") else self.sources
+        sources = [] if args[0] in ("store-id", "receipt", "change-receipt") else self.sources
         cmd = [sys.executable, program, args[0], self.store, *args[1:], *sources]
         p = subprocess.run(cmd, input=data, capture_output=True, cwd=self.folder, timeout=10)
         if error or full_error:
@@ -1070,6 +1070,14 @@ class Transactions(StoreCase):
         reader.parent.mkdir(parents=True)
         shutil.copyfile(host.__file__, reader)
         self.assertEqual(self.call("receipt", "r1", data=raw, program=reader), original)
+        selected = self.call("store-id", program=reader).decode().strip()
+        with closing(host.connect(self.store, readonly=True, expected_store=selected)) as db:
+            self.assertEqual(selected, host.store_id(db, required=True))
+        pin = ("--expect-store", selected)
+        self.assertEqual(self.call("receipt", "r1", *pin, data=raw, program=reader), original)
+        self.assertIn("only once", self.call("receipt", "r1", *pin, *pin, data=raw, error=True))
+        with self.assertRaisesRegex(ValueError, "store"):
+            host.connect(self.store, expected_store=selected[:12])
         for key, data in [("unknown", raw), ("r1", raw + b" ")]:
             self.call("receipt", key, data=data, error=True, program=reader)
         self.assertEqual(self.store.read_bytes(), snapshot)
@@ -2282,6 +2290,7 @@ fn main(x: Input) -> Commit {
                                "config BLOB, revision INTEGER, state BLOB)")
                     db.execute("CREATE TABLE receipts (id TEXT PRIMARY KEY, request BLOB, response BLOB)")
                     db.execute("INSERT INTO snapshot VALUES(1,?,?,0,?)", (identity, b"{}", b"[]"))
+                self.assertIn("no persistent store ID", self.call("store-id", error=True))
             else:
                 self.prepare_store()
             first = self.request(key, booking, "booked", 1)
@@ -2317,6 +2326,7 @@ fn main(x: Input) -> Commit {
         report = json.loads(self.call(*self.proposal))
         self.assertEqual(self.activate(report["approval"]), 2)
         policy = ("--if-policy", report["target"], report["target_config"])
+        self.check_policy_at_another_store(report["store"], policy)
         self.request("elsewhere", dict(self.first, id="other", room="B"), "booked", 3)
         near = host.encode(dict(self.second, start=20, end=30))
         original = self.call("submit", "near", *policy, data=near)
@@ -2346,6 +2356,30 @@ fn main(x: Input) -> Commit {
         self.assertEqual(self.call("receipt", "late", *current, data=near), accepted)
         self.assertEqual(self.call("receipt", "late", "--if-revision", "4", data=near), accepted)
         self.assertIn("revision", self.call("receipt", "late", *current, "--unguarded", data=near, error=True))
+
+    def check_policy_at_another_store(self, selected, policy):
+        # Same deployment, policy and revision. Only the intended room is busy.
+        original, self.store = self.store, self.folder / "other.sqlite"
+        self.sources = self.old
+        self.prepare_store()
+        self.request("first", dict(self.first, room="B"), "booked", 1)
+        self.sources = self.target
+        self.assertEqual(self.activate(self.preview(*self.proposal)), 2)
+        pin = ("--expect-store", selected)
+        request = ("submit", "queued", *policy, "--if-revision", "2")
+        raw = host.encode(self.second)
+        before = self.store.read_bytes()
+        self.assertIn("store", self.call(*request, *pin, data=raw, error=True))
+        self.assertEqual(self.store.read_bytes(), before)
+        other = self.call(*request, data=raw)
+        self.assertEqual(json.loads(other)["result"], "booked")
+        for args in (request, ("receipt", "queued", *policy)):
+            self.assertIn("store", self.call(*args, *pin, data=raw, error=True))
+        self.store = original
+        answer = self.call(*request, *pin, data=raw)
+        self.assertEqual(json.loads(answer)["result"], "conflict")
+        self.assertEqual(self.call("receipt", "queued", *pin, data=raw), answer)
+        self.assertEqual(self.call(*request, data=raw), answer)
 
     def test_policy_guard_pins_both_digests_before_evaluation(self):
         self.sources = self.target

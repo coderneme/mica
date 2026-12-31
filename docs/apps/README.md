@@ -305,6 +305,25 @@ This returns the original conflict at revision 1. An unknown ID or different byt
 
 Run `python3 tests/apps/e2e.py` for process restarts, deterministic interleavings, receipt replay, refusals and an independent integer accumulator. See the [verification record](report.md).
 
+### Pin the store before queuing a request
+
+Two accounts can share a quota and revision but have different balances. Once you have independently selected the trusted store, record its ID with the queued work. In the booking example above, capture it while the original file is known.
+
+```sh
+reviewed_store=$(python3 "$host" store-id "$store")
+```
+
+At delivery, use the saved value. Reading a replacement ID from the destination at this point could confirm the wrong store. Both commands below return the original conflict at revision 1.
+
+```sh
+printf '%s' "$b" | python3 "$host" submit "$store" r2 "$@" --expect-store "${reviewed_store:?}"
+printf '%s' "$b" | python3 "$host" receipt "$store" r2 --expect-store "${reviewed_store:?}"
+```
+
+- `store-id` reads the store without running Mica. It prints a digest of the path and persistent ID. A legacy file without an ID needs a reviewed transition before you can pin it. Existing history remains readable.
+- `submit`, `receipt`, `upgrade`, `rollback` and `change-receipt` accept `--expect-store` once. A mismatch stops the operation before reading a receipt or changing state. In Python, capture `host.store_id(db, required=True)` on the trusted connection and later use `host.connect(path, expected_store=reviewed_store)`. Use that same connection for the operation.
+- This selects the database for this access. It grants no permissions and adds no condition to the stored receipt. Keep the original request, policy and revision conditions for retries. A new store at the old path has a different ID. A backup can carry the original ID, so restore at a fresh path.
+
 ## Deliver exact totals
 
 A client that reads JSON numbers as binary64 can round a total down to a spending limit. Try this [running total](../../examples/transactions/total/main.mica) with two individually safe amounts.

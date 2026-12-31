@@ -117,12 +117,21 @@ def invoke(entry, mode, data=b"", reuse_field=None, *, suite=None, expand=False)
     return json.loads(proc.stdout)
 
 
-def connect(path, *, readonly=False):
+def connect(path, *, readonly=False, expected_store=None):
+    """Check the selected store on the connection that will actually be used."""
     if path.is_symlink() or not path.is_file():
         raise ValueError("expected an existing local store")
     mode = "ro" if readonly else "rw"
-    return sqlite3.connect(path.absolute().as_uri() + "?mode=" + mode, uri=True,
-                           isolation_level=None, timeout=1)
+    db = sqlite3.connect(path.absolute().as_uri() + "?mode=" + mode, uri=True,
+                         isolation_level=None, timeout=1)
+    if expected_store is not None:
+        try:
+            if type(expected_store) is not str or store_id(db, required=True) != expected_store:
+                raise ValueError("store does not match the selected ID")
+        except BaseException:
+            db.close()
+            raise
+    return db
 
 
 def input_bytes(value, name, limit):
@@ -284,8 +293,10 @@ def store_id(db, *, required=False):
     if not path:
         raise ValueError("expected a file-backed store")
     encoded = os.fsencode(path)
-    if not required and not db.execute(
+    if not db.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='mica_store'").fetchone():
+        if required:
+            raise ValueError("no persistent store ID yet, review a legacy transition first")
         # A preview must stay read-only even on a store without an ID.
         # Bind its first transition to this local file, never just the path.
         info = os.stat(path)
@@ -639,6 +650,11 @@ def main():
     changes = sub.add_parser("change-receipt", help="read a committed upgrade or rollback by approval")
     changes.add_argument("store", type=Path)
     changes.add_argument("approval")
+    identify = sub.add_parser("store-id", help="print the ID of a trusted local store")
+    identify.add_argument("store", type=Path)
+    for command in ("submit", "receipt", "upgrade", "rollback", "change-receipt"):
+        sub.choices[command].add_argument("--expect-store", action=Once, metavar="ID",
+                                          help="only use the store previously selected with store-id")
     for command in ("submit", "receipt"):
         sub.choices[command].add_argument("--if-policy", nargs=2, action=Once,
                                           metavar=("DEPLOYMENT", "CONFIG"),
@@ -653,12 +669,20 @@ def main():
         sub.choices[command].add_argument("--context", action="store_true",
                                           help="supply the contract digest and separate review from replies")
     args = parser.parse_args()
+
+    def selected_store(*, readonly=False):
+        return closing(connect(args.store, readonly=readonly, expected_store=args.expect_store))
+
     if args.action in ("submit", "receipt"):
         if args.if_revision and len(args.if_revision) != 1:
             raise ValueError("expected only one revision condition")
         revision = args.if_revision[0] if args.if_revision else None
-    if args.action == "change-receipt":
+    if args.action == "store-id":
         with closing(connect(args.store, readonly=True)) as db:
+            print(store_id(db, required=True))
+        return
+    if args.action == "change-receipt":
+        with selected_store(readonly=True) as db:
             saved = change_receipt(db, args.approval)
         if saved is None:
             raise ValueError("no committed change receipt for this approval")
@@ -667,7 +691,7 @@ def main():
     if args.action == "receipt":
         raw = sys.stdin.buffer.read(INPUT_LIMIT + 1)
         validate(args.request_id, raw)
-        with closing(connect(args.store, readonly=True)) as db:
+        with selected_store(readonly=True) as db:
             saved = receipt(db, args.request_id, raw, if_revision=revision if args.if_revision else _ANY,
                             if_policy=args.if_policy, quote_wide_ints=args.quote_wide_ints)
         if saved is None:
@@ -707,12 +731,12 @@ def main():
                 if args.set_config is not None:
                     field, value = args.set_config
                     options["set_config"] = (field, value.encode())
-            with closing(connect(args.store, readonly=args.approve is None)) as db:
+            with selected_store(readonly=args.approve is None) as db:
                 report = change(db, app, args.approve, **options)
             sys.stdout.buffer.write(change_response(report))
         else:
             raw = sys.stdin.buffer.read(INPUT_LIMIT + 1)
-            with closing(connect(args.store)) as db:
+            with selected_store() as db:
                 response = submit(db, app, args.request_id, raw, if_revision=revision,
                                   if_policy=args.if_policy, quote_wide_ints=args.quote_wide_ints)
             sys.stdout.buffer.write(response)

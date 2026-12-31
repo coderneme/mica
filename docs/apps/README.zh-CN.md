@@ -305,6 +305,25 @@ printf '%s' "$b" | python3 "$host" receipt "$store" r2
 
 运行 `python3 tests/apps/e2e.py` 覆盖进程重启、确定性交错、回执重放、拒交和另一款整数累计程序。详见[验证记录](report.md)。
 
+### 排队前核对目标库
+
+两个账户的上限和版本号可以相同，余额却不同。独立确认可信库后，把库标识和排队请求一起保存。接上面的预约示例，在确认原库时读取标识。
+
+```sh
+reviewed_store=$(python3 "$host" store-id "$store")
+```
+
+交付时沿用留存的值。如果临时从目的地重取标识，可能恰好认可了错误的库。下列两条命令都返回第 1 版的原冲突答复。
+
+```sh
+printf '%s' "$b" | python3 "$host" submit "$store" r2 "$@" --expect-store "${reviewed_store:?}"
+printf '%s' "$b" | python3 "$host" receipt "$store" r2 --expect-store "${reviewed_store:?}"
+```
+
+- `store-id` 只读打开数据库，输出路径与持久标识的摘要，无需运行 Mica。没有持久标识的旧库在首次核准升级或回退后才能使用这一选项。已有历史仍可查。
+- `submit`、`receipt`、`upgrade`、`rollback` 和 `change-receipt` 都可以指定一次 `--expect-store`。不匹配时，操作会在查询回执或改变状态前停止。在 Python 中，先从可信连接取 `host.store_id(db, required=True)`，之后用 `host.connect(path, expected_store=reviewed_store)` 打开，并在同一连接上完成操作。
+- 这个选项只核对本次使用的库，不授予权限，不给已保存的回执增加条件。重试时仍需保留原请求和当时的规则、版本条件。原路径新建的库标识不同。备份可能带回相同标识，恢复时请用新路径。
+
 ## 精确交付累计金额
 
 当客户端用双精度浮点数读取 JSON 数字时，超支金额可能被舍入到限额以内。用两笔各自可以精确读取的金额试一下[累计求和](../../examples/transactions/total/main.mica)。
