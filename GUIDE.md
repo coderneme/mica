@@ -908,6 +908,8 @@ Keep the quantity being compared out of the identity. If you pair by both `.path
 
 Mica rejects a required difference if pairing and shared equalities force the measure to stay the same. This includes conditional counts and shares when both sides must give the same test result. A valid comparison may still return an empty list on unchanged input.
 
+Check indirect equalities as well. Pairing by object and rate and requiring `jsonl.equals(.units,.rate)` fixes the units for each pair. So does `jsonl.require_range(.units,.rate,.rate)`. If both endpoints bind to the same integer, Mica checks the resulting restriction again before reading input. A one-sided limit alone still allows change. When pairing before filtering, a row filter can remove just one side. Only use equalities that hold on both sides to infer a fixed value.
+
 ### Pair inputs before filtering
 
 If a test took 120 ms yesterday and 90 ms today, it drops out of a list of tests taking at least 100 ms. Check for the new observation before treating the empty list as a recovery.

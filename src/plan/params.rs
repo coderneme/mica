@@ -491,6 +491,12 @@ impl Parameters {
             if cols.bounds().has_shares() {
                 cols.check_share_bounds(None)?;
             }
+            // A bound interval may now fix a field on both sides of a pair.
+            if !cols.filters.pair_identity().is_empty()
+                && !cols.filters.required_ranges().is_empty()
+            {
+                cols.check_pair_identity()?;
+            }
             cols.check_score_bounds(None)?;
             if !cols.per_group.is_empty() {
                 cols.check_prior()?;

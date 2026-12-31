@@ -747,12 +747,8 @@ impl Columns {
             "jsonl.require_pairs cannot include the period field .{name}"
         );
         let unique = self.filters.identity();
-        let (group, _) = self.aggregate.fields();
         ensure!(
-            unique.is_empty()
-                || unique
-                    .iter()
-                    .any(|c| !identity.contains(c) && group.kind(&c.field).is_none()),
+            unique.is_empty() || unique.iter().any(|c| !self.fixed_in_pair(&c.field, name)),
             "jsonl.require_unique would reject every pair, include .{name} in the unique identity"
         );
         for rule in &self.per_group {
@@ -765,6 +761,67 @@ impl Columns {
             }
         }
         Ok(())
+    }
+
+    // Follow exact equalities in either direction. Only matched pairs
+    // share row predicates. Input ranges hold even before filtering.
+    fn fixed_in_pair(&self, name: &str, period: &str) -> bool {
+        let ids = self.filters.pair_identity();
+        let (group, _) = self.aggregate.fields();
+        let row = &self.filters.row;
+        let matched = !self.filters.pair_before_filter();
+        let ranges = self.filters.required_ranges();
+        let fixed = |field: &str| {
+            group.kind(field).is_some()
+                || ids.iter().any(|c| c.field.as_ref() == field)
+                || (matched
+                    && (coverage::value(&row.equals, field).is_some()
+                        || coverage::value(&row.equals_int, field).is_some()))
+        };
+        // The current and prior predicates select different period values.
+        if name == period {
+            return false;
+        }
+        if ranges.is_empty() && (!matched || row.compare_int.is_empty()) {
+            return fixed(name);
+        }
+        let mut seen = vec![name];
+        let mut i = 0;
+        while let Some(&field) = seen.get(i) {
+            if fixed(field) {
+                return true;
+            }
+            i += 1;
+            let mut tie = |left, right| {
+                let other = if field == left {
+                    right
+                } else if field == right {
+                    left
+                } else {
+                    return;
+                };
+                if other != period && !seen.contains(&other) {
+                    seen.push(other);
+                }
+            };
+            if matched {
+                for test in &row.compare_int {
+                    if test.op == ColumnOp::Equals {
+                        tie(test.field.as_str(), test.other.as_str());
+                    }
+                }
+            }
+            for range in ranges {
+                if range.bounds.min == range.bounds.max {
+                    match &range.bounds.min {
+                        InputBound::Integer(_) if range.field == field => return true,
+                        InputBound::Field { field: other } => tie(&range.field, other),
+                        _ => (),
+                    }
+                }
+            }
+        }
+        false
     }
 
     // A pair has the same identity and full group key on both sides.
@@ -803,14 +860,7 @@ impl Columns {
             return false;
         }
 
-        // A shared equality fixes a matched value even when its operand
-        // is a parameter. The period is the one equality that changes.
-        let fixed = |name: &str| {
-            name != period
-                && (paired(name)
-                    || coverage::value(&row.equals, name).is_some()
-                    || coverage::value(&row.equals_int, name).is_some())
-        };
+        let fixed = |name: &str| self.fixed_in_pair(name, period);
         let same_hit = |test: &CountIf| {
             fixed(test.field())
                 && match test {

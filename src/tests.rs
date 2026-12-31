@@ -4028,6 +4028,46 @@ jsonl.group_by(.k,.v,changes(.count,same_metric(.p == 1)),1,count_if(.fee > .cap
         let err = Template::compile(&impossible).err().unwrap();
         assert!(err.to_string().contains("cannot differ"), "{err}");
     }
+    // A row equality can carry a fixed price through several columns.
+    let by_rate = rule.replace(".id:int", ".id:int,.rate:int");
+    for condition in [
+        "jsonl.equals(.v,.rate)",
+        "jsonl.equals(.rate,.v)",
+        "jsonl.equals(.v,.bill)\njsonl.equals(.bill,.rate)",
+        "jsonl.require_range(.v,.rate,.rate)",
+        "jsonl.require_range(.bill,.v,.v)\njsonl.equals(.bill,.rate)",
+        "jsonl.require_range(.v,7,7)",
+    ] {
+        let tied = by_rate.replace("jsonl.equals(.p", &format!("{condition}\njsonl.equals(.p"));
+        let err = Template::compile(&tied).err().unwrap();
+        assert!(err.to_string().contains(".sum cannot differ"), "{err}");
+        Template::compile(&tied.replace("above(.sum", "at_least(.sum"))?;
+    }
+    let range = Template::compile(&format!("jsonl.require_range(.v,7,$cap)\n{rule}"))?;
+    let amounts = br#"{"id":1,"k":"a","p":1,"v":7}
+{"id":1,"k":"a","p":2,"v":8}"#;
+    for cap in [8, 7, 9] {
+        let args = format!("cap={cap}");
+        let result = range.bind(&["old=1", &args]);
+        if cap == 7 {
+            let err = result.err().unwrap();
+            assert!(err.to_string().contains(".sum cannot differ"));
+        } else {
+            assert_eq!(result?.counts(amounts.as_slice())?.groups, 1);
+        }
+    }
+    // The period changes. A one-sided bound also allows a genuine increase.
+    for condition in ["jsonl.equals(.v,.p)", "jsonl.at_least(.v,.id)"] {
+        let query = rule.replace("jsonl.equals(.p", &format!("{condition}\njsonl.equals(.p"));
+        Template::compile(&query)?.bind(&["old=1"])?;
+    }
+    let tenant = format!("jsonl.require_unique(.org:text,.id:int)\n{rule}").replace(
+        "jsonl.equals(.p",
+        "jsonl.equals(.org,\"a\")\njsonl.equals(.p",
+    );
+    let err = Template::compile(&tenant).err().unwrap();
+    assert!(err.to_string().contains("reject every pair"));
+    Template::compile(&tenant.replace("pairs(.id:int)", "pairs(.id:int,\"before_filter\")"))?;
     // A test on the period itself can distinguish the two rows.
     Program::compile(&hits.replace(".fee > .cap", ".p == 2"))?;
     for bad in [

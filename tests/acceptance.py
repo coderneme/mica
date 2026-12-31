@@ -2531,11 +2531,17 @@ jsonl.group_by(.tool,.units,changes(.sum, same_metric(.period == $base)),2)"""
         old = m.tool("check", script=script.replace("changes(.sum", "changes(.mean"), args=args, pin=True,
                      requests=jobs)
         # Pairing by the amount itself rules out any reported change.
-        fixed = script.replace(".seq:int", ".seq:int,.units:int")
-        error = self.cli("check", "--pin", "-e", fixed, "--arg", args[0], code=1)
-        self.assertIn(".sum cannot differ", error["error"])
-        with self.assertRaisesRegex(ValueError, r"\.sum cannot differ"):
-            m.tool("check", script=fixed, args=args, pin=True, requests=jobs)
+        for fixed, bindings in [
+            (script.replace(".seq:int", ".seq:int,.units:int"), args),
+            (script.replace(".seq:int", ".seq:int,.rate:int")
+                   .replace("jsonl.equals", "jsonl.equals(.units,.rate)\njsonl.equals"), args),
+            ("jsonl.require_range(.units,2,$cap)\n"+script, [*args, "cap=2"]),
+        ]:
+            error = self.cli("check", "--pin", "-e", fixed,
+                             *(v for arg in bindings for v in ["--arg", arg]), code=1)
+            self.assertIn(".sum cannot differ", error["error"])
+            with self.assertRaisesRegex(ValueError, r"\.sum cannot differ"):
+                m.tool("check", script=fixed, args=bindings, pin=True, requests=jobs)
         pin = m.tool("check", script=script, args=args, pin=True, requests=jobs)
         self.assertEqual(pin["plan"]["rank_by"], {"changes": "sum"})
         self.assertEqual(pin["plan"]["per_group"], [dict(bound=dict(different="period"),
