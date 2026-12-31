@@ -861,11 +861,60 @@ set -- examples/transactions/main.mica examples/apps/booking/rules.mica examples
 python3 "$host" rollback "$store" "$@" --migrate-state "$new_state" "$old_state"
 ```
 
-After reviewing the rollback preview, set `restore_approval` to its `approval`. Revision 7 restores the exact state, program and configuration of revision 5. The candidate must be able to read the old state. Digests and a second pass still require independent review of the conversion.
+After reviewing the rollback preview, set `restore_approval` to its `approval`. Revision 7 restores the exact state, program and configuration of revision 5. In this example the candidate reads the old state directly. Digests and a second pass still require independent review of the conversion.
 
 ```sh
 python3 "$host" rollback "$store" "$@" --migrate-state "$new_state" "$old_state" --approve "$restore_approval"
 ```
+
+## Number existing bookings
+
+The checked booking example stores a list of operations. The [ticket application](../../examples/transactions/tickets/checked/main.mica) needs a calendar instead. For this first numbering only, the [converter](../../examples/transactions/tickets/number/main.mica) issues tickets in saved order. It never recovers missing history. Keep the original files, executable and an independent backup. Start in a fresh shell with the two synthetic bookings below.
+
+```sh
+host=examples/transactions/host.py
+d=examples/transactions
+t=$d/tickets
+rules=examples/apps/booking/rules.mica
+store=$(mktemp -d)/number.sqlite
+set -- "$d/checked/main.mica" "$rules" examples/apps/booking/state.mica
+python3 "$host" init "$store" "$@" --config '{"gap":5}'
+printf '%s' '{"op":"book","id":"A","room":"A","start":30,"end":60}' | python3 "$host" submit "$store" a "$@"
+printf '%s' '{"op":"book","id":"B","room":"A","start":70,"end":120}' | python3 "$host" submit "$store" b "$@"
+python3 "$host" check "$t/number/main.mica" "$t/calendar.mica" "$rules"
+python3 "$host" check "$t/checked/main.mica" "$t/calendar.mica" "$rules" --context
+```
+
+Review both programs and the original store. For these exact inputs the independent target is a list with one calendar, `issued` equal to 2 and `live` containing A with ticket 1 and B with ticket 2. Keep both bookings unchanged. The digests below use UTF-8 JSON with sorted keys, no extra spaces and no trailing newline. Never take the expected result from the converter. For a live change, independently verify every assignment. A total alone cannot establish which job owns each unit.
+
+```sh
+old_state=cefc03596bf24f3352b6f3b0c59d119622b7fd97ea84d21d79c68efd1bf4dfb9
+new_state=ffbac62bf019b87292538935db39169f8dec3f69492eca0537462b1cfb654dde
+set -- "$t/checked/main.mica" "$t/calendar.mica" "$rules" --context \
+  --config '{"gap":5,"recovery_id":"numbered-1"}' --check '{"action":{"op":"verify","id":"all"}}' \
+  --migrate-state "$old_state" "$new_state" --convert-with "$t/number/main.mica" "$t/calendar.mica" "$rules"
+python3 "$host" upgrade "$store" "$@"
+```
+
+Check `converter` and `target` against the two reviewed deployment digests in order. Review the store, configuration, both state digests and the check. Use a fresh recovery ID so old actions cannot authorize new tickets. If everything matches, set `number_approval` to this preview's `approval`.
+
+```sh
+python3 "$host" upgrade "$store" "$@" --approve "${number_approval:?}"
+printf '%s' '{"action":{"op":"get","id":"B"}}' | python3 "$host" observe "$store" \
+  "$t/checked/main.mica" "$t/calendar.mica" "$rules" --context
+set -- "$d/checked/main.mica" "$rules" examples/apps/booking/state.mica --migrate-state "$new_state" "$old_state"
+python3 "$host" rollback "$store" "$@"
+```
+
+The observation at revision 3 should show ticket 2. It writes no receipt. Review the rollback to the previous application, then set `undo_numbering` to its separate approval.
+
+```sh
+python3 "$host" rollback "$store" "$@" --approve "${undo_numbering:?}"
+```
+
+Revision 4 restores the original list. Rollback uses the saved bytes and reversed digests. It cannot cross a new request receipt. Previous receipts still describe their original requests.
+
+Only `upgrade` accepts `--convert-with`. List the converter's own `main.mica` and every imported file. In Python pass these paths as `convert_with` to `host.change`. Both migration digests are mandatory. Preview and application each run the converter on the original state alone, check its output list against the independent target digest, then require the target application to verify that list unchanged. Each invocation has its own existing application limits. The approval binds the converter deployment. A different converter, a changed snapshot or a new receipt requires a new review. If the bytes do not change, use an ordinary upgrade without migration.
 
 ## Use an existing Python process
 
@@ -907,4 +956,4 @@ Pass the original JSON as `bytes` or `bytearray`. The host snapshots mutable inp
 
 To run the full end-to-end suite with up to three independent workers, use `python3 tests/apps/e2e.py --parallel`. Each worker reports its group in turn. Any failed group fails the command. Leave off the flag for a serial run or to select individual tests.
 
-Open questions include schema conversion, receipt retention, local services, capability-scoped versioned packages, ten blind multi-module changes and autonomous language selection.
+Open questions include longer migration histories, receipt retention, local services, capability-scoped versioned packages, ten blind multi-module changes and autonomous language selection.

@@ -1,0 +1,14 @@
+needs stdin;
+import rules;
+import calendar;
+
+fn main(active: [Op]) -> [Calendar] {
+    let live: [Slot] = [];
+    let issued: int = 0;
+    for entry in active {
+        issued = issued + 1;
+        live = append(live, Slot { ticket: issued, booking: entry });
+    }
+    if issued == 0 { return []; }
+    return [Calendar { issued: issued, live: live }];
+}

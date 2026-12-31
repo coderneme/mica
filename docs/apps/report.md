@@ -16,6 +16,16 @@ The application work started at `f57a14c` and was integrated with `34c08ad`. Its
 
 The integrated CLI replayed both policies on one build. Each implementation passed 14 baseline and 23 final cases. Replay checks the source manifest, application files, test names, case IDs, failure codes and binary stability within the run. Different machines can produce different binary digests. Historical timings below describe the development branch.
 
+## 给旧状态换结构 / Convert a stored layout
+
+两份旧状态在直接升级时均因 `E_INPUT` 被拒绝。普通预约没有日历编号，已使用额度则是整数。增加可选的独立 Mica 转换后，[预约示例](README.zh-CN.md#给已有预约编号)按原顺序编号，可在新请求提交前恢复原列表。五组可控顺序的 22 项核对包括转换后、提交前的另一笔预约、只增加查询回执和另一份核准先行提交。三次过期提交均未覆盖先提交的决定。
+
+Both direct upgrades failed with `E_INPUT`. Stored bookings lacked a calendar and the quota used a bare integer. An optional, separately selected Mica converter [numbers bookings](README.md#number-existing-bookings) in saved order. The old list can be restored before a new request commits. Five controlled sequences covered 22 checks. A competing booking, a lookup receipt and a winning upgrade each invalidated a pending commit.
+
+另在临时副本中把额度整数改为带字段的余额，核对 27 项，包括 0、6、9007199254740993 和有符号 64 位上限的原值与回退。把两个作业的 4 和 2 对调后，目标程序仍接受总额 6，独立目标摘要阻止了错误归属。没有独立明细时不应尝试分配。
+
+A separate temporary application converted an integer to a named balance. Its 27 checks included exact round trips for 0, 6, 9007199254740993 and the signed 64-bit maximum. Swapping amounts 4 and 2 between jobs still passed the target's quota check. The independently reviewed state digest rejected that assignment. A trusted breakdown is essential.
+
 ## 限制局部上下文的范围 / Keep context within a definition
 
 分配账本的 `usage` 展开正文原先包含下一函数的说明，查询输出从 1714 字节增到 1804 字节。在预约示例副本里为下一条记录加注释，`CheckedPolicy` 的查询输出也从 736 字节增到 792 字节。按各自没有这段注释时的输出大小设置上限，`context` 和 `impact` 四次都失败。用[更新后的工具链](results/current-freeze.json)重查，四次均返回与无相邻注释时相同的字节。另核对八组源码中的 24 个定义，包含中文、字符串、行末、文件末尾和两种换行。输入源码仍按全文计量，运行结果和测试报告未变。未测模型用量。

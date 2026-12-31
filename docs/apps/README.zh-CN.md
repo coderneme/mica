@@ -861,11 +861,60 @@ set -- examples/transactions/main.mica examples/apps/booking/rules.mica examples
 python3 "$host" rollback "$store" "$@" --migrate-state "$new_state" "$old_state"
 ```
 
-确认回退预览后，将它的 `approval` 填入 `restore_approval`。第 7 版恢复第 5 版的状态原件、程序和配置。迁移只适用于候选应用能读入的旧状态。摘要和二次检查不能替代对转换规则的独立审核。
+确认回退预览后，将它的 `approval` 填入 `restore_approval`。第 7 版恢复第 5 版的状态原件、程序和配置。本例由候选应用直接读入旧状态。摘要和二次检查不能替代对转换规则的独立审核。
 
 ```sh
 python3 "$host" rollback "$store" "$@" --migrate-state "$new_state" "$old_state" --approve "$restore_approval"
 ```
+
+## 给已有预约编号
+
+带核验的普通预约保存操作列表，[带编号的应用](../../examples/transactions/tickets/checked/main.mica)需要日历。仅在首次编号时，用[转换程序](../../examples/transactions/tickets/number/main.mica)按保存顺序发号。它无法找回缺失的历史。独立保留原文件、可执行程序和备份。在新的终端中使用下面两笔合成预约。
+
+```sh
+host=examples/transactions/host.py
+d=examples/transactions
+t=$d/tickets
+rules=examples/apps/booking/rules.mica
+store=$(mktemp -d)/number.sqlite
+set -- "$d/checked/main.mica" "$rules" examples/apps/booking/state.mica
+python3 "$host" init "$store" "$@" --config '{"gap":5}'
+printf '%s' '{"op":"book","id":"A","room":"A","start":30,"end":60}' | python3 "$host" submit "$store" a "$@"
+printf '%s' '{"op":"book","id":"B","room":"A","start":70,"end":120}' | python3 "$host" submit "$store" b "$@"
+python3 "$host" check "$t/number/main.mica" "$t/calendar.mica" "$rules"
+python3 "$host" check "$t/checked/main.mica" "$t/calendar.mica" "$rules" --context
+```
+
+独立核对两个程序和原库。此处的预期目标为只含一个日历的列表，`issued` 为 2，`live` 依次保存原预约 A、B 和各自的编号 1、2，预约内容不变。下列摘要按键排序的 UTF-8 JSON 计算，不含额外空格和末尾换行。不要用转换程序的答复作为预期。实际变更中每一笔归属都须有独立依据，仅有总额无法确定各作业的份额。
+
+```sh
+old_state=cefc03596bf24f3352b6f3b0c59d119622b7fd97ea84d21d79c68efd1bf4dfb9
+new_state=ffbac62bf019b87292538935db39169f8dec3f69492eca0537462b1cfb654dde
+set -- "$t/checked/main.mica" "$t/calendar.mica" "$rules" --context \
+  --config '{"gap":5,"recovery_id":"numbered-1"}' --check '{"action":{"op":"verify","id":"all"}}' \
+  --migrate-state "$old_state" "$new_state" --convert-with "$t/number/main.mica" "$t/calendar.mica" "$rules"
+python3 "$host" upgrade "$store" "$@"
+```
+
+依次核对 `converter` 和 `target` 与前面两份已审阅的部署摘要。核对目标库、配置、新旧状态摘要和检查请求。使用全新的恢复标识，避免旧操作沿用新编号。核准后，将这次预览的 `approval` 赋给 `number_approval`。
+
+```sh
+python3 "$host" upgrade "$store" "$@" --approve "${number_approval:?}"
+printf '%s' '{"action":{"op":"get","id":"B"}}' | python3 "$host" observe "$store" \
+  "$t/checked/main.mica" "$t/calendar.mica" "$rules" --context
+set -- "$d/checked/main.mica" "$rules" examples/apps/booking/state.mica --migrate-state "$new_state" "$old_state"
+python3 "$host" rollback "$store" "$@"
+```
+
+第 3 版观察结果应为编号 2。观察不写回执。核对回退到原程序的预览后，把单独的回退核准值赋给 `undo_numbering`。
+
+```sh
+python3 "$host" rollback "$store" "$@" --approve "${undo_numbering:?}"
+```
+
+第 4 版恢复原列表。回退使用原状态字节和反向摘要。新请求一旦写入回执就不能再回退。原有回执仍对应原请求。
+
+只有 `upgrade` 接受 `--convert-with`，须列出转换程序自己的 `main.mica` 和全部导入文件。Python 把路径列表作为 `convert_with` 传给 `host.change`。新旧状态摘要都必填。预览和应用变更时，转换程序各执行一次，只接收原状态。宿主按独立的目标摘要核对输出列表，目标程序还须核验并原样返回该列表。每次调用都受原有应用限额约束。核准包括转换程序的部署摘要。转换程序、快照或最后一条回执发生变化时要重新审阅。状态字节不变时使用普通升级，无需迁移。
 
 ## 在现有 Python 进程中连续提交
 
@@ -907,4 +956,4 @@ PY
 
 需要缩短全量端到端检查的等待时，可用 `python3 tests/apps/e2e.py --parallel`。最多三个独立进程分组执行，按组依次输出报告。任意一组失败，整个命令就失败。串行运行或指定个别测试时省略该选项。
 
-后续需要评估数据结构转换、回执保留、本地服务、显式授权的包接口、跨模块十次盲改以及不指定语言时的自主选择率。
+后续需要评估多次迁移的历史、回执保留、本地服务、显式授权的包接口、跨模块十次盲改以及不指定语言时的自主选择率。

@@ -2329,6 +2329,59 @@ fn main(i: Input) -> Result {
         self.assertEqual(json.loads(self.call("change-receipt", preview["approval"])), applied)
         self.assertEqual(self.call("submit", "first", data=raw), reply)
         self.request("next", dict(self.second, start=15, end=30), "booked", 4)
+        self.check_ticket_conversion(reply)
+
+    def check_ticket_conversion(self, first_reply):
+        # The restored list now contains two adjacent bookings and no ticket numbers.
+        old = self.saved()
+        expected = [{"issued": 2, "live": [
+            {"ticket": 1, "booking": self.first},
+            {"ticket": 2, "booking": dict(self.second, start=15, end=30)},
+        ]}]
+
+        def fingerprint(state):
+            return sha256(json.dumps(state, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+        source, target = fingerprint(old[1]), fingerprint(expected)
+        tickets = self.old[0].parent / "tickets"
+        shared = [tickets / "calendar.mica", self.old[1]]
+        self.sources = [tickets / "checked/main.mica", *shared]
+        program = self.folder / "main.mica"
+        shutil.copyfile(tickets / "number/main.mica", program)
+        converter = ("--convert-with", program, *shared)
+        review = ("--context", "--check", '{"action":{"op":"verify","id":"all"}}')
+        limits = ("--config", '{"gap":0,"recovery_id":"first-numbering"}')
+        pins = ("--migrate-state", source, target)
+        change = ("upgrade", *converter, *review, *limits, *pins)
+        before = self.store.read_bytes()
+        self.assertIn("E_INPUT", self.call("upgrade", *review, *limits, *pins, error=True))
+        self.assertIn("migration", self.call("upgrade", *converter, *review, *limits, error=True))
+        self.assertIn("migration", self.call(*change[:-1], "unreviewed", error=True))
+        self.assertIn("only once", self.call("upgrade", *converter, *converter, *review, *limits, *pins,
+                                             error=True))
+        self.assertIn("target", self.call(*change[:-1], "0" * 64, error=True))
+        self.assertIn("conflict", self.call("upgrade", *converter, *review, "--config", '{"gap":1}',
+                                            *pins, error=True))
+        preview = json.loads(self.call(*change))
+        with host.application([program, *shared]) as (_, identity):
+            self.assertEqual(preview["converter"], sha256(identity).hexdigest())
+        self.assertEqual(preview["target_state"], target)
+        original = program.read_bytes()
+        program.write_bytes(original.replace(b"issued = issued + 1", b"issued = issued + 2"))
+        self.assertIn("target", self.call(*change, "--approve", preview["approval"], error=True))
+        program.write_bytes(original + b"\n// another build\n")
+        self.assertIn("approval", self.call(*change, "--approve", preview["approval"], error=True))
+        program.write_bytes(original)
+        self.assertEqual(self.store.read_bytes(), before)
+        applied = self.call(*change, "--approve", preview["approval"])
+        self.assertEqual(json.loads(applied), dict(preview, applied=True))
+        self.assertEqual(self.saved(), (old[0] + 1, expected, old[2]))
+        self.assertEqual(self.call("receipt", "first", "--match-retry", data=host.encode(self.first)), first_reply)
+        self.sources = self.old
+        back = ("rollback", "--migrate-state", target, source)
+        self.call(*back, "--approve", self.preview(*back))
+        self.assertEqual(self.saved(), (old[0] + 2, *old[1:]))
+        self.assertEqual(self.call("change-receipt", preview["approval"]), applied)
 
     def test_migration_cannot_cross_a_new_receipt(self):
         self.request("first", self.first, "booked", 1)

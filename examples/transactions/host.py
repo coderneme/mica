@@ -529,7 +529,8 @@ def _test_upgrade(entry, suite):
             raise
 
 
-def change(db, app, approval, *, check=None, config=None, state_change=None, set_config=None, suite=None):
+def change(db, app, approval, *, check=None, config=None, state_change=None, set_config=None, suite=None,
+           convert_with=None):
     """Preserve state unless the host independently pins both sides of a migration."""
     if suite is not None:
         if check is None:
@@ -548,6 +549,11 @@ def change(db, app, approval, *, check=None, config=None, state_change=None, set
         raw = json_input(raw, "field value", 65536).strip(b" \n\t\r")
     if state_change is not None:
         state_change = tuple(state_change)
+    if convert_with is not None and (
+        check is None or state_change is None or len(state_change) != 2
+        or not all(isinstance(v, str) and re.fullmatch(r"[0-9a-f]{64}", v) for v in state_change)
+    ):
+        raise ValueError("a converter requires an upgrade with both migration digests")
     if check is not None:
         check = json_input(check, "check", INPUT_LIMIT)
         if config is not None:
@@ -571,14 +577,23 @@ def change(db, app, approval, *, check=None, config=None, state_change=None, set
             config = json_input(policy, "configuration", 65536)
         if (active, policy) == (target, config):
             raise ValueError("deployment and configuration already active")
-        try:
-            # No active contract is issued during a read-only preview.
-            contract = "" if uses_context(target) else None
-            next_state, result = evaluate(entry, state, config, check, contract, True)
-        except ValueError as error:
-            raise ReviewError(error, rev, state) from error
-        if result != "compatible":
-            raise ValueError("review must return compatible")
+        # No active contract is issued during a read-only preview.
+        contract = "" if uses_context(target) else None
+        if convert_with is None:
+            try:
+                next_state, result = evaluate(entry, state, config, check, contract, True)
+            except ValueError as error:
+                raise ReviewError(error, rev, state) from error
+            if result != "compatible":
+                raise ValueError("review must return compatible")
+        else:
+            # A separate Mica program can read a layout the target no longer accepts.
+            # Give it only the pinned state, never the receipts or a live contract.
+            with application(convert_with) as (program, converter):
+                converted = invoke(program, "run", state)
+            if not isinstance(converted, list):
+                raise ValueError("migration must produce a state list")
+            next_state = encode(converted)
         check_state(state, next_state, state_change)
         if state_change is not None:
             # A successful conversion does not prove the new application can read its own state.
@@ -603,6 +618,8 @@ def change(db, app, approval, *, check=None, config=None, state_change=None, set
                 report["removed_config_fields"] = sorted(removed)
     if state_change is not None:
         report["target_state"] = digest(next_state)
+    if convert_with is not None:
+        report["converter"] = digest(converter)
     expected = digest(encode(report))
     report.update(approval=expected, applied=approval is not None)
     if approval is None:
@@ -672,6 +689,8 @@ def main():
         if action == "upgrade":
             cmd.add_argument("--suite", type=Path, action=Once, metavar="FILE",
                              help="require an independent Mica test suite for this upgrade")
+            cmd.add_argument("--convert-with", type=Path, nargs="+", action=Once, metavar="FILE",
+                             help="Mica entry and modules converting the pinned source state to the pinned target")
             cmd.add_argument("--config", action=Once, help="replace the entire configuration")
             cmd.add_argument("--set-config", nargs=2, action=Once, metavar=("FIELD", "JSON"),
                              help="set one top-level field and keep the other settings")
@@ -766,6 +785,7 @@ def main():
             options = {"state_change": args.migrate_state}
             if args.action == "upgrade":
                 options["check"] = args.check.encode()
+                options["convert_with"] = args.convert_with
                 if args.suite is not None:
                     options["suite"] = read_file(args.suite, SOURCE_LIMIT)
                 if args.config is not None:
