@@ -26,7 +26,7 @@ jsonl.sum_by(.extension, .bytes, 3)
 
 用 `app context` 读取签名和关联测试，用 `app test` 运行完整测试。测试返回假时，可从诊断的 `condition` 定位条件。可用 `--suite FILE` 在[升级前验证新请求](docs/apps/README.zh-CN.md#升级前验证新请求)。报错时先核对 `review`，避免把测试冲突当成库中冲突。
 
-本地宿主会在建库前核对所选事务模式。两个库可能有相同的规则和版本号，请在[排队前核对目标库](docs/apps/README.zh-CN.md#排队前核对目标库)。升级或回退时请核准实际使用的库，即使在原路径新建也要重新核准。可以[核对规则](docs/apps/README.zh-CN.md#按已审阅的规则提交)、[按全库版本提交](docs/apps/README.zh-CN.md#只修改刚刚查看的版本)，也可以[只取消核对过的那笔预约](docs/apps/README.zh-CN.md#只取消核对过的那笔预约)。[更换规则后重新核对预约](docs/apps/README.zh-CN.md#更换规则后重新核对预约)，[恢复备份时核对缺失的回执](docs/apps/README.zh-CN.md#备份里查不到回执时)。[显式迁移已有预约并核对回退](docs/apps/README.zh-CN.md#给旧预约补上人数)。[重试时保留额度拒绝](docs/apps/README.zh-CN.md#重试时保留额度拒绝)，也可以[按笔归还额度](docs/apps/README.zh-CN.md#按笔归还额度)。[恢复额度账本](docs/apps/README.zh-CN.md#恢复额度账本)后，先核对历史再开放写入。[变更记录和离线复核](docs/apps/report.md)。
+本地宿主会在建库前核对所选事务模式。两个库可能有相同的规则和版本号，请在[排队前核对目标库](docs/apps/README.zh-CN.md#排队前核对目标库)。升级或回退时请核准实际使用的库，即使在原路径新建也要重新核准。可以[核对规则](docs/apps/README.zh-CN.md#按已审阅的规则提交)、[按全库版本提交](docs/apps/README.zh-CN.md#只修改刚刚查看的版本)，也可以[只取消核对过的那笔预约](docs/apps/README.zh-CN.md#只取消核对过的那笔预约)。[更换规则后重新核对预约](docs/apps/README.zh-CN.md#更换规则后重新核对预约)，[恢复备份时核对缺失的回执](docs/apps/README.zh-CN.md#备份里查不到回执时)。[显式迁移已有预约并核对回退](docs/apps/README.zh-CN.md#给旧预约补上人数)。[重试时保留额度拒绝](docs/apps/README.zh-CN.md#重试时保留额度拒绝)，也可以[按笔归还额度](docs/apps/README.zh-CN.md#按笔归还额度)。[恢复额度账本](docs/apps/README.zh-CN.md#恢复额度账本)后，先核对历史再开放写入。可以[查看当前状态并保留回退机会](docs/apps/README.zh-CN.md#查看当前状态并保留回退机会)。[变更记录和离线复核](docs/apps/report.md)。
 
 ## 快速上手
 

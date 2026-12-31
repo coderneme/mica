@@ -1104,6 +1104,13 @@ class Transactions(StoreCase):
 
         self.sources = [entry]
         flags = ("--context", "--if-policy", preview["target"], preview["target_config"])
+        with closing(host.connect(self.store, readonly=True)) as db, host.application([entry], context=True) as app:
+            before = host.snapshot(db)
+            view = json.loads(host.observe(db, app, b"1", if_policy=flags[2:]))
+            self.assertEqual(view["observation"], {"accepted": False, "total": 10})
+            with self.assertRaisesRegex(ValueError, "policy"):
+                host.observe(db, app, b"1", if_policy=(preview["target"], "0" * 64))
+            self.assertEqual(host.snapshot(db), before)
         denied = self.call("submit", "queued", *flags, data=b"1")
         self.assertEqual(json.loads(denied)["result"], {"accepted": False, "total": 10})
         self.assertEqual(self.saved()[:2], (2, [10]))
@@ -1187,6 +1194,10 @@ fn main(input: Input) -> Commit {
         flag = "--quote-wide-ints"
         shown = self.call(*args, flag, data=raw)
         self.assertEqual(json.loads(shown), {"revision": 2, "if_revision": 1, "result": "9007199254740993"})
+        before = self.store.read_bytes()
+        self.assertEqual(json.loads(self.call("observe", flag, data=b"0")),
+                         {"revision": 2, "observation": "9007199254740993"})
+        self.assertEqual(self.store.read_bytes(), before)
         original = self.call("receipt", "second", data=raw)
         self.assertEqual(json.loads(original)["result"], 2**53 + 1)
         self.assertEqual(json.loads(original, parse_int=float)["result"], 2**53)
@@ -1433,7 +1444,19 @@ class BookingTickets(StoreCase):
         self.assertEqual(self.call("submit", "book", "--context", data=host.encode({"action": self.first})),
                          old[2][0][2])
         lookup = host.encode({"action": {"op": "get", "id": "first"}})
+        before = self.store.read_bytes()
+        store = self.call("store-id").decode().strip()
+        args = ("observe", "--context", "--expect-store", store, "--if-revision", "2")
+        view = json.loads(self.call(*args, data=lookup))
+        self.assertEqual(view, {"revision": 2, "observation": dict(self.expected, event="present"),
+                                "contract": view["contract"]})
+        cancel = host.encode(dict(self.cancel, contract=view["contract"]))
+        self.assertIn("change state", self.call(*args, data=cancel, error=True))
+        self.assertIn("revision", self.call("observe", "--context", "--if-revision", "1",
+                                            data=lookup, error=True))
+        self.assertEqual(self.store.read_bytes(), before)
         seen = self.call("submit", "look", "--context", data=lookup)
+        self.assertEqual(json.loads(seen)["contract"], view["contract"])
         intent = host.encode(dict(self.cancel, contract=json.loads(seen)["contract"]))
         self.change_gap(10)
         before = self.store.read_bytes()
@@ -2115,7 +2138,14 @@ fn main(i: Input) -> Result {
         self.sources = self.old
         back = self.preview("rollback")
         self.sources = self.target
-        self.request("near", dict(self.first, start=15, end=20, id="third"), "conflict", 3)
+        near = dict(self.first, start=15, end=20, id="third")
+        # The same conflict can be observed or committed. Only a receipt closes rollback.
+        self.assertEqual(json.loads(self.call("observe", data=host.encode(near))),
+                         {"revision": 3, "observation": "conflict"})
+        self.sources = self.old
+        self.assertEqual(self.preview("rollback"), back)
+        self.sources = self.target
+        self.request("near", near, "conflict", 3)
         self.sources = self.old
         before = self.store.read_bytes()
         self.call("rollback", "--approve", back, error=True)

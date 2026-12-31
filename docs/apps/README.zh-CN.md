@@ -321,8 +321,28 @@ printf '%s' "$b" | python3 "$host" receipt "$store" r2 --expect-store "${reviewe
 ```
 
 - `store-id` 只读打开数据库，输出路径与持久标识的摘要，无需运行 Mica。没有持久标识的旧库在首次核准升级或回退后才能使用这一选项。已有历史仍可查。
-- `submit`、`receipt`、`upgrade`、`rollback` 和 `change-receipt` 都可以指定一次 `--expect-store`。不匹配时，操作会在查询回执或改变状态前停止。在 Python 中，先从可信连接取 `host.store_id(db, required=True)`，之后用 `host.connect(path, expected_store=reviewed_store)` 打开，并在同一连接上完成操作。
+- `submit`、`observe`、`receipt`、`upgrade`、`rollback` 和 `change-receipt` 都可以指定一次 `--expect-store`。不匹配时，操作会在查询回执或改变状态前停止。在 Python 中，先从可信连接取 `host.store_id(db, required=True)`，之后用 `host.connect(path, expected_store=reviewed_store)` 打开，并在同一连接上完成操作。
 - 这个选项只核对本次使用的库，不授予权限，不给已保存的回执增加条件。重试时仍需保留原请求和当时的规则、版本条件。原路径新建的库标识不同。备份可能带回相同标识，恢复时请用新路径。
+
+### 查看当前状态并保留回退机会
+
+在刚才的终端里查看预约。
+
+```sh
+printf '%s' '{"op":"get","id":"b"}' | python3 "$host" observe "$store" "$@" --expect-store "${reviewed_store:?}"
+```
+
+预期返回 `{"revision":3,"observation":"present"}`。先前的冲突回执仍然描述第 1 版。根据需要选择入口。
+
+| 操作 | 宿主交付的内容 | 对立即回退的影响 |
+| --- | --- | --- |
+| `observe` | 在一份快照上重新求值，不用请求号 | 保留回退机会 |
+| `receipt` | 按原请求号和字节取回历史决定 | 保留回退机会 |
+| `submit` | 提交决定或重放原回执 | 第一份新回执结束回退机会，查询和业务拒绝也算 |
+
+命令行以只读方式连接，核对部署和已指定的库、规则、版本条件。宿主取完快照就结束读事务，再运行 Mica。只要返回的状态与原件有一个字节不同，宿主就拒绝交付。状态不变时也可能得到业务拒绝。观察结果不生成回执，不预留资源，也不能授权外部操作。
+
+其他请求可能已改变状态。后续写入依赖整份快照时，固定同一个库，把看到的版本交给 `submit --if-revision`。需要上下文的应用带上 `--context`，整数精度有限的客户端用 `--quote-wide-ints`。在 Python 中，用 `host.connect(path, readonly=True, expected_store=selected)` 单独打开连接，再调用 `host.observe(db, app, raw)`。
 
 ## 精确交付累计金额
 
@@ -412,7 +432,7 @@ submit_allocation check '{"op":"get","job":"B"}'
 一起读取 `result.event` 和 `result.total`。前两次分配后总用量分别是 4 和 8。请求号 `free` 两次都取回第 3 版的同一份 `released` 回执。用新请求号 `again` 再次归还得到 `stale`，C 得到 `denied`，查询 B 仍是 `present`，编号 2，占 4。最后三次各保存一份回执，版本仍为 3。
 
 * `take` 需要非空 ASCII 任务名和正整数用量。每个任务同时只能占一笔，重复申请返回 `duplicate`。`release` 要求任务名、编号和 `contract` 全部匹配，按原记录整笔归还。旧编号不能释放新分配。整数精度不足的客户端请使用 `--quote-wide-ints`。编号最多发到 9,007,199,254,740,991。
-* 重试使用原请求号和原请求字节。要取得新决定，连 `get` 也要换请求号。变更规则后，先核对新查询得到的 `present` 回执再归还。归还时缺少或传错 `contract` 会报错，不记回执。访问授权仍由宿主决定。排队前请固定目标库和规则。
+* 重试使用原请求号和原请求字节。用 `submit` 取得新决定时，连 `get` 也要换请求号。变更规则后，先核对新查询得到的 `present` 回执再归还。归还时缺少或传错 `contract` 会报错，不记回执。访问授权仍由宿主决定。排队前请固定目标库和规则。
 * 建议使用新账本。升级可以保留经核验的空列表。已存的总数即使是 `[0]`，也不能证明归属或历史编号。迁移存量前需有可信明细。保留原回执，恢复备份请用新路径。第一份新回执产生后，不能再直接回退。
 
 ### 恢复额度账本
@@ -438,7 +458,13 @@ python3 "$host" upgrade "${restored:?}" "$@" --check '{"op":"verify"}' \
 
 `recovery_id` 非空时，新 `take` 必须带当前 `contract`。缺失或过期时不写回执，已有回执仍可重放。调整上限时请保留恢复标识。省略或清空标识会重新允许未绑定的申请。
 
-先核清原决定。需要新决定时，用新请求号执行 `get`，核对任务和总用量，再带上返回的 `contract`，用另一个新请求号申请。新查询会记回执，结束立即回退的机会。不要给旧重试补上新摘要。这项保护无法重建丢失的回执。
+先核清原决定。要查看 A 并保留立即回退机会，沿用上面核准升级时选定的库和程序。
+
+```sh
+printf '%s' '{"op":"get","job":"A"}' | python3 "$host" observe "${restored:?}" "$@"
+```
+
+做新决定前核对任务、总用量和当前 `contract`，写入时用新请求号。不要给旧重试补上新摘要。这项保护无法重建丢失的回执。
 
 ## 写入前检查下一次要读取的字段
 
@@ -545,7 +571,7 @@ policy='{"gap":5}'
 python3 "$host" upgrade "$store" "$@" --context --config "$policy" --check "$probe"
 ```
 
-核对选中的库、当前和目标程序、配置、状态摘要与版本。将已核准的摘要赋给 `approval`。切换后的新查询会留下回执，届时不能再立即回退。
+核对选中的库、当前和目标程序、配置、状态摘要与版本。将已核准的摘要赋给 `approval`。切换后，下方的 `submit` 查询会留下回执，届时不能再立即回退。要保留回退机会，可以用同样的输入执行 `observe`，去掉请求号。
 
 ```sh
 python3 "$host" upgrade "$store" "$@" --context --config "$policy" --check "$probe" --approve "$approval"
@@ -626,7 +652,7 @@ printf '%s' "$request" | python3 "$host" submit "$restored" r1 --context "$@"
 ```
 
 - `recovery_id` 非空时，预约和取消都必须带上当前 `contract`。省略或留空会沿用原预约规则。还有未核清的请求时，替换配置要保留这个标识。再次恢复时要换新标识。
-- 已存在的匹配回执仍原样重放。此规则无法补回丢失的历史。先核清原决定，再授权新写入。新决定用新请求号执行 `get`，核对答复后，把返回的 `contract` 放入另一个新请求号的输入。不要给旧重试自动补上新摘要。新查询会留下回执，结束立即回退的机会。
+- 已存在的匹配回执仍原样重放。此规则无法补回丢失的历史。先核清原决定，再授权新写入。新决定可以用 `observe` 查看，也可用新请求号提交 `get`。只有后者会留下回执，结束立即回退的机会。核对答复后，把返回的 `contract` 放入新的写入请求，另用新请求号。不要给旧重试自动补上新摘要。
 
 运行 `python3 tests/apps/e2e.py BookingTickets` 可复核这些情形和[应用内测试](../../examples/transactions/tickets/checked/tests.mica)。
 

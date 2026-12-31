@@ -355,6 +355,50 @@ def replay(db, key, raw, if_revision, *, if_policy=None, quote_wide_ints=False):
     return _receipt(db, key, raw, if_revision, _policy(if_policy), quote_wide_ints)
 
 
+def _active(db, identity, previous=None):
+    row = db.execute("SELECT deployment,config,revision,state FROM snapshot WHERE id=1").fetchone()
+    if row is None or row[0] != identity or (previous is not None and row[1] != previous):
+        raise ValueError("store or deployment mismatch")
+    return row[1:]
+
+
+def _guard(identity, config, revision, policy, if_revision):
+    if policy is not None and policy != {"deployment": digest(identity), "config": digest(config)}:
+        raise ValueError("deployment or configuration differs from the reviewed policy")
+    if if_revision is not None and if_revision != revision:
+        raise ValueError("state revision changed, review the current state")
+
+
+def _response(reply, quote_wide_ints):
+    response = encode(reply) + b"\n"
+    if len(response) > RESPONSE_LIMIT:
+        raise ValueError("response exceeds host budget")
+    return response, _delivery(response, quote_wide_ints)
+
+
+def observe(db, app, raw, *, if_revision=None, if_policy=None, quote_wide_ints=False):
+    """Evaluate one snapshot without recording a receipt or authorizing a later write."""
+    entry, identity = app
+    validate_revision(if_revision)
+    policy = _policy(if_policy)
+    raw = json_input(raw, "request", INPUT_LIMIT)
+    db.execute("BEGIN")
+    try:
+        config, revision, state = _active(db, identity)
+        _guard(identity, config, revision, policy, if_revision)
+        contract = contract_id(db, identity, config)
+    finally:
+        db.rollback()
+    # Release the read snapshot before running Mica. The revision can already be stale.
+    updated, result = evaluate(entry, state, config, raw, contract)
+    if updated != state:
+        raise ValueError("observation would change state")
+    reply = {"revision": revision, "observation": result}
+    if contract is not None:
+        reply["contract"] = contract
+    return _response(reply, quote_wide_ints)[1]
+
+
 def submit(db, app, key, raw, *, if_revision=None, if_policy=None, quote_wide_ints=False):
     entry, identity = app
     validate(key, raw)
@@ -367,20 +411,14 @@ def submit(db, app, key, raw, *, if_revision=None, if_policy=None, quote_wide_in
         # Observe the deployment and its receipt in one read snapshot.
         with db:
             db.execute("BEGIN")
-            row = db.execute("SELECT deployment,config,revision,state FROM snapshot WHERE id=1").fetchone()
-            if row is None or row[0] != identity or (config is not None and row[1] != config):
-                raise ValueError("store or deployment mismatch")
-            _, config, revision, state = row
+            config, revision, state = _active(db, identity, config)
             # A completed request may itself have advanced the revision.
             saved = _receipt(db, key, raw, if_revision, policy, quote_wide_ints)
             if saved is not None:
                 return saved
             # Compare the active policy only for a new request. A retry
             # must match the original receipt even after a policy change.
-            if policy is not None and policy != {"deployment": digest(identity), "config": digest(config)}:
-                raise ValueError("deployment or configuration differs from the reviewed policy")
-            if if_revision is not None and if_revision != revision:
-                raise ValueError("state revision changed, review the current state")
+            _guard(identity, config, revision, policy, if_revision)
         contract = contract_id(db, identity, config)
         updated, result = evaluate(entry, state, config, raw, contract)
         with db:
@@ -403,11 +441,8 @@ def submit(db, app, key, raw, *, if_revision=None, if_policy=None, quote_wide_in
                 reply["if_revision"] = if_revision
             if policy is not None:
                 reply["if_policy"] = policy
-            response = encode(reply) + b"\n"
-            if len(response) > RESPONSE_LIMIT:
-                raise ValueError("response exceeds host budget")
             # Both representations must fit before we write anything.
-            delivered = _delivery(response, quote_wide_ints)
+            response, delivered = _response(reply, quote_wide_ints)
             if changed:
                 db.execute("UPDATE snapshot SET revision=?,state=? WHERE id=1", (revision, updated))
             db.execute("INSERT INTO receipts VALUES(?,?,?)", (key, raw, response))
@@ -615,16 +650,17 @@ def main():
     run = sub.add_parser("run", help="send stdin to a reviewed stateless application")
     run.add_argument("sources", nargs="+", type=Path)
     run.set_defaults(context=False)
-    for action in ("init", "submit"):
+    for action in ("init", "submit", "observe"):
         cmd = sub.add_parser(action)
         cmd.add_argument("store", type=Path)
         if action == "init":
             cmd.add_argument("--config", action=Once)
             cmd.add_argument("--check", action=Once, help="JSON request to review the initial configuration on empty state")
         else:
-            cmd.add_argument("request_id")
+            if action == "submit":
+                cmd.add_argument("request_id")
             cmd.add_argument("--if-revision", type=int, action="append",
-                             help="only apply a new request to this state revision")
+                             help="require this revision for a new evaluation")
         cmd.add_argument("sources", nargs="+", type=Path)
     for action in ("upgrade", "rollback"):
         cmd = sub.add_parser(action, help="preview a transition or apply a reviewed approval")
@@ -652,20 +688,20 @@ def main():
     changes.add_argument("approval")
     identify = sub.add_parser("store-id", help="print the ID of a trusted local store")
     identify.add_argument("store", type=Path)
-    for command in ("submit", "receipt", "upgrade", "rollback", "change-receipt"):
+    for command in ("submit", "observe", "receipt", "upgrade", "rollback", "change-receipt"):
         sub.choices[command].add_argument("--expect-store", action=Once, metavar="ID",
                                           help="only use the store previously selected with store-id")
-    for command in ("submit", "receipt"):
+    for command in ("submit", "observe", "receipt"):
         sub.choices[command].add_argument("--if-policy", nargs=2, action=Once,
                                           metavar=("DEPLOYMENT", "CONFIG"),
                                           help="require the reviewed deployment and configuration digests")
-    for command in ("run", "submit", "receipt"):
+    for command in ("run", "submit", "observe", "receipt"):
         sub.choices[command].add_argument("--quote-wide-ints", action="store_true",
                                           help="deliver integers outside the safe range as decimal strings")
     for command in ("run", "init"):
         sub.choices[command].add_argument("--deployment", action=Once, required=command == "run",
                                           help="require the exact deployment digest reviewed with check")
-    for command in ("check", "init", "submit", "upgrade", "rollback"):
+    for command in ("check", "init", "submit", "observe", "upgrade", "rollback"):
         sub.choices[command].add_argument("--context", action="store_true",
                                           help="supply the contract digest and separate review from replies")
     args = parser.parse_args()
@@ -673,7 +709,7 @@ def main():
     def selected_store(*, readonly=False):
         return closing(connect(args.store, readonly=readonly, expected_store=args.expect_store))
 
-    if args.action in ("submit", "receipt"):
+    if args.action in ("submit", "observe", "receipt"):
         if args.if_revision and len(args.if_revision) != 1:
             raise ValueError("expected only one revision condition")
         revision = args.if_revision[0] if args.if_revision else None
@@ -736,9 +772,12 @@ def main():
             sys.stdout.buffer.write(change_response(report))
         else:
             raw = sys.stdin.buffer.read(INPUT_LIMIT + 1)
-            with selected_store() as db:
-                response = submit(db, app, args.request_id, raw, if_revision=revision,
-                                  if_policy=args.if_policy, quote_wide_ints=args.quote_wide_ints)
+            options = dict(if_revision=revision, if_policy=args.if_policy, quote_wide_ints=args.quote_wide_ints)
+            with selected_store(readonly=args.action == "observe") as db:
+                if args.action == "observe":
+                    response = observe(db, app, raw, **options)
+                else:
+                    response = submit(db, app, args.request_id, raw, **options)
             sys.stdout.buffer.write(response)
 
 

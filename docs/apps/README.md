@@ -321,8 +321,28 @@ printf '%s' "$b" | python3 "$host" receipt "$store" r2 --expect-store "${reviewe
 ```
 
 - `store-id` reads the store without running Mica. It prints a digest of the path and persistent ID. A legacy file without an ID needs a reviewed transition before you can pin it. Existing history remains readable.
-- `submit`, `receipt`, `upgrade`, `rollback` and `change-receipt` accept `--expect-store` once. A mismatch stops the operation before reading a receipt or changing state. In Python, capture `host.store_id(db, required=True)` on the trusted connection and later use `host.connect(path, expected_store=reviewed_store)`. Use that same connection for the operation.
+- `submit`, `observe`, `receipt`, `upgrade`, `rollback` and `change-receipt` accept `--expect-store` once. A mismatch stops the operation before reading a receipt or changing state. In Python, capture `host.store_id(db, required=True)` on the trusted connection and later use `host.connect(path, expected_store=reviewed_store)`. Use that same connection for the operation.
 - This selects the database for this access. It grants no permissions and adds no condition to the stored receipt. Keep the original request, policy and revision conditions for retries. A new store at the old path has a different ID. A backup can carry the original ID, so restore at a fresh path.
+
+### Observe without closing rollback
+
+To check the booking above, run this in the same shell.
+
+```sh
+printf '%s' '{"op":"get","id":"b"}' | python3 "$host" observe "$store" "$@" --expect-store "${reviewed_store:?}"
+```
+
+Expect `{"revision":3,"observation":"present"}`. The earlier conflict receipt still describes revision 1. Use the operation that fits the decision.
+
+| Operation | What the host returns | Effect on immediate rollback |
+| --- | --- | --- |
+| `observe` | A fresh evaluation of one snapshot, without a request ID | Keeps the option open |
+| `receipt` | A stored decision for the exact ID and bytes | Keeps the option open |
+| `submit` | A committed decision or a replay | The first new receipt closes the option, even for a lookup or refusal |
+
+The CLI opens a read-only connection. It checks the deployment and any store, policy and revision conditions, then releases the snapshot before evaluating Mica. If the returned state differs by even one byte, the host refuses delivery. An unchanged state can still yield a business refusal. An observation creates no receipt, reserves nothing and cannot authorize an external action.
+
+Another request may already have changed the store. If your next write depends on the whole snapshot, use the same pinned store and pass the observed revision to `submit --if-revision`. Use `--context` for an application that needs it and `--quote-wide-ints` for clients with limited precision. In Python, call `host.observe(db, app, raw)` on a dedicated connection from `host.connect(path, readonly=True, expected_store=selected)`.
 
 ## Deliver exact totals
 
@@ -412,7 +432,7 @@ submit_allocation check '{"op":"get","job":"B"}'
 Read `result.event` and `result.total`. The first two grants use 4 and 8 in total. Both calls with ID `free` return the same `released` receipt at revision 3. ID `again` records `stale`, C gets `denied` and B is still `present` with 4 units on ticket 2. Those last three decisions each save a receipt without changing revision 3.
 
 * `take` requires a nonempty ASCII job ID and positive integer units. Each job can hold one allocation. A second take returns `duplicate`. `release` frees the entire recorded amount only for the matching job, ticket and contract. An old ticket cannot free a later grant. Use `--quote-wide-ints` for clients that lose integer precision. Tickets stop at 9,007,199,254,740,991.
-* Reuse the same ID and request bytes for a retry. A new decision needs a fresh ID, even for `get`. After a policy change, review a fresh `present` reply before releasing. Missing or mismatched contracts on release fail without a receipt. The host still controls access. For queued requests, pin the store and policy before dispatch.
+* Reuse the same ID and request bytes for a retry. A new `submit` needs a fresh ID, even for `get`. After a policy change, review a fresh `present` reply before releasing. Missing or mismatched contracts on release fail without a receipt. The host still controls access. For queued requests, pin the store and policy before dispatch.
 * Start with a new ledger. An upgrade can preserve a verified empty list. A saved total, even `[0]`, cannot establish ownership or the last ticket. Check an authoritative ledger before moving any live usage. Preserve receipts and use a new path for a restored backup. Immediate rollback closes on the first new receipt.
 
 ### Recover a quota ledger
@@ -438,7 +458,13 @@ python3 "$host" upgrade "${restored:?}" "$@" --check '{"op":"verify"}' \
 
 With a nonempty `recovery_id`, new `take` requests require the current `contract`. Missing or stale contracts stop before a receipt is written. Existing receipts still replay. Keep the recovery ID when changing the limit. Omitting it or setting it to an empty string allows unbound takes again.
 
-Reconcile the original decision first. For a new decision, use a new ID for `get`, review the job and total, then use the returned `contract` with a separate new ID. A fresh query creates a receipt and closes immediate rollback. Never attach a new contract to an old retry. This guard cannot reconstruct lost receipts.
+Reconcile the original decision first. To check A without closing immediate rollback, keep the arguments from the approved upgrade.
+
+```sh
+printf '%s' '{"op":"get","job":"A"}' | python3 "$host" observe "${restored:?}" "$@"
+```
+
+Review the job, total and current `contract` before a new decision. Use a new request ID for the write. Never attach a new contract to an old retry. This guard cannot reconstruct lost receipts.
 
 ## Check a field before saving it
 
@@ -545,7 +571,7 @@ policy='{"gap":5}'
 python3 "$host" upgrade "$store" "$@" --context --config "$policy" --check "$probe"
 ```
 
-Check the selected store, current and proposed files, configuration, state digest and revision. Set `approval` to the reviewed digest. After activation, a new lookup records a receipt and closes the immediate rollback window.
+Check the selected store, current and proposed files, configuration, state digest and revision. Set `approval` to the reviewed digest. After activation, the following `submit` lookup saves a receipt and closes immediate rollback. To keep rollback open, use `observe` with the same input and omit the request ID.
 
 ```sh
 python3 "$host" upgrade "$store" "$@" --context --config "$policy" --check "$probe" --approve "$approval"
@@ -626,7 +652,7 @@ printf '%s' "$request" | python3 "$host" submit "$restored" r1 --context "$@"
 ```
 
 - A nonempty `recovery_id` requires the current contract for both bookings and cancellations. Empty or omitted keeps the original booking policy. When replacing configuration, keep the identifier until the outstanding requests are reconciled. Use a fresh one on each restore.
-- Existing matching receipts still replay. The policy cannot reconstruct missing history. Reconcile the original decisions before authorizing any new writes. For a new decision use a fresh `get` ID, review the answer and include the returned `contract` in the request with a new ID. Never attach a fresh contract to a retry. A new lookup records a receipt and closes immediate rollback.
+- Existing matching receipts still replay. The policy cannot reconstruct missing history. Reconcile the original decisions before authorizing any new writes. For a new decision, send `get` through `observe` or submit it with a fresh ID. Only the latter saves a receipt and closes immediate rollback. Review the answer and include the returned `contract` in a new request with a new ID. Never attach a fresh contract to a retry.
 
 Run `python3 tests/apps/e2e.py BookingTickets` to exercise these cases and the [application tests](../../examples/transactions/tickets/checked/tests.mica).
 

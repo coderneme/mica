@@ -16,6 +16,29 @@ The application work started at `f57a14c` and was integrated with `34c08ad`. Its
 
 The integrated CLI replayed both policies on one build. Each implementation passed 14 baseline and 23 final cases. Replay checks the source manifest, application files, test names, case IDs, failure codes and binary stability within the run. Different machines can produce different binary digests. Historical timings below describe the development branch.
 
+## 查看后仍可回退 / Observe before deciding to roll back
+
+预约和额度两例都在升级后保留了旧回执。只读旧回执拿不到当前合同，提交查询又会关闭立即回退。新增[只读观察](README.zh-CN.md#查看当前状态并保留回退机会)复用应用本身的规则。在两例中查看当前结果后，用查看前的同一份核准成功回退。另行提交产生回执时，回退仍然停止。
+
+Both booking and allocation upgrades retained old receipts. Those receipts lacked the current contract, and submitting a query closed immediate rollback. The host now evaluates the same application rules for a [read-only observation](README.md#observe-without-closing-rollback). In both cases the original rollback approval still worked after observation. A separate new receipt still prevented rollback.
+
+两款应用共 36 项核对，含错库、规则、版本、输入位置、状态变化和读取期间的交错提交。另做 8 项整数及字节上限检查。原例将整数列表同时写入结果和状态，先碰到 Mica 包含状态在内的输出上限。改用保持空状态的例子，独立核对宿主普通和宽整数答复的 65,536 字节边界。
+
+Across both applications 36 checks covered the selected store, policy, revision, input location, proposed state changes and interleaved updates. Eight more checks covered integer precision and byte limits. Including the same integer list in the result and state reached the Mica output limit first. Keeping state empty isolated the host's 65,536-byte boundary with and without wide integer quoting.
+
+从查看到按版本归还额度或取消预约，再重开连接核对提交回执。每格六对，交替先后。表中为提交查询用时减去只读观察用时的配对中位，单位为毫秒。常驻进程提前选定了程序，命令行每次重新启动 Python。未计入建库和人工核准。
+
+Each pair covered lookup, revision-guarded release or cancellation, then reopening to verify the committed receipt. Each cell shows the median time saved in milliseconds over six alternating pairs, comparing a submitted query with observation. The resident process staged the program once. CLI runs started Python for each command. Setup and human approval were excluded.
+
+| 应用 / App | 常驻 Python / Resident | 三次启动 / Three CLI calls |
+| --- | ---: | ---: |
+| 额度 / Quota | 0.77 | 4.22 |
+| 预约 / Booking | 0.71 | 8.98 |
+
+额度命令行六对都更快，预约五对更快，一对慢 0.021 毫秒。两款应用都少写一份查询回执。需要日后取回原查询答复时仍用 `submit`。
+
+All six quota CLI pairs were faster. Five booking CLI pairs were faster and one was 0.021 ms slower. Both applications skipped a lookup receipt. Use `submit` when the exact lookup response must remain available for later replay.
+
 ## 恢复时缺少额度回执 / Missing quota receipts after restore
 
 上限 8，A 占 4 后留一份副本。原库再给 B 分配 4，拒绝 C 的 4。副本缺少这两份回执，未绑定的 C 重试却获批准，只核对部署和配置也会如此。预先核对原库标识或在原申请中指定合同，都能防止误投。对于缺少这些条件的历史请求，[恢复时指定新标识](README.zh-CN.md#恢复额度账本)，让 Mica 拒绝未带当前合同的新申请。
