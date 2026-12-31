@@ -114,6 +114,8 @@ Read the JSON diagnostic on stderr. `E_INPUT` includes `"input_path":["ops",1,"s
 
 A missing required field includes its name. An unknown or duplicate key stops the path at the containing record. An empty path identifies the root, including input that could not be parsed. Check the original request before correcting it. A path describes a location, not the intended replacement value.
 
+The [transaction host](../../examples/transactions/host.py) also puts the path on `E_TRANSACTION` when Mica reports a runtime input error. Read `input_path` directly from stderr after decoding the outer JSON. For example, a string in place of the initial gap yields `["config","gap"]`. A bad start time on a ticket submission yields `["request","action","start"]`. The path is relative to the input Mica evaluated, which can include state under review. Check the reviewed snapshot before acting. Keep an empty path distinct from a missing path. The original `message` and any `review` metadata remain available. In Python, `ApplicationError` and `ReviewError` are `ValueError` subclasses with `input_path` set to a list or `None`.
+
 ## Locate a rejected record
 
 Existing statements such as `fail "conflict";` still work. When several records can cause the same error, select the integers the caller may see. For example, declare `record Pair { prior: int, current: int }` in a module and use `fail "conflict", Pair { prior: 2, current: 3 };` in a function. The code remains `E_REJECT`. The following excerpt shows the extra diagnostic field.

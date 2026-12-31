@@ -16,10 +16,30 @@ CONTEXT_VERSION = "v3"
 FIELD = re.compile(r"[A-Za-z_][A-Za-z_0-9]{0,79}")
 
 
+class ApplicationError(ValueError):
+    """A failure from the selected Mica executable. Keep the original stderr."""
+    def __init__(self, message):
+        super().__init__(message)
+        self.input_path = None
+        try:
+            issue = json.loads(message)
+        except (ValueError, RecursionError):
+            return
+        if (isinstance(issue, dict) and issue.get("code") == "E_INPUT"
+                and issue.get("phase") == "runtime"):
+            path = issue.get("input_path")
+            if isinstance(path, list) and all(
+                (isinstance(p, str) and FIELD.fullmatch(p)) or (type(p) is int and p >= 0)
+                for p in path
+            ):
+                self.input_path = path
+
+
 class ReviewError(ValueError):
     """The diagnostic refers to this read snapshot, which may already be stale."""
     def __init__(self, error, revision, state):
         super().__init__(str(error))
+        self.input_path = error.input_path if isinstance(error, ApplicationError) else None
         self.review = {"revision": revision, "state": sha256(state).hexdigest()}
 
 
@@ -79,7 +99,7 @@ def invoke(entry, mode, data=b""):
     proc = subprocess.run([CLI, "app", mode, entry, "--allow", "stdin"],
                           input=data, capture_output=True)
     if proc.returncode:
-        raise ValueError(proc.stderr.decode().strip())
+        raise ApplicationError(proc.stderr.decode().strip())
     return json.loads(proc.stdout)
 
 
@@ -546,6 +566,8 @@ if __name__ == "__main__":
         main()
     except (OSError, ValueError, sqlite3.Error, RecursionError) as error:
         problem = {"code": "E_TRANSACTION", "message": str(error)}
+        if isinstance(error, (ApplicationError, ReviewError)) and error.input_path is not None:
+            problem["input_path"] = error.input_path
         if isinstance(error, ReviewError):
             problem["review"] = error.review
         print(json.dumps(problem), file=sys.stderr)

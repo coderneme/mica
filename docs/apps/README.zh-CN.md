@@ -114,6 +114,8 @@ printf '%s\n' '{"ops":[{"op":"get","id":"a"},{"op":"book","id":"b","room":"A","s
 
 缺少必填字段时，路径包含该字段名。遇到未知键或重复键时，路径停在所在记录。空路径表示根输入，包括无法解析的情况。修正前仍要核对原始请求，路径无法说明用户想填的值。
 
+[事务宿主](../../examples/transactions/host.py)收到 Mica 的运行期输入错误时，会把路径放进外层 `E_TRANSACTION`。解析一次标准错误里的 JSON 即可读取 `input_path`。例如，初始配置的间隔填成文本会得到 `["config","gap"]`，带序号预约请求的起始时间类型错误会得到 `["request","action","start"]`。路径相对于 Mica 实际核验的整份输入，可能指向待核验的状态。处理前请核对相应快照。空路径和缺少路径含义不同。原有 `message` 和核验时的 `review` 仍保留。Python 中的 `ApplicationError` 和 `ReviewError` 都继承 `ValueError`，其 `input_path` 为列表或 `None`。
+
 ## 指出需要修正的记录
 
 原来的 `fail "conflict";` 仍然可用。如果同一错误可能涉及不同记录，在 `fail` 后列出允许交给调用者的整数。例如在模块中声明 `record Pair { prior: int, current: int }`，在函数中写 `fail "conflict", Pair { prior: 2, current: 3 };`。错误码仍为 `E_REJECT`，诊断会多出一个字段。

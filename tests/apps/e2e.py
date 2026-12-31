@@ -406,13 +406,63 @@ class DeploymentChecks(StoreCase):
         self.assertEqual((p.returncode, p.stderr), (0, b""), p.stderr)
         return p.stdout
 
+    def test_transaction_reports_the_failing_input_without_spending_the_id(self):
+        folder = ROOT / "examples/transactions/tickets"
+        self.sources = [folder / "checked/main.mica", folder / "calendar.mica", self.sources[1]]
+        self.call("init", "--context")
+        invalid = host.encode({"action": dict(self.first, start=False)})
+        problem = self.call("submit", "a", "--context", data=invalid, full_error=True)
+        self.assertEqual(problem["input_path"], ["request", "action", "start"])
+        self.assertEqual(problem["input_path"], json.loads(problem["message"])["input_path"])
+        self.assertEqual(self.saved(), (0, [], []))
+        raw = host.encode({"action": self.first})
+        saved = self.call("submit", "a", "--context", data=raw)
+        self.assertEqual(json.loads(saved)["result"]["event"], "booked")
+        reused = self.call("submit", "a", "--context", data=invalid, full_error=True)
+        self.assertNotIn("input_path", reused)
+        self.assertEqual(self.call("submit", "a", "--context", data=raw), saved)
+
+    def test_review_input_path_keeps_the_snapshot(self):
+        self.sources[0] = ROOT / "examples/transactions/checked/main.mica"
+        check = '{"op":"verify","id":"all"}'
+        self.call("init", "--check", check)
+        self.request("first", self.first, "booked", 1)
+        before = self.store.read_bytes()
+        args = ("upgrade", "--check", check, "--set-config", "gap", "false")
+        problem = self.call(*args, full_error=True)
+        self.assertEqual(problem["input_path"], ["config", "gap"])
+        with host.application(self.sources) as app, closing(host.connect(self.store, readonly=True)) as db:
+            state = host.snapshot(db)[3]
+            with self.assertRaises(host.ReviewError) as caught:
+                host.change(db, app, None, check=check.encode(), set_config=("gap", b"false"))
+        self.assertEqual(caught.exception.input_path, problem["input_path"])
+        self.assertEqual(problem["review"], {"revision": 1, "state": sha256(state).hexdigest()})
+        self.assertEqual(caught.exception.review, problem["review"])
+        self.assertEqual(str(caught.exception), problem["message"])
+        self.assertEqual(self.store.read_bytes(), before)
+
+    def test_only_runtime_input_errors_supply_paths(self):
+        issue = {"code": "E_INPUT", "phase": "runtime", "input_path": []}
+        self.assertEqual(host.ApplicationError(json.dumps(issue)).input_path, [])
+        for message in ("invalid configuration", "{}", json.dumps(dict(issue, phase="static")),
+                        json.dumps(dict(issue, input_path=["state", True])),
+                        json.dumps(dict(issue, code="E_REJECT"))):
+            self.assertIsNone(host.ApplicationError(message).input_path)
+        ordinary = ValueError(json.dumps(issue))
+        self.assertIsNone(host.ReviewError(ordinary, 1, b"[]").input_path)
+
     def test_initial_review_before_creating_a_store(self):
         self.sources[0] = ROOT / "examples/transactions/checked/main.mica"
         probe = '{"op":"verify","id":"all"}'
         pin = json.loads(self.command("check", *self.sources))["deployment"]
         init = ["init", "--deployment", pin, "--check", probe]
         for config, reason in [('{"gap":-1}', "E_REJECT"), ('{"gap":"5"}', "E_INPUT")]:
-            self.assertIn(reason, self.call(*init, "--config", config, error=True))
+            issue = self.call(*init, "--config", config, full_error=True)
+            self.assertIn(reason, issue["message"])
+            if reason == "E_INPUT":
+                self.assertEqual(issue["input_path"], ["config", "gap"])
+            else:
+                self.assertNotIn("input_path", issue)
             self.assertFalse(self.store.exists())
         self.assertIn("compatible", self.call("init", "--check", json.dumps(self.first), error=True))
         self.assertFalse(self.store.exists())
