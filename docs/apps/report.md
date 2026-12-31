@@ -16,6 +16,16 @@ The application work started at `f57a14c` and was integrated with `34c08ad`. Its
 
 The integrated CLI replayed both policies on one build. Each implementation passed 14 baseline and 23 final cases. Replay checks the source manifest, application files, test names, case IDs, failure codes and binary stability within the run. Different machines can produce different binary digests. Historical timings below describe the development branch.
 
+## 保留改名前的调用位置 / Keep the location of a stale reference
+
+在临时副本中分别只改带编号预约的 `applyRequest` 和分配账本的 `usage` 定义。用 `context` 和 `impact` [查询旧名](README.zh-CN.md#改名后找出旧引用)，原先四次都指向入口第 1 行。现在四次均与静态检查一致，分别指向第 71、62 行。修复后原有测试全部通过。另核对 30 次查询，10 次补上引用，20 次保持原有输出字节。更换[工具链](results/current-freeze.json)后要重新核准部署。
+
+Renaming just the definitions of `applyRequest` in checked bookings and `usage` in the ledger left stale calls. Both [queries for the old name](README.md#find-references-after-a-rename) used to point to line 1. All four now preserve the static check location, line 71 or 62. The full application tests passed after editing the calls. Of 30 additional queries, ten gained reference information and twenty kept identical output bytes. A new executable needs fresh deployment approval.
+
+交替核对两款应用和两条命令，各做三对。先查询旧名，缺少定位时补跑检查。两版都按事先固定的修改修复，再静态检查和运行完整应用测试。每次从四个进程减到三个。12 对的墙钟和 CPU 时间中位分别减少 4.61 和 3.45 毫秒，最高单进程峰值中位增加 24 KiB。未计入构建、人工判断或模型费用。
+
+Three alternating pairs per application and command measured lookup, a fallback check when needed, predetermined edits, a fresh check and the full application tests. Each repair used three processes instead of four. Across twelve pairs the median reductions were 4.61 ms elapsed and 3.45 ms CPU. Median peak single-process memory rose by 24 KiB. Builds, human decisions and model costs were outside this measurement.
+
 ## 修改事务测试后核对实际执行名单 / Check which transaction tests ran
 
 在分配账本的 `tests.mica` 中加入 `test quota_answer_not_verified { return 4 + 4 == 7; }`。在 `bb9811a` 上，单独运行会报 `E_TEST`，100 组宿主验收却全部通过。另一方面，给带编号的预约新增合法测试还要同步修改 Python 名单。现在[同一条命令](README.zh-CN.md#修改后核对事务示例)会拒绝前者，接受后者。核对范围为六份选定的事务测试文件，目前共 20 项。保留原有必测项和指定依赖，名单核对无法证明同名断言的内容没有变弱。

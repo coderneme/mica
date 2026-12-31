@@ -42,6 +42,12 @@ $m app test "$d"
 - `app check` checks declarations and all bodies including an optional sibling `tests.mica`, without reading the request or running business code. `app run` loads just the entry and imports. `app test` runs every boolean `test` against a shared budget without stdin. Application failures exit nonzero with empty stdout and JSON on stderr containing code, phase, file, line, column, reason and repair hint. Invalid CLI syntax uses the existing CLI diagnostics.
 - `context` shows the signature, direct definitions, callers and transitively affected tests. Add `--expand` for the selected body. `impact` uses the same graph. A type failure includes a conservative impact report. For incomplete or truncated analysis check the entire project. Always run the full tests after repair.
 
+### Find references after a rename
+
+In a copy of the booking example, change only `fn conflicts(` to `fn overlaps(` in `rules.mica`. Ask for the old name with `app impact main.mica conflicts` or `app context main.mica conflicts`. Both commands still fail with `E_NAME`. The diagnostic points to the same reference as `app check`. Its `impact.callers` lists `adjacent` and `admit`, so edit both the test and the booking rule.
+
+This works when the first static error identifies the queried function or record type as missing. The caller names come from direct references in loaded files. There is no definition to expand. With `incomplete` and `check_all` set, rerun the full checks and tests after editing. A different missing name or an earlier error can still prevent this lookup.
+
 ## Match text IDs and integer thresholds
 
 The account codes `007` and `7` identify different accounts. Pass the code as text and the minimum amount as an integer.

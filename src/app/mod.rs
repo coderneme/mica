@@ -27,6 +27,9 @@ struct Fault {
     phase: &'static str,
     message: String,
     hint: &'static str,
+    // Match a missing definition without relying on the diagnostic wording.
+    #[serde(skip)]
+    unresolved: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     impact: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -352,12 +355,11 @@ impl Args {
         let project = self.load()?;
         let checked = project.check();
         if let Some(name) = &self.symbol {
-            let report = project.inspect(name, self.expand, checked.is_err())?;
             if let Err(mut e) = checked {
-                e.impact = Some(report);
+                e.impact = Some(project.inspect(name, self.expand, Some(&e))?);
                 return Err(e);
             }
-            return Ok(report);
+            return project.inspect(name, self.expand, None);
         }
         checked?;
         if matches!(self.action, Mode::Run | Mode::Profile | Mode::Check)

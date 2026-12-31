@@ -69,13 +69,10 @@ impl Project {
             .get(name)
             .filter(|d| d.record() == record && !d.test)
             .ok_or_else(|| {
-                p.error(
-                    "E_NAME",
-                    format!(
-                        "unknown {} {name}",
-                        if record { "type" } else { "function" }
-                    ),
-                )
+                let kind = if record { "type" } else { "function" };
+                let mut error = p.error("E_NAME", format!("unknown {kind} {name}"));
+                error.unresolved = Some(name.to_owned());
+                error
             })?;
         if p.file != def.pos.file && !self.imports[&p.file].contains(&def.pos.file) {
             let module = def.pos.file.trim_end_matches(".mica");

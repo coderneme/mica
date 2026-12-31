@@ -113,6 +113,12 @@ fn main(input: Batch) -> int { return audit(input); }
         self.entry.write_text(code)
         self.assertTrue(self.ok("check", data=b"")["checked"])
         self.assertIn("audit", self.ok("impact", "Excess", grant=False)["callers"])
+        self.entry.write_text(code.replace("record Batch", "record Orders"))
+        error = self.refused("E_NAME", "static", "impact", "Batch", grant=False)
+        self.assertEqual(error.pop("impact"), dict(symbol="Batch", callers=["audit", "main"],
+                                                   incomplete=True, check_all=True))
+        self.assertEqual(error, self.refused("E_NAME", "static", "check"))
+        self.entry.write_text(code)
         issue = self.refused("E_REJECT", "runtime", "run", data=data)
         self.assertEqual(issue["message"], "over limit")
         line = code.splitlines()[issue["line"] - 1]
@@ -437,6 +443,20 @@ fn qualifies(n: int) -> bool {
         self.assertTrue(set(context["tests"]) <= set(full))
         rules = self.folder / "rules.mica"
         source = rules.read_text()
+        # Renaming the definition alone leaves calls in both code and tests.
+        rules.write_text(source.replace("fn conflicts(", "fn overlaps("))
+        problem = self.refused("E_NAME", "static", "check")
+        line = (self.folder / problem["file"]).read_text().splitlines()[problem["line"] - 1]
+        self.assertTrue(line[problem["column"] - 1:].startswith("conflicts("))
+        for mode in ("context", "impact"):
+            error = self.refused("E_NAME", "static", mode, "conflicts", "--expand", grant=False)
+            report = error.pop("impact")
+            self.assertEqual(error, problem)
+            self.assertEqual(report, dict(symbol="conflicts", callers=["adjacent", "admit"],
+                                          incomplete=True, check_all=True))
+        absent = self.refused("E_NAME", "static", "impact", "unrelated_typo", grant=False)
+        self.assertEqual(absent["impact"], dict(incomplete=True, check_all=True))
+        self.assertIn("unrelated_typo", absent["message"])
         rules.write_text(source.replace("fn conflicts(", "fn conflicts(extra: int, "))
         error = self.refused("E_TYPE", "static", "impact", "conflicts")
         self.assertTrue(error["impact"]["incomplete"])

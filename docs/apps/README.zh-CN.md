@@ -42,6 +42,12 @@ $m app test "$d"
 - `app check` 检查入口、导入模块和可选的 `tests.mica`，不执行业务或读取 stdin。`app run` 只加载入口及其导入。`app test` 在同一个预算内执行所有返回布尔值的 `test`，不读取请求。应用错误非零退出，stdout 为空，stderr 输出一份带错误码、阶段、文件、行列、原因和修正建议的 JSON。命令行参数格式错误仍由 CLI 报告。
 - `context` 给出签名、直接依赖、调用者和传递影响的测试。`--expand` 展开所选定义。`impact` 采用同一依赖图。静态类型检查失败时，错误对象带 `impact` 并扩大范围。解析失败或输出截断时按 `incomplete` 提示复核全部。修复后始终跑完整测试。没有按选择性测试结果放行的机制。
 
+### 改名后找出旧引用
+
+在预约示例的副本中，只把 `rules.mica` 的 `fn conflicts(` 改成 `fn overlaps(`。用 `app impact main.mica conflicts` 或 `app context main.mica conflicts` 查询旧名。两条命令仍以 `E_NAME` 失败，诊断位置与 `app check` 一致。`impact.callers` 列出 `adjacent` 和 `admit`，据此同时修改测试和预约规则。
+
+当首个静态错误指出缺少的函数或记录类型恰好是查询的名字时，工具会列出已加载文件内直接引用它的定义。旧定义没有正文可展开。`incomplete` 和 `check_all` 均为真，改完仍要全量检查和测试。查错名字或先遇到其他错误时，可能无法提供引用名单。
+
 ## 同时按文本编号和整数阈值匹配
 
 账号 `007` 和 `7` 属于不同账户。编号传文本，最低金额传整数。

@@ -20,17 +20,25 @@ impl Project {
         info
     }
 
-    pub fn inspect(&self, name: &str, expand: bool, uncertain: bool) -> Result<Value> {
-        let symbol = self.defs.get(name).ok_or_else(|| {
-            Pos::start("main.mica").error("E_NAME", format!("unknown symbol {name}"))
-        })?;
-        let mut affected = BTreeSet::from([name]);
+    pub fn inspect(&self, name: &str, expand: bool, problem: Option<&Fault>) -> Result<Value> {
         let mut callers = Vec::new();
         for (id, d) in &self.defs {
             if d.deps.contains(name) {
                 callers.push(id);
             }
         }
+        let Some(symbol) = self.defs.get(name) else {
+            // A rename can leave references behind. Keep the checker's location
+            // only when its first error identifies this exact missing name.
+            if problem.and_then(|e| e.unresolved.as_deref()) == Some(name) {
+                return Ok(json!({
+                    "symbol":name,"callers":callers,"incomplete":true,"check_all":true
+                }));
+            }
+            return Err(Pos::start("main.mica").error("E_NAME", format!("unknown symbol {name}")));
+        };
+        let uncertain = problem.is_some();
+        let mut affected = BTreeSet::from([name]);
         loop {
             let n = affected.len();
             for (id, d) in &self.defs {

@@ -39,6 +39,7 @@ impl Pos {
             code,
             message: message.into(),
             hint,
+            unresolved: None,
             phase: "static",
             impact: None,
             condition: None,
