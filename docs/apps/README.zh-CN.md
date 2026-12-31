@@ -325,6 +325,36 @@ printf '%s' 4503599627370497 | python3 "$host" receipt "$totals" part2 --quote-w
 
 此选项只改变交付格式。省略它就能读到原始数字响应。重试时切换格式不会改写回执或状态。新请求提交前，原始响应和所选格式的响应都须在 65,536 字节以内，包含换行。如果旧回执加引号后超限，可取回原件并用精确整数解析器读取。
 
+## 重试时保留额度拒绝
+
+额度已满也需要保存决定。此处若用 `fail`，宿主不会保存回执，释放额度后同一请求就可能成功。[额度应用](../../examples/transactions/total/quota/main.mica)拒绝时返回业务结果并保留原状态。已有累计值不兼容或核验请求无效时才用 `fail`。
+
+用新的测试库运行原整数累计程序。空列表表示零。升级时最多允许一个累计值，且用量必须在零和拟定上限之间，含两个端点。正数占用额度，负数释放额度。应用先检查剩余额度再做加法。
+
+```sh
+host=examples/transactions/host.py
+totals=examples/transactions/total
+ledger=$(mktemp -d)/usage.sqlite
+python3 "$host" init "$ledger" "$totals/main.mica"
+printf '%s' 10 | python3 "$host" submit "$ledger" start "$totals/main.mica"
+./target/release/mica app test "$totals/quota/main.mica"
+set -- "$totals/quota/main.mica" --context --check 0 --config '{"limit":10}' --suite "$totals/quota/tests.mica"
+python3 "$host" upgrade "$ledger" "$@"
+```
+
+应有三项测试通过。核对预览和[测试文件](../../examples/transactions/total/quota/tests.mica)，将已审阅的 `approval`、`target` 和 `target_config` 赋给同名变量。下面会正式使用这个测试库的新规则，第一份新回执会关闭立即回退的窗口。
+
+```sh
+python3 "$host" upgrade "$ledger" "$@" --approve "${approval:?}"
+set -- "$totals/quota/main.mica" --context --if-policy "${target:?}" "${target_config:?}"
+printf '%s' 1  | python3 "$host" submit "$ledger" queued "$@"
+printf '%s' -1 | python3 "$host" submit "$ledger" release "$@"
+printf '%s' 1  | python3 "$host" submit "$ledger" queued "$@"
+printf '%s' 1  | python3 "$host" submit "$ledger" fresh "$@"
+```
+
+一起读取 `result.accepted` 和 `result.total`。首次请求返回第 2 版的 `false, 10`。释放一个单位后返回第 3 版的 `true, 9`。重试 `queued` 仍得到第 2 版的拒绝。只有 `fresh` 占用释放的额度，返回第 4 版的 `true, 10`。原请求 `start` 的回执仍以数字表示结果。按每个请求当时审阅的返回类型读取。接收方无法精确表示宽整数时，加上 `--quote-wide-ints`。
+
 ## 写入前检查下一次要读取的字段
 
 订单程序可能要求输入同时有编号和数量，却只保存编号。第一次请求看似成功，下次打开就会失败。可以让 Mica 检查准备再次传入的字段。

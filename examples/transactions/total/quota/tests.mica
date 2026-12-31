@@ -1,0 +1,35 @@
+import main;
+
+fn change(state: [int], delta: int, limit: int) -> Commit {
+    return main(Input { state: state, config: Limits { limit: limit }, request: delta,
+                        contract: "test", reviewing: false });
+}
+
+test keep_denied_state_and_allow_a_fresh_request {
+    let denied: Commit = change([10], 1, 10);
+    let released: Commit = change(denied.state, -1, 10);
+    return denied == Commit { state: [10], result: [Decision { accepted: false, total: 10 }] }
+        && released == Commit { state: [9], result: [Decision { accepted: true, total: 9 }] }
+        && change(released.state, 1, 10) == Commit { state: [10], result: [Decision { accepted: true, total: 10 }] };
+}
+
+test check_both_ends_before_adding {
+    let max: int = 9223372036854775807;
+    return change([], -1, max) == Commit { state: [], result: [Decision { accepted: false, total: 0 }] }
+        && change([], max, max).state == [max]
+        && change([max], 1, max) == Commit { state: [max], result: [Decision { accepted: false, total: max }] }
+        && change([max], 0 - max, max).state == [0];
+}
+
+fn review(state: [int], cap: int) -> Commit {
+    return main(Input { state: state, config: Limits { limit: cap }, request: 0,
+                        contract: "", reviewing: true });
+}
+
+test preserve_only_compatible_totals {
+    return review([], 0) == Commit { state: [], result: [], review: "compatible" }
+        && review([9], 9) == Commit { state: [9], result: [], review: "compatible" }
+        && recover(review([9], 8).review, "stop") == "stop"
+        && recover(review([-1], 9).review, "stop") == "stop"
+        && recover(review([1, 2], 9).review, "stop") == "stop";
+}

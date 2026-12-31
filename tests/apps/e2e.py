@@ -1035,6 +1035,42 @@ class Transactions(StoreCase):
         self.assertEqual(self.store.read_bytes(), snapshot)
         self.assertEqual(self.saved()[:2], (2, []))
 
+    def test_denied_quota_request_stays_denied_after_a_release(self):
+        total = ROOT / "examples/transactions/total/main.mica"
+        self.sources = [total]
+        self.call("init")
+        first = self.request("start", 10, 10, 1)
+        entry = total.parent / "quota/main.mica"
+        self.sources = [entry]
+        change = ("upgrade", "--context", "--check", "0", "--suite", entry.with_name("tests.mica"))
+        before = self.store.read_bytes()
+        self.assertIn("outside quota", self.call(*change, "--config", '{"limit":9}', error=True))
+        command = (*change, "--config", '{"limit":10}')
+        preview = json.loads(self.call(*command))
+        self.assertEqual(preview["suite_passed"], 3)
+        self.assertEqual(self.store.read_bytes(), before)
+        self.call(*command, "--approve", preview["approval"])
+        self.assertEqual(self.call("submit", "start", "--context", data=b"10"), first)
+        self.sources = [total]
+        self.assertFalse(json.loads(self.call("rollback"))["applied"])
+
+        self.sources = [entry]
+        flags = ("--context", "--if-policy", preview["target"], preview["target_config"])
+        denied = self.call("submit", "queued", *flags, data=b"1")
+        self.assertEqual(json.loads(denied)["result"], {"accepted": False, "total": 10})
+        self.assertEqual(self.saved()[:2], (2, [10]))
+        self.sources = [total]
+        self.assertIn("no unused deployment", self.call("rollback", error=True))
+        self.sources = [entry]
+        release = self.call("submit", "release", *flags, data=b"-1")
+        self.assertEqual(json.loads(release)["result"], {"accepted": True, "total": 9})
+        self.assertEqual(self.call("submit", "queued", *flags, data=b"1"), denied)
+        self.assertEqual(self.call("receipt", "queued", *flags[1:], data=b"1"), denied)
+        self.assertEqual(self.saved()[:2], (3, [9]))
+        fresh = self.call("submit", "fresh", *flags, data=b"1")
+        self.assertEqual(json.loads(fresh)["result"], {"accepted": True, "total": 10})
+        self.assertEqual(self.saved()[:2], (4, [10]))
+
     def test_same_host_preserves_exact_totals_and_rejects_overflow(self):
         self.sources = [ROOT / "examples/transactions/total/main.mica"]
         self.call("init")

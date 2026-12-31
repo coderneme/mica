@@ -325,6 +325,36 @@ Use `--quote-wide-ints` on both `submit` and `receipt`, or pass `quote_wide_ints
 
 The option changes delivery only. Omitting it returns the original numeric response. Switching formats on retry preserves the stored receipt and typed state. Both the original and the requested response must fit 65,536 bytes including the newline before a new submission can commit. If an old receipt exceeds the limit after quoting, retrieve the original with an exact parser.
 
+## Keep a quota denial on retry
+
+A full quota is a business decision. Using `fail` here would leave no receipt. The same request could succeed later after someone released capacity. The [quota application](../../examples/transactions/total/quota/main.mica) returns a decision and the unchanged state on denial. It uses `fail` for an incompatible stored total or an invalid review.
+
+Start with a fresh copy of the integer total example. An empty list represents zero. To switch, the list may contain at most one total and usage must be between zero and the proposed limit, inclusive. Positive integers consume capacity and negative integers release it. The application checks the remaining capacity before adding.
+
+```sh
+host=examples/transactions/host.py
+totals=examples/transactions/total
+ledger=$(mktemp -d)/usage.sqlite
+python3 "$host" init "$ledger" "$totals/main.mica"
+printf '%s' 10 | python3 "$host" submit "$ledger" start "$totals/main.mica"
+./target/release/mica app test "$totals/quota/main.mica"
+set -- "$totals/quota/main.mica" --context --check 0 --config '{"limit":10}' --suite "$totals/quota/tests.mica"
+python3 "$host" upgrade "$ledger" "$@"
+```
+
+Expect three passing tests. Review the preview and the [test file](../../examples/transactions/total/quota/tests.mica). Set `approval`, `target` and `target_config` to their reviewed values. This example uses the new deployment and closes immediate rollback with its first new receipt.
+
+```sh
+python3 "$host" upgrade "$ledger" "$@" --approve "${approval:?}"
+set -- "$totals/quota/main.mica" --context --if-policy "${target:?}" "${target_config:?}"
+printf '%s' 1  | python3 "$host" submit "$ledger" queued "$@"
+printf '%s' -1 | python3 "$host" submit "$ledger" release "$@"
+printf '%s' 1  | python3 "$host" submit "$ledger" queued "$@"
+printf '%s' 1  | python3 "$host" submit "$ledger" fresh "$@"
+```
+
+Read `result.accepted` and `result.total` together. The first request returns `false, 10` at revision 2. Releasing one unit returns `true, 9` at revision 3. Retrying `queued` gives the original denial at revision 2. Only `fresh` consumes the available unit, returning `true, 10` at revision 4. The original `start` receipt still has a numeric result. Use the reviewed response type for each request. Add `--quote-wide-ints` for consumers that cannot represent wide integers.
+
 ## Check a field before saving it
 
 An application may read orders with an ID and a quantity but return only the ID. A successful first request would then prevent the next one from opening its saved orders. Ask Mica to check a field you plan to send back.

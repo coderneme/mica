@@ -1,0 +1,28 @@
+needs stdin;
+record Limits { limit: int }
+record Input { state: [int], config: Limits, request: int, contract: text, reviewing: bool }
+record Decision { accepted: bool, total: int }
+record Commit { state: [int], result: [Decision], review: text = "" }
+
+fn main(input: Input) -> Commit {
+    let used: int = 0;
+    let seen: bool = false;
+    for saved in input.state {
+        if seen { fail "expected at most one total"; }
+        used = saved;
+        seen = true;
+    }
+    if used < 0 || used > input.config.limit { fail "total outside quota"; }
+    if input.reviewing {
+        if input.request != 0 { fail "review with zero"; }
+        return Commit { state: input.state, result: [], review: "compatible" };
+    }
+
+    // Check headroom before adding. A denied request needs a receipt too.
+    if input.request > input.config.limit - used || input.request < 0 - used {
+        let denied: Decision = Decision { accepted: false, total: used };
+        return Commit { state: input.state, result: [denied] };
+    }
+    let next: int = used + input.request;
+    return Commit { state: [next], result: [Decision { accepted: true, total: next }] };
+}

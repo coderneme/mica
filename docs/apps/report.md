@@ -16,6 +16,12 @@ The application work started at `f57a14c` and was integrated with `34c08ad`. Its
 
 The integrated CLI replayed both policies on one build. Each implementation passed 14 baseline and 23 final cases. Replay checks the source manifest, application files, test names, case IDs, failure codes and binary stability within the run. Different machines can produce different binary digests. Historical timings below describe the development branch.
 
+## 从累计值升级到额度 / Upgrade a running total to a quota
+
+在用量 10、上限 10 时申请 1。最初用 `fail`，不产生回执。释放 1 后，同一请求重试成功。现在[额度应用](README.zh-CN.md#重试时保留额度拒绝)保存拒绝，只有新请求可以使用释放的额度。原累计程序、工具链和宿主未改。两个请求争取最后一个单位，先提交者成功，另一个重算后拒绝。独立整数对照覆盖 75 项，26 次允许、25 次业务拒绝、7 次核验兼容、17 次停止执行。
+
+At 10 of 10 units a request for one more originally used `fail`, leaving no receipt. After a release the same request succeeded. The [quota example](README.md#keep-a-quota-denial-on-retry) records the denial. Only a fresh request can use the released unit. The original total, toolchain and host are unchanged. When we interleaved two requests for the last unit, one committed and the other was denied on recheck. An independent integer reference agreed on 75 cases, including 26 approvals, 25 denials, 7 compatible reviews and 17 execution errors.
+
 ## 排队时规则变化 / A policy change while queued
 
 用同一个程序分别把间隔从 15 分钟改成 5 分钟和反向调整。八次请求中有两次决定会改变。指定 `--if-policy` 后，八次都在执行前停止。另八次只改其他房间，按原规则放行五次、判定冲突三次。直接要求旧版本会拦下全部十六次。重试能取回原冲突决定。没有记录条件的回执不能事后补证。两种交付格式仍须在写入前满足字节上限。
