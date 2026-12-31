@@ -149,9 +149,48 @@ python3 "$host" rollback "$store" "$@" --approve "$return_approval"
 
 回退后第 5 版使用原规则和配置。重放旧答复不影响回退。即使新请求仅查询当前状态或遭到业务拒绝，只要新增回执就不能再回退。下一次切换会替换唯一的回退点。请独立保留原件，只选择一个权威数据库处理提交。
 
-- `upgrade` 需要明确的 JSON 检查请求。省略 `--config` 沿用原配置字节。受信任的应用应返回 `"compatible"` 和完整原状态，宿主对编码后的状态逐字节核对。必须独立审阅业务核验逻辑，简单回传原状态无法证明规则兼容。
+- `upgrade` 需要明确的 JSON 检查请求。省略 `--config` 沿用原配置字节。默认情况下，受信任的应用应返回 `"compatible"` 和完整原状态，宿主对编码后的状态逐字节核对。必须独立审阅业务核验逻辑，简单回传原状态无法证明规则兼容。
 - 核准范围涵盖数据库路径、原部署和候选部署、两份配置、状态、下一版编号、最后一条回执的序号和检查请求原始字节。摘要标识经审阅的切换，操作权限仍由宿主和数据库访问控制决定。保留可信原库，回执只追加。
-- 写事务开始后再次核对快照。数据库变化就要重新审阅。部署变更也会推进版本号，旧的在途计算随之失效。历史回执保留原请求号和原字节。此流程仅适用于完整保留原状态的切换，不改写数据结构、不删除冲突记录、不迁移外部操作。
+- 写事务开始后再次核对快照。数据库变化就要重新审阅。部署变更也会推进版本号，旧的在途计算随之失效。历史回执保留原请求号和原字节。上述命令不改变原状态，不能自动删除冲突记录或迁移外部操作。
+
+## 给旧预约补上人数
+
+接上面的回退示例，第 5 版只有预约 `b`。保留旧程序、原文件和独立备份。先复制规则。
+
+```sh
+candidate=$(mktemp -d)
+cp examples/apps/booking/rules.mica "$candidate/rules.mica"
+```
+
+编辑副本 `$candidate/rules.mica`。在 `Op` 记录的最后增加 `, seats: int = 1`，并在 `admit` 函数开头加上 `if entry.seats < 1 { fail "invalid seats"; }`。旧预约按一人处理。宿主无需理解人数。
+
+默认升级仍要求状态字节不变。迁移时，先从可信原件独立确定完整的旧状态和预期新状态。下例直接使用这份合成预约簿的两份精确 JSON，按存储顺序编码，不含末尾换行。不要拿候选程序的输出当作预期。
+
+```sh
+set -- examples/transactions/checked/main.mica "$candidate/rules.mica" examples/apps/booking/state.mica
+booking_state_digest() {
+    python3 -c 'import hashlib, sys
+print(hashlib.sha256(sys.argv[1].encode()).hexdigest())' "$1"
+}
+old_state=$(booking_state_digest '[{"end":120,"id":"b","op":"book","room":"A","start":104}]')
+new_state=$(booking_state_digest '[{"end":120,"id":"b","op":"book","room":"A","seats":1,"start":104}]')
+python3 "$host" upgrade "$store" "$@" --check "$probe" --migrate-state "$old_state" "$new_state"
+```
+
+核对 `state`、`target_state`、部署和配置，审阅通过后把本次 `approval` 填入 `migration_approval`。升级时，候选程序还要用同样的请求重新检查新状态，返回原样和 `"compatible"`。第 6 版生效后，重放 `r4` 仍得到第 3 版的答复。在创建任何新回执之前可以反向核对两份摘要，预览回退。
+
+```sh
+python3 "$host" upgrade "$store" "$@" --check "$probe" --migrate-state "$old_state" "$new_state" --approve "$migration_approval"
+printf '%s' "$b" | python3 "$host" submit "$store" r4 "$@"
+set -- examples/transactions/main.mica examples/apps/booking/rules.mica examples/apps/booking/state.mica
+python3 "$host" rollback "$store" "$@" --migrate-state "$new_state" "$old_state"
+```
+
+确认回退预览后，将它的 `approval` 填入 `restore_approval`。第 7 版恢复第 5 版的状态原件、程序和配置。迁移只适用于候选应用能读入的旧状态。摘要和二次检查不能替代对转换规则的独立审核。
+
+```sh
+python3 "$host" rollback "$store" "$@" --migrate-state "$new_state" "$old_state" --approve "$restore_approval"
+```
 
 ## 在现有 Python 进程中连续提交
 

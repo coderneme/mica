@@ -90,7 +90,7 @@ python3 tests/apps/compat.py
 
 [两次独立请求](results/independent.json) 对同一房间和时段都返回 booked。普通批量程序每次从空状态开始，继续保留这个行为。现在可以选择[本地事务宿主](README.zh-CN.md#跨进程共用一个预约簿)。[新入口](../../examples/transactions/main.mica)复用同一套预约规则和状态函数。原来的两次应用变更、合并版清单和 Rust 工具链没有改动。
 
-运行 `python3 tests/apps/e2e.py` 可复核 10 组应用检查、11 组事务检查和 12 组部署切换检查。交错测试在选定步骤启动另一个独立进程，等其提交后继续。使用实际 Mica 结果和两个独立数据库连接。
+运行 `python3 tests/apps/e2e.py` 可复核 10 组应用检查、11 组事务检查和 16 组部署切换与迁移检查。交错测试在选定步骤启动另一个独立进程，等其提交后继续。使用实际 Mica 结果和两个独立数据库连接。
 
 | 场景 | 核对结果 |
 | --- | --- |
@@ -103,7 +103,7 @@ python3 tests/apps/compat.py
 
 另用没有 CLI 和应用源码的独立目录运行只读 `receipt` 查询。取消后能按原请求号和字节读回预约时的答复，未知号或不同字节被拒绝，数据库内容逐字节不变。跨构建复核中，`submit` 仍拒绝不同部署，`receipt` 返回原结果。这一步只读回历史决定。
 
-The [local host](README.md#one-booking-across-processes) keeps state and a byte-exact receipt in one SQLite transaction. The 33 end-to-end groups include 11 transaction and receipt checks plus 12 deployment checks. Controlled interleavings cover stale writes and retries. Load, interruption during a write, remote services and delivery to third parties remain untested.
+The [local host](README.md#one-booking-across-processes) keeps state and a byte-exact receipt in one SQLite transaction. The 37 end-to-end groups include 11 transaction and receipt checks plus 16 deployment and migration checks. Controlled interleavings cover stale writes and retries. Load, interruption during a write, remote services and delivery to third parties remain untested.
 
 ## 保留状态的部署切换 / State-preserving upgrades
 
@@ -116,6 +116,14 @@ The [local host](README.md#one-booking-across-processes) keeps state and a byte-
 - 立即回退恢复前一部署，版本号向前推进。重放先前请求不写入。即使只新增一条冲突回执也会拒绝回退。
 
 The [walkthrough](README.md#change-a-policy-without-losing-bookings) uses one live store. Preview and application both validate the candidate against the current state. Deployment changes advance the revision without changing any booking or original receipt. The previous snapshot supports a single immediate rollback. Incompatible records require a separate decision by the host.
+
+## 显式状态迁移 / Explicit state migration
+
+[给旧预约补上人数](README.zh-CN.md#给旧预约补上人数)会改变序列化后的记录。默认升级继续拒绝这种变化。`--migrate-state` 要求宿主独立指定完整旧状态和完整目标的 SHA-256。审批绑定两者。仅在迁移升级时，预览和提交各多做一次 Mica 核验，验证应用能原样读回新状态。程序、配置、状态和回退点在同一事务内变更。现有表结构保持不变。
+
+四组检查覆盖补充默认人数、精确回退、新回执阻止过期操作、重复转换错误和核验期间发生的独立取消。取消提交后，原提案不能覆盖空出的时段。历史重试保留原答复。原请求号改带新字段会被拒绝。超宽整数追加程序第一次输出符合预期，第二次重复追加，宿主拒绝提交。
+
+The [migration example](README.md#add-a-seat-count-to-existing-bookings) requires a reviewed pair of digests and a separate approval. The old application can resume with its original state only before a new receipt. The host retains one return point. A migration that needs an external write, multiple databases or an application unable to decode the original state is outside this example.
 
 ## 复用输入缓冲区 / Reused buffers
 

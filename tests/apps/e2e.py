@@ -604,6 +604,118 @@ class Upgrades(StoreCase):
             self.assertIn("compatible", self.call(*self.proposal, error=True))
         self.assertEqual(self.store.read_bytes(), before)
 
+    def seat_change(self):
+        # Independent expectation, including key order in Mica's stored JSON.
+        def fingerprint(booking):
+            data = json.dumps([booking], sort_keys=True, separators=(",", ":")).encode()
+            return sha256(data).hexdigest()
+
+        rules = self.folder / "rules.mica"
+        rules.write_text(self.old[1].read_text().replace(
+            "end: int = -1 }", "end: int = -1, seats: int = 1 }").replace(
+            "if entry.room", 'if entry.seats < 1 { fail "invalid seats"; }\n    if entry.room'))
+        self.sources = [self.target[0], rules, self.old[2]]
+        return fingerprint(self.first), fingerprint(dict(self.first, seats=1))
+
+    def test_state_change_requires_independent_bytes_in_both_directions(self):
+        raw = host.encode(self.first)
+        reply = self.request("first", self.first, "booked", 1)
+        old = self.saved()
+        source, target = self.seat_change()
+        before = self.store.read_bytes()
+        self.assertIn("exact current state", self.call(*self.proposal, error=True))
+        for wrong in [(target, source), (source, source), (source, "0" * 64)]:
+            self.assertIn("state", self.call(*self.proposal, "--migrate-state", *wrong, error=True))
+        upgrade = (*self.proposal, "--migrate-state", source, target)
+        preview = json.loads(self.call(*upgrade))
+        self.assertEqual((preview["state"], preview["target_state"]), (source, target))
+        self.assertEqual(before, self.store.read_bytes())
+        self.call(*self.proposal, "--approve", preview["approval"], error=True)
+        applied = json.loads(self.call(*upgrade, "--approve", preview["approval"]))
+        self.assertEqual(applied, dict(preview, applied=True))
+        self.assertEqual(self.saved(), (2, [dict(self.first, seats=1)], old[2]))
+        self.assertEqual(self.call("submit", "first", data=raw), reply)
+        self.call("submit", "first", data=host.encode(dict(self.first, seats=1)), error=True)
+        self.sources = self.old
+        self.call("rollback", error=True)
+        self.call("rollback", "--migrate-state", source, target, error=True)
+        back = ("rollback", "--migrate-state", target, source)
+        self.call(*back, "--approve", preview["approval"], error=True)
+        self.call(*back, "--approve", self.preview(*back))
+        self.assertEqual(self.saved(), (3, *old[1:]))
+        self.assertEqual(self.call("submit", "first", data=raw), reply)
+        self.request("next", dict(self.second, start=15, end=30), "booked", 4)
+
+    def test_migration_cannot_cross_a_new_receipt(self):
+        self.request("first", self.first, "booked", 1)
+        source, target = self.seat_change()
+        upgrade = (*self.proposal, "--migrate-state", source, target)
+        stale = self.preview(*upgrade)
+        candidate = self.sources
+        self.sources = self.old
+        self.request("old-read", {"op": "get", "id": "first"}, "present", 1)
+        self.sources = candidate
+        self.assertIn("approval", self.call(*upgrade, "--approve", stale, error=True))
+        self.call(*upgrade, "--approve", self.preview(*upgrade))
+        self.sources = self.old
+        back = ("rollback", "--migrate-state", target, source)
+        stale = self.preview(*back)
+        self.sources = candidate
+        self.request("new-read", {"op": "get", "id": "first"}, "present", 2)
+        self.sources = self.old
+        before = self.store.read_bytes()
+        self.call(*back, "--approve", stale, error=True)
+        self.assertEqual(self.store.read_bytes(), before)
+        self.sources = candidate
+        self.request("bad", dict(self.second, seats=0), "invalid", 2)
+        self.request("two", dict(self.second, start=30, end=45, seats=2), "booked", 3)
+        self.assertEqual([row["seats"] for row in self.saved()[1]], [1, 2])
+
+    def test_migration_uses_one_snapshot_through_both_checks(self):
+        self.request("first", self.first, "booked", 1)
+        source, target = self.seat_change()
+        key = self.preview(*self.proposal, "--migrate-state", source, target)
+        opts = dict(check=self.proposal[2].encode(), config=self.proposal[4].encode())
+        original = host.evaluate
+        reads = []
+
+        def between_checks(entry, state, *args):
+            reads.append(sha256(state).hexdigest())
+            result = original(entry, state, *args)
+            if len(reads) == 1:
+                self.sources = self.old
+                self.request("cancel", {"op": "cancel", "id": "first"}, "cancelled", 2)
+            return result
+
+        with host.application(self.sources) as app, closing(host.connect(self.store)) as db:
+            with patch.object(host, "evaluate", between_checks):
+                with self.assertRaisesRegex(ValueError, "changed during review"):
+                    host.change(db, app, key, state_change=(source, target), **opts)
+                with self.assertRaisesRegex(ValueError, "source state"):
+                    host.change(db, app, key, state_change=(source, target), **opts)
+            self.assertEqual(reads, [source, target])
+            self.assertEqual(db.total_changes, 0)
+            self.assertEqual(host.snapshot(db)[2:], (2, b"[]", 2))
+
+    def test_migrated_state_must_survive_a_second_check(self):
+        entry = self.folder / "main.mica"
+        entry.write_text("""needs stdin;
+record Policy {}
+record Input { state: [int], config: Policy, request: int }
+record Commit { state: [int], result: text }
+fn main(x: Input) -> Commit {
+    return Commit { state: append(x.state, x.request), result: "compatible" };
+}
+""")
+        self.sources = [entry]
+        before = self.store.read_bytes()
+        amount = "9007199254740993"
+        empty = sha256(b"[]").hexdigest()
+        expected = sha256(b"[9007199254740993]").hexdigest()
+        error = self.call("upgrade", "--check", amount, "--migrate-state", empty, expected, error=True)
+        self.assertIn("stable", error)
+        self.assertEqual(self.store.read_bytes(), before)
+
     def test_approval_binds_store_and_actual_rule_module(self):
         self.request("booking", dict(self.first, start=750, end=780), "booked", 1)
         self.sources = self.target

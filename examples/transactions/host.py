@@ -196,16 +196,31 @@ def snapshot(db):
     return row
 
 
-def previous(db, current):
+def digest(data):
+    return sha256(data).hexdigest()
+
+
+def check_state(source, target, expected):
+    if expected is None:
+        if source != target:
+            raise ValueError("review must return compatible and the exact current state")
+    elif source == target or expected != (digest(source), digest(target)):
+        raise ValueError("state change does not match the expected source and target")
+
+
+def previous(db, current, state_change=None):
     if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='mica_previous'").fetchone():
         old = db.execute("SELECT deployment,config,revision,state,last_receipt FROM mica_previous WHERE id=1").fetchone()
-        if old and old[2] + 1 == current[2] and old[3:] == current[3:]:
+        if old and old[2] + 1 == current[2] and old[4] == current[4]:
+            check_state(current[3], old[3], state_change)
             return old
     raise ValueError("no unused deployment to roll back")
 
 
-def change(db, app, approval, *, check=None, config=None):
-    """Preview or approve a state-preserving deployment. Never replay external effects."""
+def change(db, app, approval, *, check=None, config=None, state_change=None):
+    """Preserve state unless the host independently pins both sides of a migration."""
+    if state_change is not None:
+        state_change = tuple(state_change)
     if check is not None:
         check = json_input(check, "check", INPUT_LIMIT)
         if config is not None:
@@ -213,12 +228,14 @@ def change(db, app, approval, *, check=None, config=None):
     entry, target = app
     before = snapshot(db)
     active, policy, rev, state, last = before
+    if state_change is not None and (len(state_change) != 2 or state_change[0] != digest(state)):
+        raise ValueError("source state changed before migration")
     if check is None:
         action = "rollback"
-        old = previous(db, before)
+        old = previous(db, before, state_change)
         if old[0] != target:
             raise ValueError("provide the previous deployment")
-        config = old[1]
+        config, next_state = old[1], old[3]
     else:
         action = "upgrade"
         if config is None:
@@ -226,14 +243,16 @@ def change(db, app, approval, *, check=None, config=None):
         if (active, policy) == (target, config):
             raise ValueError("deployment and configuration already active")
         try:
-            verified, result = evaluate(entry, state, config, check)
+            next_state, result = evaluate(entry, state, config, check)
         except ValueError as error:
             raise ReviewError(error, rev, state) from error
-        if result != "compatible" or verified != state:
-            raise ValueError("review must return compatible and the exact current state")
-
-    def digest(data):
-        return sha256(data).hexdigest()
+        if result != "compatible":
+            raise ValueError("review must return compatible")
+        check_state(state, next_state, state_change)
+        if state_change is not None:
+            # A successful conversion does not prove the new application can read its own state.
+            if evaluate(entry, next_state, config, check) != (next_state, "compatible"):
+                raise ValueError("migration must be stable when checking the target state")
 
     # Receipts are append-only. Even a business refusal can advance their high-water mark.
     path = db.execute("PRAGMA database_list").fetchone()[2]
@@ -241,6 +260,8 @@ def change(db, app, approval, *, check=None, config=None):
                   deployment=digest(active), config=digest(policy), state=digest(state),
                   last_receipt=last, target=digest(target), target_config=digest(config),
                   check=digest(check) if check is not None else None)
+    if state_change is not None:
+        report["target_state"] = digest(next_state)
     expected = digest(encode(report))
     report.update(approval=expected, applied=approval is not None)
     if approval is None:
@@ -257,12 +278,12 @@ def change(db, app, approval, *, check=None, config=None):
                        "revision INTEGER, state BLOB, last_receipt INTEGER)")
             db.execute("INSERT OR REPLACE INTO mica_previous VALUES(1,?,?,?,?,?)", before)
         else:
-            if previous(db, before) != old:
+            if previous(db, before, state_change) != old:
                 raise ValueError("previous deployment changed")
             db.execute("DELETE FROM mica_previous WHERE id=1")
         # Advancing the revision also invalidates in-flight proposals from older hosts.
-        db.execute("UPDATE snapshot SET deployment=?,config=?,revision=? WHERE id=1",
-                   (target, config, rev + 1))
+        db.execute("UPDATE snapshot SET deployment=?,config=?,revision=?,state=? WHERE id=1",
+                   (target, config, rev + 1, next_state))
     return report
 
 
@@ -282,6 +303,8 @@ def main():
         cmd.add_argument("store", type=Path)
         cmd.add_argument("sources", nargs="+", type=Path)
         cmd.add_argument("--approve", help="exact digest from the read-only preview")
+        cmd.add_argument("--migrate-state", nargs=2, metavar=("FROM_SHA256", "TO_SHA256"),
+                         help="require independently reviewed source and target state digests")
         if action == "upgrade":
             cmd.add_argument("--config", help="defaults to the current configuration")
             cmd.add_argument("--check", required=True, help="JSON request to validate existing state")
@@ -302,7 +325,7 @@ def main():
         if args.action == "init":
             initialize(args.store, app, args.config.encode())
         elif args.action in ("upgrade", "rollback"):
-            options = {}
+            options = {"state_change": args.migrate_state}
             if args.action == "upgrade":
                 options["check"] = args.check.encode()
                 if args.config is not None:

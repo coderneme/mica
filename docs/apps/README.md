@@ -149,9 +149,48 @@ python3 "$host" rollback "$store" "$@" --approve "$return_approval"
 
 Rollback restores the previous rules and configuration at revision 5. Replaying a recorded answer does not prevent rollback. A new lookup or a business refusal creates a receipt and closes that window. A later switch replaces the one saved return point. Keep an independent original backup and use one authoritative store.
 
-- `upgrade` takes an explicit JSON check request. Omitting `--config` retains the exact configuration bytes. The trusted application must return `"compatible"` and the unchanged list of records. The host checks the encoded state byte for byte. A program that simply echoes the state cannot establish business compatibility. Review its validation logic independently.
+- `upgrade` takes an explicit JSON check request. Omitting `--config` retains the exact configuration bytes. By default the trusted application must return `"compatible"` and the unchanged list of records. The host checks the encoded state byte for byte. A program that simply echoes the state cannot establish business compatibility. Review its validation logic independently.
 - Approval binds the store path, current and target deployments, both configurations, the state, the next revision, the last receipt number and the exact check bytes. An approval identifies a reviewed transition. Access to the host and store controls who may authorize it. Keep the store and its append-only receipt history intact.
-- A write transaction checks the snapshot again. A changed store requires a fresh review. The revision advances on deployment changes too, invalidating pending proposals. Receipts keep their original IDs and bytes. This procedure supports compatible state only. It does not convert schemas, discard conflicting records or migrate external effects.
+- A write transaction checks the snapshot again. A changed store requires a fresh review. The revision advances on deployment changes too, invalidating pending proposals. Receipts keep their original IDs and bytes. The commands above preserve state. They cannot discard conflicting records or migrate external effects.
+
+## Add a seat count to existing bookings
+
+Continue after the rollback, with only booking `b` at revision 5. Keep the old executable, original files and a separate backup. Copy the rules.
+
+```sh
+candidate=$(mktemp -d)
+cp examples/apps/booking/rules.mica "$candidate/rules.mica"
+```
+
+Edit the copy at `$candidate/rules.mica`. Add `, seats: int = 1` at the end of the fields in `Op`. Start the body of `admit` with `if entry.seats < 1 { fail "invalid seats"; }`. Mica assigns one seat to an old booking. The host needs no booking rules.
+
+An ordinary upgrade still requires unchanged state bytes. For a migration, derive the complete original and expected states independently from a trusted source. This example uses exact JSON for the sample store in stored key order with no trailing newline. Never use the candidate's output as the expectation.
+
+```sh
+set -- examples/transactions/checked/main.mica "$candidate/rules.mica" examples/apps/booking/state.mica
+booking_state_digest() {
+    python3 -c 'import hashlib, sys
+print(hashlib.sha256(sys.argv[1].encode()).hexdigest())' "$1"
+}
+old_state=$(booking_state_digest '[{"end":120,"id":"b","op":"book","room":"A","start":104}]')
+new_state=$(booking_state_digest '[{"end":120,"id":"b","op":"book","room":"A","seats":1,"start":104}]')
+python3 "$host" upgrade "$store" "$@" --check "$probe" --migrate-state "$old_state" "$new_state"
+```
+
+Check `state`, `target_state`, both deployments and configurations. After review set `migration_approval` to this preview's `approval`. The candidate must also accept the target under the same check, returning it unchanged with `"compatible"`. After revision 6 takes effect, retrying `r4` still gives the response from revision 3. Before any new receipt, reverse the digests to preview rollback.
+
+```sh
+python3 "$host" upgrade "$store" "$@" --check "$probe" --migrate-state "$old_state" "$new_state" --approve "$migration_approval"
+printf '%s' "$b" | python3 "$host" submit "$store" r4 "$@"
+set -- examples/transactions/main.mica examples/apps/booking/rules.mica examples/apps/booking/state.mica
+python3 "$host" rollback "$store" "$@" --migrate-state "$new_state" "$old_state"
+```
+
+After reviewing the rollback preview, set `restore_approval` to its `approval`. Revision 7 restores the exact state, program and configuration of revision 5. The candidate must be able to read the old state. Digests and a second pass still require independent review of the conversion.
+
+```sh
+python3 "$host" rollback "$store" "$@" --migrate-state "$new_state" "$old_state" --approve "$restore_approval"
+```
 
 ## Use an existing Python process
 
