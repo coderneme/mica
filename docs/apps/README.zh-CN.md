@@ -241,6 +241,24 @@ printf '%s' "$request" | python3 "$host" submit "$restored" r1 --context "$@"
 
 运行 `python3 tests/apps/e2e.py BookingTickets` 可复核这些情形和[应用内测试](../../examples/transactions/tickets/checked/tests.mica)。
 
+### 只改预约间隔
+
+在恢复副本上把间隔改为 10 分钟，仍要保留恢复标识。预览时只指定一个字段和它的 JSON 值。
+
+```sh
+python3 "$host" upgrade "$restored" "$@" --context --check "$probe" --set-config gap 10
+```
+
+确认 `set_config` 是 `gap`，核对 `target_config` 是否等于预期原文 `{"gap":10,"recovery_id":"restore-1"}` 的 SHA-256，末尾不加换行。核准整次切换后，把核准值存入 `setting_approval`。
+
+```sh
+python3 "$host" upgrade "$restored" "$@" --context --check "$probe" --set-config gap 10 --approve "$setting_approval"
+```
+
+宿主只设置一个顶层字段，其余原文保持不变。指定嵌套值会替换该字段的全部内容。文本值要带 JSON 引号，例如 `--set-config recovery_id '"restore-2"'`。在 Python 中给 `host.change` 传入 `set_config=("gap", b"10")`。候选应用仍会核验结果。配置改变后，新预约要重新核对摘要。
+
+`--config` 会整份替换配置。本例使用 `--config '{"gap":10}'` 会移除恢复标识。在两份记录之间切换时，整份替换或回退若移除了顶层字段，预览会在 `removed_config_fields` 中列出字段名。这类操作要重新预览并核准。一次升级只能用一次 `--set-config`，不能与 `--config` 混用。
+
 ## 保留预约并更换规则
 
 接上面的例子，第 3 版只剩预约 `b`。两笔相邻预约即使都能查到，也可能违反新的 20 分钟间隔。[带核对的入口](../../examples/transactions/checked/main.mica)在一次 Mica 执行中，用候选规则的 `apply` 逐笔重放所有有效预约。出现无效记录、重复 ID 或冲突就停止，保留原规则和数据。

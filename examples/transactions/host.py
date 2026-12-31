@@ -13,6 +13,7 @@ CLI = Path(__file__).resolve().parents[2] / "target/release/mica"
 INPUT_LIMIT = 1 << 20
 SOURCE_LIMIT = 65536
 CONTEXT_VERSION = "v3"
+FIELD = re.compile(r"[A-Za-z_][A-Za-z_0-9]{0,79}")
 
 
 class ReviewError(ValueError):
@@ -287,8 +288,50 @@ def previous(db, current, state_change=None):
     raise ValueError("no unused deployment to roll back")
 
 
-def change(db, app, approval, *, check=None, config=None, state_change=None):
+def _update_field(policy, name, raw):
+    """Replace one JSON value, leaving every other token for Mica to check."""
+    def unique(pairs):
+        record = dict(pairs)
+        if len(record) != len(pairs):
+            raise ValueError("duplicate configuration field")
+        return record
+
+    text = policy.decode()
+    record = json.loads(text, object_pairs_hook=unique)
+    if not isinstance(record, dict):
+        raise ValueError("a field update needs a configuration record")
+    if name not in record:
+        pos = text.rindex("}")
+        prefix = (b"," if record else b"") + encode(name) + b":"
+        changed = text[:pos].encode() + prefix + raw + text[pos:].encode()
+    else:
+        # The whole object is valid. Let the decoder locate complete keys and
+        # values, including escaped names and nested records containing commas.
+        decoder = json.JSONDecoder()
+        end = 0
+        for field in record:
+            _, end = decoder.raw_decode(text, text.index('"', end))
+            start = text.index(":", end) + 1
+            while text[start] in " \n\t\r":
+                start += 1
+            _, end = decoder.raw_decode(text, start)
+            if field == name:
+                break
+        changed = text[:start].encode() + raw + text[end:].encode()
+    return input_bytes(changed, "configuration", 65536)
+
+
+def change(db, app, approval, *, check=None, config=None, state_change=None, set_config=None):
     """Preserve state unless the host independently pins both sides of a migration."""
+    if set_config is not None:
+        if check is None or config is not None:
+            raise ValueError("set_config requires an upgrade without a replacement configuration")
+        name, raw = set_config
+        if not isinstance(name, str) or not FIELD.fullmatch(name):
+            raise ValueError("expected one configuration field name")
+        # Whitespace around a token belongs to the existing record. Repeating
+        # the same edit must not keep changing the contract by adding spaces.
+        raw = json_input(raw, "field value", 65536).strip(b" \n\t\r")
     if state_change is not None:
         state_change = tuple(state_change)
     if check is not None:
@@ -308,7 +351,9 @@ def change(db, app, approval, *, check=None, config=None, state_change=None):
         config, next_state = old[1], old[3]
     else:
         action = "upgrade"
-        if config is None:
+        if set_config is not None:
+            config = _update_field(policy, name, raw)
+        elif config is None:
             config = json_input(policy, "configuration", 65536)
         if (active, policy) == (target, config):
             raise ValueError("deployment and configuration already active")
@@ -331,6 +376,14 @@ def change(db, app, approval, *, check=None, config=None, state_change=None):
                   deployment=digest(active), config=digest(policy), state=digest(state),
                   last_receipt=last, target=digest(target), target_config=digest(config),
                   check=digest(check) if check is not None else None)
+    if set_config is not None:
+        report["set_config"] = name
+    elif config != policy:
+        old_config, new_config = json.loads(policy), json.loads(config)
+        if isinstance(old_config, dict) and isinstance(new_config, dict):
+            removed = [key for key in old_config.keys() - new_config.keys() if FIELD.fullmatch(key)]
+            if removed:
+                report["removed_config_fields"] = sorted(removed)
     if state_change is not None:
         report["target_state"] = digest(next_state)
     expected = digest(encode(report))
@@ -380,7 +433,9 @@ def main():
         cmd.add_argument("--migrate-state", nargs=2, metavar=("FROM_SHA256", "TO_SHA256"),
                          help="require independently reviewed source and target state digests")
         if action == "upgrade":
-            cmd.add_argument("--config", help="defaults to the current configuration")
+            cmd.add_argument("--config", help="replace the entire configuration")
+            cmd.add_argument("--set-config", nargs=2, action="append", metavar=("FIELD", "JSON"),
+                             help="set one top-level field and keep the other settings")
             cmd.add_argument("--check", required=True, help="JSON request to validate existing state")
     history = sub.add_parser("receipt", help="read a past response from the selected store only")
     history.add_argument("store", type=Path)
@@ -407,6 +462,11 @@ def main():
                 options["check"] = args.check.encode()
                 if args.config is not None:
                     options["config"] = args.config.encode()
+                if args.set_config:
+                    if len(args.set_config) != 1:
+                        raise ValueError("set one configuration field per upgrade")
+                    field, value = args.set_config[0]
+                    options["set_config"] = (field, value.encode())
             with closing(connect(args.store, readonly=args.approve is None)) as db:
                 report = change(db, app, args.approve, **options)
             print(json.dumps(report))

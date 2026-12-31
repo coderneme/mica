@@ -90,7 +90,7 @@ python3 tests/apps/compat.py
 
 [两次独立请求](results/independent.json) 对同一房间和时段都返回 booked。普通批量程序每次从空状态开始，继续保留这个行为。现在可以选择[本地事务宿主](README.zh-CN.md#跨进程共用一个预约簿)。[新入口](../../examples/transactions/main.mica)复用同一套预约规则和状态函数。原来的两次应用变更、合并版清单和 Rust 工具链没有改动。
 
-运行 `python3 tests/apps/e2e.py` 可复核 10 组应用检查、14 组事务检查、11 组预约序号和核验检查、16 组部署切换与迁移检查。交错测试在选定步骤启动另一个独立进程，等其提交后继续。使用实际 Mica 结果和两个独立数据库连接。
+运行 `python3 tests/apps/e2e.py` 可复核 10 组应用检查、14 组事务检查、12 组预约序号和核验检查、18 组部署切换与迁移检查。交错测试在选定步骤启动另一个独立进程，等其提交后继续。使用实际 Mica 结果和两个独立数据库连接。
 
 | 场景 | 核对结果 |
 | --- | --- |
@@ -103,7 +103,7 @@ python3 tests/apps/compat.py
 
 另用没有 CLI 和应用源码的独立目录运行只读 `receipt` 查询。取消后能按原请求号和字节读回预约时的答复，未知号或不同字节被拒绝，数据库内容逐字节不变。跨构建复核中，`submit` 仍拒绝不同部署，`receipt` 返回原结果。这一步只读回历史决定。
 
-The [local host](README.md#one-booking-across-processes) keeps state and a byte-exact receipt in one SQLite transaction. The 51 end-to-end groups include 14 transaction and receipt checks, 11 booking ticket and review checks and 16 deployment and migration checks. Controlled interleavings cover stale writes and retries. Load, interruption during a write, remote services and delivery to third parties remain untested.
+The [local host](README.md#one-booking-across-processes) keeps state and a byte-exact receipt in one SQLite transaction. The 54 end-to-end groups include 14 transaction and receipt checks, 12 booking ticket and review checks and 18 deployment and migration checks. Controlled interleavings cover stale writes and retries. Load, interruption during a write, remote services and delivery to third parties remain untested.
 
 ## 保留状态的部署切换 / State-preserving upgrades
 
@@ -170,6 +170,14 @@ The checked entry refused a cancellation in another store, in a moved copy and i
 同一个 Python 进程核对 8 对缺失回执，只读查询中位 0.11 ms，提交后被应用拒绝中位 7.57 ms。另测 6 对工作流，每组 6 笔独立获准的新预约，所有房间不同。若决定只依赖相同部署和规则，复用一次查询返回的摘要可少 5 次查询，从首次查询到核对最终状态的配对中位节省 44.11 ms。依赖当前状态的决定仍须单独核对。没有计入人工确认和恢复历史的时间。
 
 The [recovery example](README.md#when-the-backup-has-no-receipt) demonstrates a lost decision with a closed synthetic store. A fresh recovery ID changes the configuration digest and requires a matching contract for bookings. It cannot establish which decisions are missing or guarantee delivery to another system. Keep the original receipts and reconcile before resuming writes.
+
+## 只修改一个配置字段 / Change one setting
+
+恢复后只想调整间隔，整份替换成 `{"gap":10}` 会漏掉恢复标识，让先前被拒的无摘要预约成功。把构建审核接到同一宿主上也复现了问题。只提交新的最小字节数会让复核上限从 2 退回 1，两项命中从复核变成拆分。[单字段更新](README.zh-CN.md#只改预约间隔)保留了两种独立约束。整份替换仍可经核准主动移除字段。
+
+独立核对 52 组，其中 12 组保留恢复标识、12 组精确回退、8 组拒绝无效值、4 组没有实际变化、4 组新增字段、12 组构建审核。已有 Python 进程中交替预览相同目标配置，单字段更新在 9 对中有 4 对更快，配对中位耗时多 56 微秒。未测人工核对成本。
+
+The [field update](README.md#change-just-the-gap) preserves the recovery ID when changing the gap and the review limit when changing a build threshold. The tests also cover escaped keys, a nested integer above 2⁵³, a mutable input buffer and stale approval. Re-encoding the record would turn `-0` into `0`. Passing the value token through to Mica preserves its input error.
 
 ## 显式状态迁移 / Explicit state migration
 

@@ -241,6 +241,24 @@ printf '%s' "$request" | python3 "$host" submit "$restored" r1 --context "$@"
 
 Run `python3 tests/apps/e2e.py BookingTickets` to exercise these cases and the [application tests](../../examples/transactions/tickets/checked/tests.mica).
 
+### Change just the gap
+
+On the restored copy, raising the gap to 10 minutes must keep the recovery ID. Preview one field with a JSON value.
+
+```sh
+python3 "$host" upgrade "$restored" "$@" --context --check "$probe" --set-config gap 10
+```
+
+Check `set_config` is `gap` and verify `target_config` against the SHA-256 of the expected bytes `{"gap":10,"recovery_id":"restore-1"}` without a newline. After reviewing the whole transition, save the approval in `setting_approval`.
+
+```sh
+python3 "$host" upgrade "$restored" "$@" --context --check "$probe" --set-config gap 10 --approve "$setting_approval"
+```
+
+The host sets one top-level field, leaving other bytes intact. A nested value replaces that whole field. For text, pass a JSON string such as `--set-config recovery_id '"restore-2"'`. In Python use `set_config=("gap", b"10")` with `host.change`. The candidate application still checks the result. The changed contract requires a fresh review before a new booking.
+
+`--config` replaces the entire configuration. In this example `--config '{"gap":10}'` would remove the recovery ID. When switching between records, a replacement or rollback lists omitted top-level field names in `removed_config_fields` if any. Review such transitions again before applying them. Use only one `--set-config` per upgrade and never combine it with `--config`.
+
 ## Change a policy without losing bookings
 
 Continue from the example above, with only `b` active at revision 3. A lookup can say two adjacent bookings are present even when a new 20-minute gap would forbid them. The [checked entry](../../examples/transactions/checked/main.mica) replays every active booking through the proposed `apply` function in one Mica run. If a booking becomes invalid, duplicated or conflicting, the old rules and data stay in effect.

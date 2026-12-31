@@ -738,6 +738,31 @@ class BookingTickets(StoreCase):
         self.assertEqual(self.call("submit", "new", "--context", data=request), reply)
         self.assertEqual(self.saved()[0], 4)
 
+    def test_changing_the_gap_preserves_recovery_unless_explicitly_replaced(self):
+        self.sources = self.checked
+        self.change_gap(5, recovery_id="restore-1")
+        args = ("upgrade", "--context", "--check", '{"action":{"op":"verify","id":"all"}}')
+        replace = (*args, "--config", '{"gap":10}')
+        update = (*args, "--set-config", "gap", "10")
+        before = self.store.read_bytes()
+        removal = json.loads(self.call(*replace))
+        self.assertEqual(removal["removed_config_fields"], ["recovery_id"])
+        review = json.loads(self.call(*update))
+        self.assertEqual(review["set_config"], "gap")
+        self.assertNotIn("removed_config_fields", review)
+        self.assertEqual(review["target_config"], sha256(b'{"gap": 10, "recovery_id": "restore-1"}').hexdigest())
+        self.assertIn("approval", self.call(*replace, "--approve", review["approval"], error=True))
+        self.assertEqual(self.store.read_bytes(), before)
+        self.call(*update, "--approve", review["approval"])
+        self.assertIn("already active", self.call(*args, "--set-config", "gap", " 10 ", error=True))
+        raw = host.encode({"action": self.other})
+        self.assertIn("missing reviewed", self.call("submit", "old", "--context", data=raw, error=True))
+        self.assertIn("approval", self.call(*replace, "--approve", removal["approval"], error=True))
+        rollback = json.loads(self.call("rollback", "--context"))
+        self.call("rollback", "--context", "--approve", rollback["approval"])
+        with closing(host.connect(self.store, readonly=True)) as db:
+            self.assertEqual(host.snapshot(db)[1], b'{"gap": 5, "recovery_id": "restore-1"}')
+
     def test_a_new_recovery_id_expires_the_previous_contract_at_the_same_path(self):
         self.sources = self.checked
         self.change_gap(5, recovery_id="restore-1")
@@ -839,6 +864,62 @@ class Upgrades(StoreCase):
                 report = host.change(db, app, approved, config=config, check=check)
             self.assertTrue(report["applied"])
             self.assertEqual(host.snapshot(db)[1], b'{"gap":15}')
+
+    def test_one_setting_keeps_other_tokens_and_uses_the_reviewed_bytes(self):
+        entry = self.folder / "main.mica"
+        entry.write_text("""needs stdin;
+record Details { cap: int, note: text }
+record Config { details: Details, gap: int }
+record Input { state: [int], config: Config, request: int }
+record Result { state: [int], result: text }
+fn main(i: Input) -> Result {
+    if i.config.details.cap != 9007199254740993 { fail "wrong cap"; }
+    return Result { state: i.state, result: "compatible" };
+}
+""")
+        self.store = self.folder / "settings.sqlite"
+        self.sources = [entry]
+        policy = r' { "details":{"note":"房间 }, \"gap\":3", "cap":9007199254740993}, "g\u0061p" : 3 } '
+        self.call("init", "--config", policy)
+        expected = policy.replace(" : 3 }", " : 12 }").encode()
+        raw = bytearray(b"12")
+        options = dict(check=b"1", set_config=("gap", raw))
+        original = host.evaluate
+
+        def reuse(*args):
+            raw[:] = b"13"
+            return original(*args)
+
+        with host.application(self.sources) as app, closing(host.connect(self.store)) as db:
+            preview = host.change(db, app, None, **options)
+            self.assertEqual(preview["target_config"], sha256(expected).hexdigest())
+            with patch.object(host, "evaluate", reuse):
+                host.change(db, app, preview["approval"], **options)
+            self.assertEqual(host.snapshot(db)[1], expected)
+
+    def test_setting_rejects_ambiguous_input_and_stale_approval(self):
+        self.sources = self.target
+        args = self.proposal[:3]
+        change = (*args, "--set-config", "gap", "15")
+        approved = self.preview(*change)
+        before = self.store.read_bytes()
+        self.assertIn("E_INPUT", self.call(*args, "--set-config", "gap", "-0", error=True))
+        for extra in [("--set-config", "gap", "1.5"), ("--set-config", "gap", "9223372036854775808"),
+                      ("--set-config", "gap", '1,"gap":2'), ("--set-config", "gap.x", "1"),
+                      ("--set-config", "unknown", "0"), ("--set-config", "gap", "true"),
+                      (*change[3:], "--config", "{}"), (*change[3:], *change[3:])]:
+            self.call(*args, *extra, error=True)
+        self.assertEqual(self.store.read_bytes(), before)
+        self.sources = self.old
+        self.request("first", self.first, "booked", 1)
+        self.sources = self.target
+        self.assertIn("approval", self.call(*change, "--approve", approved, error=True))
+        self.call(*change, "--approve", self.preview(*change))
+        with closing(host.connect(self.store, readonly=True)) as db:
+            self.assertEqual(host.snapshot(db)[1], b'{"gap":15}')
+        self.store = self.folder / "duplicate.sqlite"
+        self.call("init", "--config", r'{"gap":3,"g\u0061p":5}')
+        self.assertIn("duplicate", self.call(*change, error=True))
 
     def test_present_does_not_mean_still_admissible(self):
         self.request("late", dict(self.second, start=15, end=30), "booked", 1)
