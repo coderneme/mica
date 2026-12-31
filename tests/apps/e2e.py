@@ -1547,6 +1547,31 @@ class Upgrades(StoreCase):
         self.assertTrue(result["applied"])
         return result["revision"]
 
+    def test_upgrade_conflict_identifies_the_suite_or_the_reviewed_snapshot(self):
+        self.request("first", self.first, "booked", 1)
+        rules = self.folder / "rules.mica"
+        rules.write_text(self.target[1].read_text().replace("b.start - a.end < gap", "b.start - a.end <= gap"))
+        suite = self.target[0].with_name("tests.mica")
+
+        def conflict():
+            self.sources = [self.target[0], rules, self.target[2]]
+            before = self.store.read_bytes()
+            error = self.call(*self.proposal[:-1], '{"gap":5}', "--suite", suite, full_error=True)
+            self.assertEqual(self.store.read_bytes(), before)
+            self.assertNotIn("approval", error)
+            return error
+
+        synthetic = conflict()
+        self.sources = self.old
+        self.request("late", dict(self.second, start=20, end=30), "booked", 2)
+        live = conflict()
+        self.assertEqual(synthetic["message"], live["message"])
+        self.assertEqual(json.loads(live["message"])["details"], {"prior": 1, "current": 2})
+        self.assertEqual(live["review"]["revision"], 2)
+        self.assertNotIn("suite_sha256", live)
+        self.assertNotIn("review", synthetic)
+        self.assertEqual(synthetic.get("suite_sha256"), sha256(suite.read_bytes()).hexdigest())
+
     def test_upgrade_tests_use_the_candidate_before_the_first_new_receipt(self):
         first = self.request("first", self.first, "booked", 1)
         suite = self.target[0].with_name("tests.mica")
@@ -1562,6 +1587,7 @@ class Upgrades(StoreCase):
         error = self.call(*args, full_error=True)
         self.assertNotIn("approval", error)
         self.assertIn("reject_until_cancelled", error["message"])
+        self.assertEqual(error["suite_sha256"], sha256(suite.read_bytes()).hexdigest())
         self.assertEqual(self.store.read_bytes(), before)
 
         self.sources = self.target
@@ -1625,8 +1651,9 @@ class Upgrades(StoreCase):
             self.assertEqual(report["suite_sha256"], expected)
             self.assertNotEqual(expected, sha256(source).hexdigest())
             self.assertFalse(app[0].with_name("tests.mica").exists())
-            with self.assertRaisesRegex(ValueError, "changed"):
+            with self.assertRaisesRegex(host.ApplicationError, "changed") as failure:
                 host.change(db, app, report["approval"], suite=source, **options)
+            self.assertEqual(failure.exception.suite_sha256, sha256(source).hexdigest())
             with self.assertRaisesRegex(ValueError, "upgrade"):
                 host.change(db, app, None, suite=suite.read_bytes())
             self.assertEqual(db.total_changes, 0)

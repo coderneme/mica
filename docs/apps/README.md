@@ -157,6 +157,8 @@ python3 "$host" upgrade "$store" "$@" --approve "${approval:?}"
 
 Approval reruns the suite. Changing or omitting it invalidates this approval. The suite stays outside the deployment and is unnecessary on subsequent requests. The examples in the tests set their own policy and receive no live store data. They cannot establish the correctness of every configuration. Without `--suite` the original review still applies. Listing a test file as deployment source alone provides no test evidence.
 
+If Mica reports an error while checking or running the selected suite, the host adds `suite_sha256` to `E_TRANSACTION` (also available as `ApplicationError.suite_sha256` in Python). It identifies the file supplied for this test run. A conflict inside a test can have the same message and positions as a conflict in stored bookings. Only use positions to look up stored records when the error includes `review` and the revision and state digest still match. If neither field is present, the message alone cannot identify a snapshot.
+
 ## Run the files you reviewed
 
 Changing `a.room == b.room` to `a.room != b.room` leaves the module names, byte count and static check output unchanged. The edited rule can accept two overlapping bookings. If the source directory can change, use the [example host](../../examples/transactions/host.py) to identify a specific deployment.

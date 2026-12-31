@@ -16,6 +16,12 @@ The application work started at `f57a14c` and was integrated with `34c08ad`. Its
 
 The integrated CLI replayed both policies on one build. Each implementation passed 14 baseline and 23 final cases. Replay checks the source manifest, application files, test names, case IDs, failure codes and binary stability within the run. Different machines can produce different binary digests. Historical timings below describe the development branch.
 
+## 冲突来自哪里 / Identify the source of a conflict
+
+在 `Upgrades.test_upgrade_conflict_identifies_the_suite_or_the_reviewed_snapshot` 中，候选规则误拒恰好相隔五分钟的预约。库中只有一笔预约时，测试样例报第 1、2 笔冲突。加入第二笔后，核验库中数据时出现完全相同的 `E_REJECT` 消息。前者现在附测试文件摘要，后者仍附原有快照信息。两次均未写库或返回核准值。
+
+The candidate in this regression rejects bookings exactly five minutes apart. With one saved booking, the test reports a conflict between entries 1 and 2. After saving a second booking, the store review produces the identical `E_REJECT` message. The first error now carries `suite_sha256`. The second retains its original `review`. Both leave the database unchanged and return no approval.
+
 ## 改配置后重评同一对预约 / Change only the policy
 
 最初两份测试都只用五分钟的配置。把新预约、旧预约核验或两处的最短间隔固定为五分钟，测试仍能通过。对照真实实现和这三个候选，选取间隔五分钟的同一对预约，分别设置四、五、六分钟，检查新预约与已有预约核验。24 项对照中原有 4 次错误放行。现在只改两份 Mica 测试，就能在生成核准值前拦下这 4 次。两份测试合跑的步数从 1,779 增加到 3,140。独立的 48 次升级后请求覆盖其他间隔、两个顺序和跨房间情形，40 次放行，8 次冲突。取消后原冲突回执不变，新请求可预约。未改引擎、宿主或预约程序。

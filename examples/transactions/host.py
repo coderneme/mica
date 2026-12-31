@@ -23,6 +23,7 @@ class ApplicationError(ValueError):
         super().__init__(message)
         self.input_path = None
         self.output_path = None
+        self.suite_sha256 = None
         try:
             issue = json.loads(message)
         except (ValueError, RecursionError):
@@ -405,7 +406,12 @@ def _test_upgrade(entry, suite):
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "suite.mica"
         path.write_bytes(suite)
-        return invoke(entry, "test", suite=path)["suite_passed"]
+        try:
+            return invoke(entry, "test", suite=path)["suite_passed"]
+        except ApplicationError as error:
+            # A fixture can hit the same rejection as the stored data.
+            error.suite_sha256 = digest(suite)
+            raise
 
 
 def change(db, app, approval, *, check=None, config=None, state_change=None, set_config=None, suite=None):
@@ -652,6 +658,8 @@ if __name__ == "__main__":
                 problem["input_path"] = error.input_path
             if error.output_path is not None:
                 problem["output_path"] = error.output_path
+        if isinstance(error, ApplicationError) and error.suite_sha256 is not None:
+            problem["suite_sha256"] = error.suite_sha256
         if isinstance(error, ReviewError):
             problem["review"] = error.review
         print(json.dumps(problem), file=sys.stderr)
