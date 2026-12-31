@@ -16,6 +16,16 @@ The application work started at `f57a14c` and was integrated with `34c08ad`. Its
 
 The integrated CLI replayed both policies on one build. Each implementation passed 14 baseline and 23 final cases. Replay checks the source manifest, application files, test names, case IDs, failure codes and binary stability within the run. Different machines can produce different binary digests. Historical timings below describe the development branch.
 
+## 达标组数 / Qualifying groups
+
+两项告警原本无法单靠应用的命中行数区分。两个服务各错一次或同一账户收支相抵时，均命中两行、零组达标。[显式取组数](README.zh-CN.md#统计达标组数)后，43 个对照与 Python 按键复算及原引擎的完整报告一致。其中 26 个对照若看榜单长度会少算。另有 24 个边界用例，7 项交付，17 项按预期拒绝。查询本身拒绝空输入。需要将空输入视为放行时，由应用明确处理。
+
+可选实参多计一步。程序增加 16,560 字节。保持三参数调用，交替比较前后两个程序，从启动到核验结果，每批六对。两批单次构建审核的配对中位耗时分别少 5.5、多 71.5 微秒。一次审核 72 份清单时分别多 73.5、少 19.5 微秒。没有稳定提速。
+
+Two services failing once each and a charge fully offset by a refund both match two rows with zero qualifying groups. [Counting groups explicitly](README.md#count-qualifying-groups) agreed with an independent Python calculation and the previous engine's full report in all 43 cases. Counting ranking entries would have undercounted in 26. Another 24 boundary cases produced seven results and 17 expected refusals. The query rejects empty input. An application that accepts empty input must handle it explicitly.
+
+The optional argument costs one step. The executable grew by 16,560 bytes. For the existing three-argument call, two batches of six alternating pairs measured startup through verified output. Median paired time for a single build review fell by 5.5 µs then rose by 71.5 µs. For 72 manifests per invocation it rose by 73.5 µs then fell by 19.5 µs. There was no consistent speedup.
+
 ## 应用查询参数 / Application query parameters
 
 原来整数 7 可以传给文本条件，漏掉账号 `007`，真正的文本编号却无法传入。参数改名、多余字段和投影查询能通过检查并在空输入分支返回零。[按查询核对绑定](README.zh-CN.md#同时按文本编号和整数阈值匹配)后，这些错配都在静态检查时被拒绝。29 项独立核对中，13 个文本值的结果与旧版 JSONL 引擎和 Python 逐行计算均一致。无效分组名仍拒绝。另对构建审核的两种输入规模核对 24 项结果、用量和限额，原版与新版输出和错误字节一致。

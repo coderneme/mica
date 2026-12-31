@@ -417,6 +417,61 @@ fn main(batch: Batch) -> [int] {
         data["rows"] += "{"
         self.refused("E_SCAN", "runtime", "run", data=json.dumps(data).encode())
 
+    def test_matched_counts_groups_before_the_cutoff(self):
+        program = r"""needs stdin;
+record Params { minimum: int }
+fn main(rows: text) -> int {
+    return matched(rows, "jsonl.count_by(.service,1)\njsonl.at_least(.count,$minimum)",
+                   Params { minimum: 2 }, "groups");
+}
+"""
+        for selector in [', "groups"', '']:
+            self.entry.write_text(program.replace(', "groups"', selector))
+            self.ok("check")
+            self.refused("E_SCAN", "runtime", "run", data=b'""')
+            for keys, groups in [("ab", 0), ("aa", 1), ("aabb", 2)]:
+                rows = "".join(json.dumps({"service": k}) + "\n" for k in keys)
+                got = self.ok("run", data=json.dumps(rows).encode())
+                self.assertEqual(got, groups if selector else len(keys))
+        self.entry.write_text(program.replace(".service,1", ".service,reject_split_ties(1)"))
+        self.refused("E_SCAN", "runtime", "run", data=json.dumps(rows).encode())
+
+    def test_matched_checks_net_totals_before_returning_groups(self):
+        self.entry.write_text(r"""needs stdin;
+record Params { currency: text }
+fn main(rows: text) -> int {
+    return matched(rows,
+        "jsonl.equals(.currency,$currency)\njsonl.sum_by(.account,.amount,1)\njsonl.at_least(.sum,1)",
+        Params { currency: "EUR" }, "groups");
+}
+""")
+        self.ok("check")
+        rows = '{"account":"007","amount":25,"currency":"EUR"}\n'
+        rows += '{"account":"7","amount":25,"currency":"USD"}\n'
+        self.assertEqual(self.ok("run", data=json.dumps(rows).encode()), 1)
+        rows += '{"account":"007","amount":-25,"currency":"EUR"}\n'
+        self.assertEqual(self.ok("run", data=json.dumps(rows).encode()), 0)
+        self.refused("E_SCAN", "runtime", "run", data=json.dumps(rows + "{").encode())
+
+    def test_matched_groups_requires_a_literal_and_exact_fields(self):
+        program = r"""needs stdin;
+record Params { minimum: int }
+fn main(rows: text) -> int {
+    if rows == "" { return 0; }
+    return matched(rows, "jsonl.count_by(.service,1)\njsonl.at_least(.count,$minimum)",
+                   Params { minimum: 2 }, "groups");
+}
+"""
+        for mode in ['"top"', "rows", "1"]:
+            self.entry.write_text(program.replace('"groups"', mode))
+            issue = self.refused("E_TYPE", "static", "check")
+            self.assertIn("groups", issue["message"])
+            self.assertEqual(issue["line"], 6)
+        self.entry.write_text(program.replace("$minimum", "$min"))
+        self.refused("E_SCAN", "static", "check")
+        self.entry.write_text(program.replace(', "groups"', ', "groups", "groups"'))
+        self.refused("E_TYPE", "static", "check")
+
     def test_reuse_field_checks_the_encoded_answer(self):
         self.entry.write_text("""needs stdin;
 record Page { cursor: int }

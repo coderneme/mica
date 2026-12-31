@@ -235,8 +235,18 @@ impl Project {
                 format!("[{t}]")
             }
             Kind::Matched(args, prepared) => {
-                let [data, src, params] = args.as_slice() else {
-                    return Err(p.error("E_TYPE", "wrong argument count for matched"));
+                let (data, src, params) = match args.as_slice() {
+                    [data, src, params] => (data, src, params),
+                    [data, src, params, unit] => {
+                        if !matches!(&unit.1, Kind::Lit(Value::String(s)) if s == "groups") {
+                            return Err(unit.0.error(
+                                "E_TYPE",
+                                "use the literal \"groups\" or omit it to count matching rows",
+                            ));
+                        }
+                        (data, src, params)
+                    }
+                    _ => return Err(p.error("E_TYPE", "wrong argument count for matched")),
                 };
                 self.want(env, data, "text")?;
                 let Kind::Lit(Value::String(query)) = &src.1 else {

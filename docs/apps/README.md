@@ -66,9 +66,34 @@ printf '%s' '{"rows":"{\"account\":\"007\",\"amount\":25}\n{\"account\":\"7\",\"
 
 The run returns `1`. Raising the minimum to 30 returns `0` even though account `7` has a larger amount.
 
-- Use a literal local report query. `matched` returns the matching row count before group filters and ranking. It cannot return selected rows, wait for a reply or bind a report parameter.
+- Use a literal local report query. With three arguments, `matched` returns the matching row count before group filters and ranking. It cannot return selected rows, wait for a reply or bind a report parameter.
 - `app check` checks every call, even in branches skipped by an empty request. Supply exactly one `int` or `text` field per distinct parameter name. The query operand determines its type even without an annotation. Missing, extra or mismatched fields give a static `E_SCAN`. If you previously passed an integer to a text operand, change the record field to `text` and supply the original string. Digits lost during numeric conversion cannot be recovered.
 - A call in a loop reuses its checked template. Each iteration binds fresh values and scans its own input. Text is data, including quotes and equals signs. Value restrictions, the 4,096-byte total for `name=value` arguments and row validation still apply at runtime.
+
+## Count qualifying groups
+
+To alert on repeated errors in one service, pass the literal `"groups"` as the fourth argument. This returns the report's `groups` after checking group totals and before limiting the ranking.
+
+```sh
+dir=$(mktemp -d)
+cat > "$dir/main.mica" <<'MICA'
+needs stdin;
+record Params { minimum: int }
+fn main(rows: text) -> int {
+    return matched(rows,
+        "jsonl.count_by(.service,1)\njsonl.at_least(.count,$minimum)",
+        Params { minimum: 2 }, "groups");
+}
+MICA
+printf '%s' '"{\"service\":\"a\"}\n{\"service\":\"b\"}\n"' |
+  ./target/release/mica app run "$dir/main.mica" --allow stdin
+```
+
+The two services each failed once, so the result is `0`. Change `b` to `a` and the result is `1`. With two failures per service, the result is `2` even though the ranking shows only one service. The three-argument call counts matching rows and would return `2`, `2` and `4` respectively.
+
+For a billing review, use `jsonl.sum_by(.account,.amount,1)\njsonl.at_least(.sum,1)` and an empty parameter record. A charge of 25 and a refund of 25 on the same account give zero qualifying groups. Include both rows in the sum.
+
+The unit must be literal so that request data cannot change what a threshold compares. Each call scans once and validates the full report. A broken final row, a forbidden split tie or an unhandled empty input still fails. Calling both forms scans twice.
 
 ## Share modules across applications
 

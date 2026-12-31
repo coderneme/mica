@@ -303,6 +303,10 @@ impl<'a> Machine<'a> {
                 let rows = self.expr(env, &xs[0])?;
                 let query = self.expr(env, &xs[1])?;
                 let params = self.expr(env, &xs[2])?;
+                // Charge the optional literal just like other arguments.
+                if let Some(unit) = xs.get(3) {
+                    self.expr(env, unit)?;
+                }
                 let data = rows.as_str().unwrap();
                 let values = params
                     .as_object()
@@ -315,13 +319,17 @@ impl<'a> Machine<'a> {
                     .collect::<Vec<_>>();
                 let pairs = values.iter().map(String::as_str).collect::<Vec<_>>();
                 self.charge(p, data.len() + query.as_str().unwrap().len())?;
-                let count = prepared
+                let counts = prepared
                     .get()
                     .expect("checked matched call")
                     .bind(&pairs)
-                    .and_then(|q| q.matched(data.as_bytes()))
+                    .and_then(|q| q.counts(data.as_bytes()))
                     .map_err(|e| p.error("E_SCAN", format!("{e:#}")))?;
-                Value::from(count)
+                if xs.len() == 4 {
+                    Value::from(counts.groups)
+                } else {
+                    Value::from(counts.matched)
+                }
             }
             Kind::Call(n, xs) if n == "recover" => match self.expr(env, &xs[0]) {
                 Err(e) if e.code == "E_REJECT" => self.expr(env, &xs[1])?,
