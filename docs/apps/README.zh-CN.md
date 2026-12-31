@@ -378,7 +378,7 @@ printf '%s' 1  | python3 "$host" submit "$ledger" fresh "$@"
 
 需要区分额度归属时，使用[分配账本](../../examples/transactions/total/allocations/main.mica)。上限为 8，A 和 B 各占 4。第二次归还 A 时，B 的 4 必须保留。连续两个 `-4` 无法说明归还的是哪一笔。调用方已管理归属时，仍可使用原整数示例。
 
-运行[五项测试](../../examples/transactions/total/allocations/tests.mica)，再用新库验证。调用方先确认 A 已获分配，再取出回执中的分配编号和对应库与规则的 `contract`。
+运行[六项测试](../../examples/transactions/total/allocations/tests.mica)，再用新库验证。调用方先确认 A 已获分配，再取出回执中的分配编号和对应库与规则的 `contract`。
 
 ```sh
 (
@@ -414,6 +414,31 @@ submit_allocation check '{"op":"get","job":"B"}'
 * `take` 需要非空 ASCII 任务名和正整数用量。每个任务同时只能占一笔，重复申请返回 `duplicate`。`release` 要求任务名、编号和 `contract` 全部匹配，按原记录整笔归还。旧编号不能释放新分配。整数精度不足的客户端请使用 `--quote-wide-ints`。编号最多发到 9,007,199,254,740,991。
 * 重试使用原请求号和原请求字节。要取得新决定，连 `get` 也要换请求号。变更规则后，先核对新查询得到的 `present` 回执再归还。归还时缺少或传错 `contract` 会报错，不记回执。访问授权仍由宿主决定。排队前请固定目标库和规则。
 * 建议使用新账本。升级可以保留经核验的空列表。已存的总数即使是 `[0]`，也不能证明归属或历史编号。迁移存量前需有可信明细。保留原回执，恢复备份请用新路径。第一份新回执产生后，不能再直接回退。
+
+### 恢复额度账本
+
+较早的备份可能缺少拒绝某次申请的回执。用原请求号和原字节向副本重新提交，即使规则相同也可能获批。请先核对可信原库或独立保存的回执。缺少回执时，原决定仍然未知。
+
+恢复库开放写入前，在新路径上核验副本。把路径赋给 `restored`，把独立确认的库标识赋给 `selected`。每次恢复选用从未用过的恢复标识，在备份之外保存记录。下方示例值仅用于临时副本。
+
+```sh
+host=examples/transactions/host.py
+folder=examples/transactions/total/allocations
+set -- "$folder/main.mica" --context --expect-store "${selected:?}"
+python3 "$host" upgrade "${restored:?}" "$@" --check '{"op":"verify"}' \
+    --set-config recovery_id '"copy-1"' --suite "$folder/tests.mica"
+```
+
+核对库、当前状态、部署、配置和六项测试结果。决定切换时，把已核准的摘要赋给 `approval`，沿用刚才的参数。
+
+```sh
+python3 "$host" upgrade "${restored:?}" "$@" --check '{"op":"verify"}' \
+    --set-config recovery_id '"copy-1"' --suite "$folder/tests.mica" --approve "${approval:?}"
+```
+
+`recovery_id` 非空时，新 `take` 必须带当前 `contract`。缺失或过期时不写回执，已有回执仍可重放。调整上限时请保留恢复标识。省略或清空标识会重新允许未绑定的申请。
+
+先核清原决定。需要新决定时，用新请求号执行 `get`，核对任务和总用量，再带上返回的 `contract`，用另一个新请求号申请。新查询会记回执，结束立即回退的机会。不要给旧重试补上新摘要。这项保护无法重建丢失的回执。
 
 ## 写入前检查下一次要读取的字段
 

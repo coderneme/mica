@@ -16,6 +16,20 @@ The application work started at `f57a14c` and was integrated with `34c08ad`. Its
 
 The integrated CLI replayed both policies on one build. Each implementation passed 14 baseline and 23 final cases. Replay checks the source manifest, application files, test names, case IDs, failure codes and binary stability within the run. Different machines can produce different binary digests. Historical timings below describe the development branch.
 
+## 恢复时缺少额度回执 / Missing quota receipts after restore
+
+上限 8，A 占 4 后留一份副本。原库再给 B 分配 4，拒绝 C 的 4。副本缺少这两份回执，未绑定的 C 重试却获批准，只核对部署和配置也会如此。预先核对原库标识或在原申请中指定合同，都能防止误投。对于缺少这些条件的历史请求，[恢复时指定新标识](README.zh-CN.md#恢复额度账本)，让 Mica 拒绝未带当前合同的新申请。
+
+With a limit of 8, save a copy after A takes 4. The original then grants B another 4 and denies C's 4. Both receipts are missing in the copy. An unbound retry of C succeeds even when checking the same deployment and configuration. Pinning the original store ID or including its contract prevents this mistake. For historical requests that lack those conditions, [set a fresh recovery ID](README.md#recover-a-quota-ledger) so Mica requires the current contract on new takes.
+
+从 c873759 和当前示例各建一份账本，分别做 18 项检查。两组共拦下 12 次缺少或带错合同的写入，已有回执原样重放。核对了立即回退、调整上限、再次恢复和独立保留的原库。新增的第六项应用测试在只接受新配置、未检查合同的临时规则上报 `E_TEST`。默认配置下前一轮 82 项结果一致。
+
+Ledgers created by c873759 and by the updated example each passed 18 checks. Together they stopped 12 writes with missing or stale contracts and replayed retained receipts unchanged. Checks included immediate rollback, a limit change, another recovery ID and preservation of the original store. The sixth application test returned `E_TEST` on a temporary rule that accepted the new configuration but skipped the guard. The previous 82 checks kept their outcomes with the default policy.
+
+同一 Python 进程预先选好程序，交替比较直接申请与先查询再申请。每步都在新连接提交并重开读回。六对中后者均较慢，配对中位多 6.17 毫秒，多一份回执。此处只测新申请，未计入查找原回执、人工核对或部署时间。查询会结束立即回退，缺失的历史仍须独立查证。
+
+Six alternating pairs compared a direct take with a lookup followed by a take. One Python process staged the program ahead of time, opened a connection for each submission and reopened it to read the receipt. The second path always took longer, with a median paired increase of 6.17 ms and one extra receipt. This covers a fresh decision only. Locating historical receipts, human review and deployment were unmeasured. A new lookup closes immediate rollback. Evidence of the original decision must still come from an independent source.
+
 ## 一笔额度只能归还一次 / Release an allocation once
 
 在上限 8 的账本里，A、B 各占 4。归还 A，再用另一请求号归还 A，最后让 C 申请 5。原整数规则无法区分第二次归还 A 和首次归还 B，按新需求有两步结果不符。新示例只增加两份 `.mica` 文件，沿用原宿主和可执行文件。按[示例](README.zh-CN.md#按笔归还额度)复核，A 只能归还一次，C 被拒绝。临时去掉编号比较后，换号重新分配测试以 `E_TEST` 失败。

@@ -378,7 +378,7 @@ Read `result.accepted` and `result.total` together. The first request returns `f
 
 Use the [allocation ledger](../../examples/transactions/total/allocations/main.mica) when capacity belongs to a job. With a limit of 8 and two jobs using 4 each, a second release of A must leave B's 4 untouched. Two integer adjustments of `-4` cannot tell us which job to release. Keep the integer example for callers that already track ownership.
 
-Run the [five tests](../../examples/transactions/total/allocations/tests.mica) and try a fresh store. The first reply supplies the ticket and the store and policy contract for A. The caller checks the decision before using either value.
+Run the [six tests](../../examples/transactions/total/allocations/tests.mica) and try a fresh store. The first reply supplies the ticket and the store and policy contract for A. The caller checks the decision before using either value.
 
 ```sh
 (
@@ -414,6 +414,31 @@ Read `result.event` and `result.total`. The first two grants use 4 and 8 in tota
 * `take` requires a nonempty ASCII job ID and positive integer units. Each job can hold one allocation. A second take returns `duplicate`. `release` frees the entire recorded amount only for the matching job, ticket and contract. An old ticket cannot free a later grant. Use `--quote-wide-ints` for clients that lose integer precision. Tickets stop at 9,007,199,254,740,991.
 * Reuse the same ID and request bytes for a retry. A new decision needs a fresh ID, even for `get`. After a policy change, review a fresh `present` reply before releasing. Missing or mismatched contracts on release fail without a receipt. The host still controls access. For queued requests, pin the store and policy before dispatch.
 * Start with a new ledger. An upgrade can preserve a verified empty list. A saved total, even `[0]`, cannot establish ownership or the last ticket. Check an authoritative ledger before moving any live usage. Preserve receipts and use a new path for a restored backup. Immediate rollback closes on the first new receipt.
+
+### Recover a quota ledger
+
+An earlier backup might lack the receipt that denied a request. Sending the same ID and bytes to that copy could then allocate units. Even identical policies can have different decisions. Check the trusted original or an independently saved receipt. A missing receipt leaves the outcome unknown.
+
+Before enabling writes, review the restored copy at a new path. Set `restored` to that path and `selected` to its independently verified store ID. Use a fresh recovery ID for each restore and record it outside the backup. The sample value below is for a disposable copy.
+
+```sh
+host=examples/transactions/host.py
+folder=examples/transactions/total/allocations
+set -- "$folder/main.mica" --context --expect-store "${selected:?}"
+python3 "$host" upgrade "${restored:?}" "$@" --check '{"op":"verify"}' \
+    --set-config recovery_id '"copy-1"' --suite "$folder/tests.mica"
+```
+
+Check the store, current state, deployment, configuration and six passing tests. To accept this transition, save the reviewed digest in `approval` and keep the same arguments.
+
+```sh
+python3 "$host" upgrade "${restored:?}" "$@" --check '{"op":"verify"}' \
+    --set-config recovery_id '"copy-1"' --suite "$folder/tests.mica" --approve "${approval:?}"
+```
+
+With a nonempty `recovery_id`, new `take` requests require the current `contract`. Missing or stale contracts stop before a receipt is written. Existing receipts still replay. Keep the recovery ID when changing the limit. Omitting it or setting it to an empty string allows unbound takes again.
+
+Reconcile the original decision first. For a new decision, use a new ID for `get`, review the job and total, then use the returned `contract` with a separate new ID. A fresh query creates a receipt and closes immediate rollback. Never attach a new contract to an old retry. This guard cannot reconstruct lost receipts.
 
 ## Check a field before saving it
 

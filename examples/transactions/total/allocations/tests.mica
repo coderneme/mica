@@ -73,3 +73,16 @@ test never_wrap_a_total_or_ticket {
     return denied == Commit { state: [full], result: [Reply { event: "denied", total: max }] }
         && recover(apply([last], take("A", 1)).review, "stop") == "stop";
 }
+
+test review_takes_after_restoring_a_snapshot {
+    let policy: Limits = Limits { limit: 8, recovery_id: "copy-1" };
+    let request: Request = take("A", 4);
+    let late: Input = Input { state: [], config: policy, request: request, contract: "copy", reviewing: false };
+    let stale: Request = Request { op: "take", job: "A", units: 4, contract: "original" };
+    let current: Request = Request { op: "take", job: "A", units: 4, contract: "copy" };
+    let get: Request = Request { op: "get", job: "A" };
+    return recover(main(late).review, "stop") == "stop"
+        && recover(main(Input { state: [], config: policy, request: stale, contract: "copy", reviewing: false }).review, "stop") == "stop"
+        && main(Input { state: [], config: policy, request: get, contract: "copy", reviewing: false }) == apply([], get)
+        && main(Input { state: [], config: policy, request: current, contract: "copy", reviewing: false }) == apply([], request);
+}

@@ -2,7 +2,7 @@ needs stdin;
 
 record Allocation { job: text, ticket: int, units: int }
 record Ledger { issued: int, active: [Allocation] }
-record Limits { limit: int }
+record Limits { limit: int, recovery_id: text = "" }
 record Request { op: text, job: text = "", units: int = 0, ticket: int = 0, contract: text = "" }
 record Input { state: [Ledger], config: Limits, request: Request, contract: text, reviewing: bool }
 record Reply { event: text, total: int, ticket: int = 0, units: int = 0 }
@@ -81,6 +81,8 @@ fn main(input: Input) -> Commit {
     }
     if r.op != "take" { fail "unknown operation"; }
     if r.units <= 0 { fail "take requires positive units"; }
+    // An earlier backup may lack the receipt for an unbound take.
+    if input.config.recovery_id != "" && r.contract == "" { fail "missing reviewed contract"; }
     for item in book.active {
         if item.job == r.job {
             return Commit { state: input.state, result: [Reply { event: "duplicate", total: used }] };
