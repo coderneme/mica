@@ -641,6 +641,11 @@ class BookingTickets(StoreCase):
                               full_error=True)
             self.assertEqual(error["review"]["revision"], 2)
             self.assertIn(message, error["message"])
+            diagnostic = json.loads(error["message"])
+            if message == "conflict":
+                self.assertEqual(diagnostic["details"], {"prior_ticket": 1, "current_ticket": 2})
+            else:
+                self.assertNotIn("details", diagnostic)
         self.assertEqual(self.saved(), before)
         self.change_gap(5)
         self.sources = plain
@@ -648,6 +653,31 @@ class BookingTickets(StoreCase):
         self.call("rollback", "--approve", back["approval"])
         self.assertEqual(self.saved(), (4, *before[1:]))
         self.request("ok", self.cancel, dict(self.expected, event="cancelled"), 5)
+
+    def test_review_identifies_tickets_after_cancellation_without_closing_rollback(self):
+        plain = self.sources
+        for ticket, room, start in [(2, "B", 0), (3, "A", 40), (4, "A", 20)]:
+            op = dict(self.first, room=room, id=f"private-{ticket}", start=start, end=start + 15)
+            self.request(str(ticket), {"action": op},
+                         dict(self.expected, ticket=ticket, room=room, start=start, end=start + 15), ticket)
+        self.request("cancel", self.cancel, dict(self.expected, event="cancelled"), 5)
+        self.sources = self.checked
+        self.change_gap(5)
+        before = self.store.read_bytes()
+        with closing(host.connect(self.store, readonly=True)) as db:
+            state = host.snapshot(db)[3]
+        failure = self.call("upgrade", "--context", "--check", '{"action":{"op":"verify","id":"all"}}',
+                            "--set-config", "gap", "6", full_error=True)
+        self.assertEqual(failure["review"], {"revision": 6, "state": sha256(state).hexdigest()})
+        diag = json.loads(failure["message"])
+        self.assertEqual((diag["code"], diag["message"]), ("E_REJECT", "conflict"))
+        self.assertEqual(diag["details"], {"prior_ticket": 3, "current_ticket": 4})
+        self.assertNotIn("private-", failure["message"])
+        self.assertEqual(self.store.read_bytes(), before)
+        self.sources = plain
+        back = json.loads(self.call("rollback"))
+        self.call("rollback", "--approve", back["approval"])
+        self.assertEqual(self.saved()[0:2], (7, json.loads(state)))
 
     def test_cancel_cannot_cross_stores_with_the_same_ticket_and_revision(self):
         plain = self.sources
@@ -790,7 +820,8 @@ class BookingTickets(StoreCase):
             impact = json.loads(output)
             self.assertFalse(impact["incomplete"] or impact["truncated"])
             passed = host.invoke(entry, "test")["passed"]
-            self.assertCountEqual(passed, ["require_review_after_restore", "keep_gap_and_ticket_checks"])
+            self.assertCountEqual(passed, ["require_review_after_restore", "keep_gap_and_ticket_checks",
+                                           "review_gap_after_cancellation"])
             self.assertCountEqual(impact["tests"], passed)
 
     def test_context_distinguishes_a_text_reply_from_a_review(self):

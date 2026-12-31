@@ -8,6 +8,7 @@ record Message {
     state: [Calendar], config: CheckedPolicy, request: Intent, contract: text, reviewing: bool
 }
 record Outcome { state: [Calendar], result: [Reply], review: text = "" }
+record TicketPair { prior_ticket: int, current_ticket: int }
 
 fn verify(state: [Calendar], gap: int) -> [Calendar] {
     if gap < 0 { fail "gap must be nonnegative"; }
@@ -20,7 +21,17 @@ fn verify(state: [Calendar], gap: int) -> [Calendar] {
         let entry: Op = slot.booking;
         if entry.op != "book" || entry.id == "" || !ascii(entry.id) { fail "invalid booking"; }
         let verdict: text = admit(active, entry, gap);
-        if verdict != "booked" { fail verdict; }
+        if verdict != "booked" {
+            // A cancellation can change list positions while leaving tickets intact.
+            if verdict == "conflict" {
+                for prior in book.live {
+                    if prior.ticket < slot.ticket && conflicts(prior.booking, entry, gap) {
+                        fail verdict, TicketPair { prior_ticket: prior.ticket, current_ticket: slot.ticket };
+                    }
+                }
+            }
+            fail verdict;
+        }
         previous = slot.ticket;
         active = append(active, entry);
     }

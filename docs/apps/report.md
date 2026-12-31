@@ -90,7 +90,7 @@ python3 tests/apps/compat.py
 
 [两次独立请求](results/independent.json) 对同一房间和时段都返回 booked。普通批量程序每次从空状态开始，继续保留这个行为。现在可以选择[本地事务宿主](README.zh-CN.md#跨进程共用一个预约簿)。[新入口](../../examples/transactions/main.mica)复用同一套预约规则和状态函数。原来的两次应用变更、合并版清单和 Rust 工具链没有改动。
 
-运行 `python3 tests/apps/e2e.py` 可复核 10 组应用检查、14 组事务检查、12 组预约序号和核验检查、20 组部署切换与迁移检查。交错测试在选定步骤启动另一个独立进程，等其提交后继续。使用实际 Mica 结果和两个独立数据库连接。
+运行 `python3 tests/apps/e2e.py` 可复核 10 组应用检查、14 组事务检查、13 组预约序号和核验检查、20 组部署切换与迁移检查。交错测试在选定步骤启动另一个独立进程，等其提交后继续。使用实际 Mica 结果和两个独立数据库连接。
 
 | 场景 | 核对结果 |
 | --- | --- |
@@ -103,7 +103,7 @@ python3 tests/apps/compat.py
 
 另用没有 CLI 和应用源码的独立目录运行只读 `receipt` 查询。取消后能按原请求号和字节读回预约时的答复，未知号或不同字节被拒绝，数据库内容逐字节不变。跨构建复核中，`submit` 仍拒绝不同部署，`receipt` 返回原结果。这一步只读回历史决定。
 
-The [local host](README.md#one-booking-across-processes) keeps state and a byte-exact receipt in one SQLite transaction. The 56 end-to-end groups include 14 transaction and receipt checks, 12 booking ticket and review checks and 20 deployment and migration checks. Controlled interleavings cover stale writes and retries. Load, interruption during a write, remote services and delivery to third parties remain untested.
+The [local host](README.md#one-booking-across-processes) keeps state and a byte-exact receipt in one SQLite transaction. The 57 end-to-end groups include 14 transaction and receipt checks, 13 booking ticket and review checks and 20 deployment and migration checks. Controlled interleavings cover stale writes and retries. Load, interruption during a write, remote services and delivery to third parties remain untested.
 
 ## 保留状态的部署切换 / State-preserving upgrades
 
@@ -160,6 +160,14 @@ The [ticket example](README.md#cancel-the-booking-you-reviewed) saves two calls 
 - 固定部署时，比较两个共用预约模块的入口。无干扰、无关房间变动和原样重订各测 6 对，带核验入口从首次预约到最终状态核对的配对中位分别慢 0.49、0.71 和 0.46 ms。三种情形的回执请求和答复分别多 312、546、390 字节。未测真实负载、人的确认时间和模型成本。
 
 The [checked ticket entry](README.md#review-tickets-under-a-new-policy) requires a fresh decision after a change of rules. The host separates a normal reply, including the literal text `"compatible"`, from a review with no replies. A successful review still needs an independently approved transition. The plain entry keeps the existing request and response format.
+
+## 核验时定位预约序号 / Conflicting tickets
+
+在 `e0023b0` 上，第 4 号预约分别与第 1、2、3 号冲突，三次都只报告 `conflict`。新增查询会让立即回退失效。[核验入口](README.zh-CN.md#预览时找到冲突的预约序号)复用现有 `fail` 详情和 `conflicts`，仅在拒绝时查找第一对冲突序号。宿主和引擎保持不变。
+
+64 组独立预期包含 32 组冲突、24 组兼容和 8 组其他拒绝。覆盖同一预约与多笔冲突、取消后序号不连续和最大允许序号。三种旧库都能核准切换、原样重放、拒绝旧摘要并立即回退。2、8、16 笔兼容预约的执行步数和调用深度保持不变。加载源码增加 503 字节。已有 Python 进程每次选取模块并预览 8 笔，兼容和冲突各交替 8 对，各有 4 对更快，配对中位分别少 17.5 微秒和多 29.5 微秒。
+
+The [ticket review](README.md#identify-conflicting-tickets-during-review) identifies one pair in the reviewed snapshot. It exposes only two ticket numbers. The original unticketed example still reports positions. The change requires a new application approval. The timings do not establish a speedup.
 
 ## 选错预约簿 / Cancelling in the wrong store
 

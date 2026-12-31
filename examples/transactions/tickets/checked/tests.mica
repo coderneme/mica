@@ -33,3 +33,18 @@ test keep_gap_and_ticket_checks {
             == [Reply { event: "present", ticket: 1, room: "A", start: 0, end: 15 }]
         && recover(submit(first.state, policy, wrong).review, "stopped") == "stopped";
 }
+
+test review_gap_after_cancellation {
+    let late: Op = Op { op: "book", id: "late", room: "A", start: 20, end: 35 };
+    let early: Op = Op { op: "book", id: "early", room: "A", start: 0, end: 15 };
+    let saved: Calendar = Calendar { issued: 5, live: [
+        Slot { ticket: 2, booking: late }, Slot { ticket: 5, booking: early }
+    ] };
+    let check: Intent = Intent { action: Op { op: "verify", id: "all" } };
+    let good: Message = Message { state: [saved], request: check, config: CheckedPolicy { gap: 5 },
+                                  contract: "", reviewing: true };
+    let bad: Message = Message { state: [saved], request: check, config: CheckedPolicy { gap: 6 },
+                                 contract: "", reviewing: true };
+    return main(good) == Outcome { state: [saved], result: [], review: "compatible" }
+        && recover(main(bad).review, "rejected") == "rejected";
+}

@@ -184,6 +184,16 @@ printf '{"action":{"op":"cancel","id":"a"},"ticket":1,"contract":"%s"}' "$contra
 - New receipts include the active contract. It covers the open database path, a stored instance ID, the executable, selected modules, mode and exact configuration bytes. The application requires it on cancellation. During an upgrade check `contract` is empty. A preview issues no active contract.
 - The digest grants no authority. An old lookup ID can replay an old answer or one without a contract. Use a new request ID and review the current booking. Never attach a new digest automatically. Within the same store, restoring the original program and configuration restores their digest. Use `--if-revision` as well if any intervening change should invalidate the decision.
 
+### Identify conflicting tickets during review
+
+When increasing the gap, the checked entry reviews active bookings in stored order. If ticket 4 is the first rejected booking and ticket 3 is its first conflicting predecessor, decode the JSON in the error's `message` to see these details.
+
+```json
+{"details":{"prior_ticket":3,"current_ticket":4}}
+```
+
+Tickets can have gaps after cancellations. Check `review.revision` and `review.state` in the same trusted store, then find the records by ticket number. List positions may have changed. Previewing leaves immediate rollback available. Submitting a fresh `get` creates an application receipt and closes that window. A diagnostic never authorizes cancellation. Changing the checked source also requires a reviewed deployment.
+
 ### Move or restore a ticket store
 
 The host assigns a random 16-byte identifier in `mica_store` when it first enables context, in the same transaction as initialization or approved activation. A policy rollback retains it. To upgrade from the earlier context protocol at `ea24e8d`, use the preview and approval steps above with the current checked sources and your intended configuration. Keep the prior host and files for immediate rollback. Old receipts remain readable.
