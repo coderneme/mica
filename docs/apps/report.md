@@ -16,6 +16,12 @@ The application work started at `f57a14c` and was integrated with `34c08ad`. Its
 
 The integrated CLI replayed both policies on one build. Each implementation passed 14 baseline and 23 final cases. Replay checks the source manifest, application files, test names, case IDs, failure codes and binary stability within the run. Different machines can produce different binary digests. Historical timings below describe the development branch.
 
+## 改配置后重评同一对预约 / Change only the policy
+
+最初两份测试都只用五分钟的配置。把新预约、旧预约核验或两处的最短间隔固定为五分钟，测试仍能通过。对照真实实现和这三个候选，选取间隔五分钟的同一对预约，分别设置四、五、六分钟，检查新预约与已有预约核验。24 项对照中原有 4 次错误放行。现在只改两份 Mica 测试，就能在生成核准值前拦下这 4 次。两份测试合跑的步数从 1,779 增加到 3,140。独立的 48 次升级后请求覆盖其他间隔、两个顺序和跨房间情形，40 次放行，8 次冲突。取消后原冲突回执不变，新请求可预约。未改引擎、宿主或预约程序。
+
+The initial suites always used a five-minute policy. They passed when new bookings, review of saved bookings or both always used five minutes. We compared those three variants and the original with the same two bookings five minutes apart. We tried required gaps of four, five and six minutes for both decisions. Changing only the two Mica tests caught all four false acceptances among these 24 checks before approval. Running both suites together rose from 1,779 to 3,140 steps. A separate 48 requests after upgrade covered other gaps, both booking orders and different rooms. Forty succeeded and eight conflicted. After cancellation the original conflict replayed and a fresh request succeeded. The engine, host and booking code stayed unchanged.
+
 ## 升级前的独立测试 / Independent upgrade tests
 
 三种候选改动都能保留现有预约。它们分别在新请求中忽略间隔、拒绝恰好达标的预约、确认取消却仍占用时段。仅核验现有状态，三者都能生成预览。[单独选择测试](README.zh-CN.md#升级前验证新请求)后，三种错误均在核准前被拦住。只检查取消重订仍会漏掉等号错误。候选程序自带测试时，外部文件若只有辅助函数也会被拒绝。

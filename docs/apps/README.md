@@ -122,7 +122,7 @@ These commands work on the selected sources without opening a store. Keep the fi
 
 ## Test the candidate before upgrading
 
-A policy can accept every saved booking and still mishandle the next one. The [original tests](../../examples/transactions/tests.mica) exercise a rejection, cancellation and retry. Run them alongside the [candidate's tests](../../examples/transactions/checked/tests.mica) for the five-minute boundary.
+A policy can accept every saved booking and still mishandle the next one. The [original tests](../../examples/transactions/tests.mica) exercise a rejection, cancellation and retry. Run them alongside the [candidate's tests](../../examples/transactions/checked/tests.mica) with the same bookings five minutes apart. They should fit a five-minute policy and conflict under six minutes, in either order.
 
 ```sh
 m=./target/release/mica

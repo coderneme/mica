@@ -122,7 +122,7 @@ set -- --module "$dir/calendar.mica" --module examples/apps/booking/rules.mica
 
 ## 升级前验证新请求
 
-已有预约可以全部通过核验，新请求仍可能被错误放行。[原入口的测试](../../examples/transactions/tests.mica)验证拒绝、取消与重新预约。把它交给候选程序，连同[候选程序自己的测试](../../examples/transactions/checked/tests.mica)一起核对五分钟的边界。
+已有预约可以全部通过核验，新请求仍可能被错误放行。[原入口的测试](../../examples/transactions/tests.mica)验证拒绝、取消与重新预约。把它交给候选程序，连同[候选程序自己的测试](../../examples/transactions/checked/tests.mica)一起核对相隔五分钟的同一对预约。要求五分钟时允许，改为六分钟时冲突，颠倒预约顺序也一样。
 
 ```sh
 m=./target/release/mica
