@@ -242,7 +242,7 @@ class StoreCase(unittest.TestCase):
             (ROOT / "docs/apps/results/independent.json").read_bytes())]
 
     def call(self, *args, data=b"", error=False, program=host.__file__, full_error=False):
-        sources = [] if args[0] == "receipt" else self.sources
+        sources = [] if args[0] in ("receipt", "change-receipt") else self.sources
         cmd = [sys.executable, program, args[0], self.store, *args[1:], *sources]
         p = subprocess.run(cmd, input=data, capture_output=True, cwd=self.folder, timeout=10)
         if error or full_error:
@@ -1004,6 +1004,63 @@ fn main(i: Input) -> Result {
         self.assertEqual(self.saved(), (4, *old[1:]))
         self.request("middle", dict(self.first, start=15, end=30, id="third"), "booked", 5)
 
+    def test_same_target_does_not_identify_the_committed_approval(self):
+        self.sources = self.target
+        update = (*self.proposal[:3], "--set-config", "gap", "15")
+        full = json.loads(self.call(*self.proposal))
+        field = json.loads(self.call(*update))
+        self.assertEqual(full["target_config"], field["target_config"])
+        key = field["approval"]
+        self.assertNotEqual(full["approval"], key)
+        before = self.store.read_bytes()
+        self.assertIn("no committed change", self.call("change-receipt", key, error=True))
+        self.assertEqual(self.store.read_bytes(), before)
+        answer = self.call(*update, "--approve", key)
+        self.assertEqual(json.loads(answer), dict(field, applied=True))
+        self.assertIn("already active", self.call(*self.proposal, "--approve", full["approval"], error=True))
+        reader = self.folder / "reader/examples/transactions/host.py"
+        reader.parent.mkdir(parents=True)
+        shutil.copyfile(host.__file__, reader)
+        before = self.store.read_bytes()
+        self.assertEqual(self.call("change-receipt", key, program=reader), answer)
+        self.call("change-receipt", full["approval"], error=True)
+        self.call("change-receipt", key[:12], error=True)
+        self.call("receipt", key, data=b"{}", error=True)
+        self.assertEqual(self.store.read_bytes(), before)
+        self.sources = self.old
+        back = self.preview("rollback")
+        restored = self.call("rollback", "--approve", back)
+        # Client request IDs and change approvals have independent histories.
+        booked = self.request(key, self.first, "booked", 3)
+        before = self.store.read_bytes()
+        self.assertEqual(self.call("receipt", key, data=host.encode(self.first)), booked)
+        self.assertEqual(self.call("change-receipt", key), answer)
+        self.assertEqual(self.call("change-receipt", back), restored)
+        self.assertEqual(self.store.read_bytes(), before)
+
+    def test_only_the_winning_change_has_a_receipt(self):
+        self.sources = self.target
+        field = (*self.proposal[:3], "--set-config", "gap", "15")
+        winner = self.preview(*field)
+        pending = self.preview(*self.proposal)
+        original = host.evaluate
+        replies = []
+
+        def competing_approval(*args):
+            reviewed = original(*args)
+            replies.append(self.call(*field, "--approve", winner))
+            return reviewed
+
+        with host.application(self.sources) as app, closing(host.connect(self.store)) as db:
+            with patch.object(host, "evaluate", competing_approval):
+                with self.assertRaisesRegex(ValueError, "changed during review"):
+                    host.change(db, app, pending, check=self.proposal[2].encode(),
+                                config=self.proposal[4].encode())
+            self.assertEqual(db.total_changes, 0)
+            self.assertIsNone(host.change_receipt(db, pending))
+            self.assertEqual([host.change_receipt(db, winner)], replies)
+            self.assertEqual(host.snapshot(db)[1:], (b'{"gap":15}', 1, b"[]", 0))
+
     def test_stale_approval_and_intervening_receipt(self):
         self.request("first", self.first, "booked", 1)
         self.sources = self.target
@@ -1074,8 +1131,11 @@ fn main(i: Input) -> Result {
         self.call("rollback", "--migrate-state", source, target, error=True)
         back = ("rollback", "--migrate-state", target, source)
         self.call(*back, "--approve", preview["approval"], error=True)
-        self.call(*back, "--approve", self.preview(*back))
+        rollback = self.preview(*back)
+        restored = self.call(*back, "--approve", rollback)
         self.assertEqual(self.saved(), (3, *old[1:]))
+        self.assertEqual(self.call("change-receipt", rollback), restored)
+        self.assertEqual(json.loads(self.call("change-receipt", preview["approval"])), applied)
         self.assertEqual(self.call("submit", "first", data=raw), reply)
         self.request("next", dict(self.second, start=15, end=30), "booked", 4)
 

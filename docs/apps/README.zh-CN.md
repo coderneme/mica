@@ -281,7 +281,7 @@ python3 "$host" upgrade "$store" "$@" --check "$probe" --config "$policy" --appr
 printf '%s' "$b" | python3 "$host" submit "$store" r4 "$@"
 ```
 
-切换提交为第 4 版。重试 `r4` 仍然返回第 3 版的原答复。新请求改用带核对的入口和相同模块。在生成任何新回执之前，可以用原程序和原文件预览回退到紧邻的上一部署。
+切换提交为第 4 版。重试 `r4` 仍然返回第 3 版的原答复。新请求改用带核对的入口和相同模块。在生成任何新的应用请求回执之前，可以用原程序和原文件预览回退到紧邻的上一部署。
 
 ```sh
 set -- examples/transactions/main.mica examples/apps/booking/rules.mica examples/apps/booking/state.mica
@@ -294,11 +294,24 @@ python3 "$host" rollback "$store" "$@"
 python3 "$host" rollback "$store" "$@" --approve "$return_approval"
 ```
 
-回退后第 5 版使用原规则和配置。重放旧答复不影响回退。即使新请求仅查询当前状态或遭到业务拒绝，只要新增回执就不能再回退。下一次切换会替换唯一的回退点。请独立保留原件，只选择一个权威数据库处理提交。
+回退后第 5 版使用原规则和配置。重放旧答复不影响回退。即使新请求仅查询当前状态或遭到业务拒绝，只要新增应用请求回执就不能再回退。下一次切换会替换唯一的回退点。请独立保留原件，只选择一个权威数据库处理提交。
 
 - `upgrade` 需要明确的 JSON 检查请求。省略 `--config` 沿用原配置字节。默认情况下，受信任的应用应返回 `"compatible"` 和完整原状态，宿主对编码后的状态逐字节核对。必须独立审阅业务核验逻辑，简单回传原状态无法证明规则兼容。
 - 核准范围涵盖数据库路径、原部署和候选部署、两份配置、状态、下一版编号、最后一条回执的序号和检查请求原始字节。摘要标识经审阅的切换，操作权限仍由宿主和数据库访问控制决定。保留可信原库，回执只追加。
 - 写事务开始后再次核对快照。数据库变化就要重新审阅。部署变更也会推进版本号，旧的在途计算随之失效。历史回执保留原请求号和原字节。上述命令不改变原状态，不能自动删除冲突记录或迁移外部操作。
+
+### 找回升级或回退的答复
+
+两份核准可能得到相同配置。提交前先保存预览和完整的 `approval`。若答复丢失，在权威库中按核准值只读查询。接上例，两条命令分别返回第 4 版升级和第 5 版回退的原答复。
+
+```sh
+python3 "$host" change-receipt "$store" "$approval"
+python3 "$host" change-receipt "$store" "$return_approval"
+```
+
+宿主在切换部署的同一事务中记录变更回执。变更回执和应用请求回执分别保存。查询两类回执都不会运行应用、写入数据或影响立即回退。Python 调用 `host.change_receipt(db, approval)` 返回答复原字节，查不到时返回 `None`。
+
+回执只能证明这段历史里发生过这次变更。依据当前状态做决定前仍需重新核实。命令查不到回执时非零退出，标准输出为空。旧宿主没有记录变更回执，备份也可能早于变更。先核清缺失的记录，再决定是否授权新的变更。示例不会自动清理回执。
 
 ## 给旧预约补上人数
 
@@ -324,7 +337,7 @@ new_state=$(booking_state_digest '[{"end":120,"id":"b","op":"book","room":"A","s
 python3 "$host" upgrade "$store" "$@" --check "$probe" --migrate-state "$old_state" "$new_state"
 ```
 
-核对 `state`、`target_state`、部署和配置，审阅通过后把本次 `approval` 填入 `migration_approval`。升级时，候选程序还要用同样的请求重新检查新状态，返回原样和 `"compatible"`。第 6 版生效后，重放 `r4` 仍得到第 3 版的答复。在创建任何新回执之前可以反向核对两份摘要，预览回退。
+核对 `state`、`target_state`、部署和配置，审阅通过后把本次 `approval` 填入 `migration_approval`。升级时，候选程序还要用同样的请求重新检查新状态，返回原样和 `"compatible"`。第 6 版生效后，重放 `r4` 仍得到第 3 版的答复。在创建任何新的应用请求回执之前可以反向核对两份摘要，预览回退。
 
 ```sh
 python3 "$host" upgrade "$store" "$@" --check "$probe" --migrate-state "$old_state" "$new_state" --approve "$migration_approval"

@@ -135,6 +135,20 @@ def receipt(db, key, raw):
     return found[1]
 
 
+def change_receipt(db, approval):
+    """Look up a committed transition. Older hosts left no such evidence."""
+    if not re.fullmatch(r"[0-9a-f]{64}", approval):
+        raise ValueError("expected a complete approval digest")
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='mica_changes'").fetchone():
+        return None
+    row = db.execute("SELECT response FROM mica_changes WHERE approval=?", (approval,)).fetchone()
+    return row[0] if row else None
+
+
+def change_response(report):
+    return json.dumps(report).encode() + b"\n"
+
+
 def uses_context(identity):
     version = json.loads(identity)[0]
     if version not in ("v1", CONTEXT_VERSION):
@@ -410,6 +424,11 @@ def change(db, app, approval, *, check=None, config=None, state_change=None, set
         # Advancing the revision also invalidates in-flight proposals from older hosts.
         db.execute("UPDATE snapshot SET deployment=?,config=?,revision=?,state=? WHERE id=1",
                    (target, config, rev + 1, next_state))
+        # Store this decision atomically. A change must not count as the first
+        # application request after an upgrade and close the rollback window.
+        db.execute("CREATE TABLE IF NOT EXISTS mica_changes "
+                   "(approval TEXT PRIMARY KEY, response BLOB NOT NULL) WITHOUT ROWID")
+        db.execute("INSERT INTO mica_changes VALUES(?,?)", (expected, change_response(report)))
     return report
 
 
@@ -440,10 +459,20 @@ def main():
     history = sub.add_parser("receipt", help="read a past response from the selected store only")
     history.add_argument("store", type=Path)
     history.add_argument("request_id")
+    changes = sub.add_parser("change-receipt", help="read a committed upgrade or rollback by approval")
+    changes.add_argument("store", type=Path)
+    changes.add_argument("approval")
     for command in ("init", "submit", "upgrade", "rollback"):
         sub.choices[command].add_argument("--context", action="store_true",
                                           help="supply the contract digest and separate review from replies")
     args = parser.parse_args()
+    if args.action == "change-receipt":
+        with closing(connect(args.store, readonly=True)) as db:
+            saved = change_receipt(db, args.approval)
+        if saved is None:
+            raise ValueError("no committed change receipt for this approval")
+        sys.stdout.buffer.write(saved)
+        return
     if args.action == "receipt":
         raw = sys.stdin.buffer.read(INPUT_LIMIT + 1)
         validate(args.request_id, raw)
@@ -469,7 +498,7 @@ def main():
                     options["set_config"] = (field, value.encode())
             with closing(connect(args.store, readonly=args.approve is None)) as db:
                 report = change(db, app, args.approve, **options)
-            print(json.dumps(report))
+            sys.stdout.buffer.write(change_response(report))
         else:
             raw = sys.stdin.buffer.read(INPUT_LIMIT + 1)
             with closing(connect(args.store)) as db:

@@ -90,7 +90,7 @@ python3 tests/apps/compat.py
 
 [两次独立请求](results/independent.json) 对同一房间和时段都返回 booked。普通批量程序每次从空状态开始，继续保留这个行为。现在可以选择[本地事务宿主](README.zh-CN.md#跨进程共用一个预约簿)。[新入口](../../examples/transactions/main.mica)复用同一套预约规则和状态函数。原来的两次应用变更、合并版清单和 Rust 工具链没有改动。
 
-运行 `python3 tests/apps/e2e.py` 可复核 10 组应用检查、14 组事务检查、12 组预约序号和核验检查、18 组部署切换与迁移检查。交错测试在选定步骤启动另一个独立进程，等其提交后继续。使用实际 Mica 结果和两个独立数据库连接。
+运行 `python3 tests/apps/e2e.py` 可复核 10 组应用检查、14 组事务检查、12 组预约序号和核验检查、20 组部署切换与迁移检查。交错测试在选定步骤启动另一个独立进程，等其提交后继续。使用实际 Mica 结果和两个独立数据库连接。
 
 | 场景 | 核对结果 |
 | --- | --- |
@@ -103,7 +103,7 @@ python3 tests/apps/compat.py
 
 另用没有 CLI 和应用源码的独立目录运行只读 `receipt` 查询。取消后能按原请求号和字节读回预约时的答复，未知号或不同字节被拒绝，数据库内容逐字节不变。跨构建复核中，`submit` 仍拒绝不同部署，`receipt` 返回原结果。这一步只读回历史决定。
 
-The [local host](README.md#one-booking-across-processes) keeps state and a byte-exact receipt in one SQLite transaction. The 54 end-to-end groups include 14 transaction and receipt checks, 12 booking ticket and review checks and 18 deployment and migration checks. Controlled interleavings cover stale writes and retries. Load, interruption during a write, remote services and delivery to third parties remain untested.
+The [local host](README.md#one-booking-across-processes) keeps state and a byte-exact receipt in one SQLite transaction. The 56 end-to-end groups include 14 transaction and receipt checks, 12 booking ticket and review checks and 20 deployment and migration checks. Controlled interleavings cover stale writes and retries. Load, interruption during a write, remote services and delivery to third parties remain untested.
 
 ## 保留状态的部署切换 / State-preserving upgrades
 
@@ -116,6 +116,16 @@ The [local host](README.md#one-booking-across-processes) keeps state and a byte-
 - 立即回退恢复前一部署，版本号向前推进。重放先前请求不写入。即使只新增一条冲突回执也会拒绝回退。
 
 The [walkthrough](README.md#change-a-policy-without-losing-bookings) uses one live store. Preview and application both validate the candidate against the current state. Deployment changes advance the revision without changing any booking or original receipt. The previous snapshot supports a single immediate rollback. Incompatible records require a separate decision by the host.
+
+## 切换答复丢失 / Lost change responses
+
+在 `c3de13b` 上，整份替换配置或只设置间隔都能得到相同的目标字节。分别让两份核准先提交，数据库各表内容完全相同。两份核准重试都报告部署已生效，无法区分谁提交成功。[变更回执](README.zh-CN.md#找回升级或回退的答复)将原答复和生效的核准值一起保存。过期、未提交或只预览的操作没有回执。
+
+16 种组合共核对 64 项，覆盖两种宿主上下文、两种提交顺序、不同检查原文或不同配置操作，以及新应用请求是否已阻止回退。另用旧宿主和新宿主交替写入、重放和回退，8 项核对均通过。没有推断旧核准是否生效。
+
+已有 Python 进程内交替测量 8 对升级、立即回退和核对原预约回执的完整流程，包含两次预览和两次提交。保存变更回执后有 3 对更快，配对中位墙钟多 0.159 ms，CPU 多 0.109 ms。每个新建样例库多占 4 KiB。另测只读开库查询并核对原升级答复，中位 0.100 ms。未测长期增长和真实部署负载。
+
+The [change receipt](README.md#recover-a-lost-upgrade-or-rollback-response) identifies the approved transition even after a later rollback. The tests distinguish concurrent approvals for identical target bytes, confirm the original response across a migration and isolate application request IDs from approvals. Older hosts leave gaps in this history.
 
 ## 迟到的取消请求 / Delayed cancellations
 
@@ -185,7 +195,7 @@ The [field update](README.md#change-just-the-gap) preserves the recovery ID when
 
 四组检查覆盖补充默认人数、精确回退、新回执阻止过期操作、重复转换错误和核验期间发生的独立取消。取消提交后，原提案不能覆盖空出的时段。历史重试保留原答复。原请求号改带新字段会被拒绝。超宽整数追加程序第一次输出符合预期，第二次重复追加，宿主拒绝提交。
 
-The [migration example](README.md#add-a-seat-count-to-existing-bookings) requires a reviewed pair of digests and a separate approval. The old application can resume with its original state only before a new receipt. The host retains one return point. A migration that needs an external write, multiple databases or an application unable to decode the original state is outside this example.
+The [migration example](README.md#add-a-seat-count-to-existing-bookings) requires a reviewed pair of digests and a separate approval. The old application can resume with its original state only before a new application receipt. The host retains one return point. A migration that needs an external write, multiple databases or an application unable to decode the original state is outside this example.
 
 ## 复用输入缓冲区 / Reused buffers
 

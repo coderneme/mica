@@ -281,7 +281,7 @@ python3 "$host" upgrade "$store" "$@" --check "$probe" --config "$policy" --appr
 printf '%s' "$b" | python3 "$host" submit "$store" r4 "$@"
 ```
 
-The switch commits at revision 4. Retrying `r4` still returns the original response at revision 3. For new submissions use the checked entry and its modules. To return to the immediately preceding deployment before creating **any** new receipt, supply the original files and executable.
+The switch commits at revision 4. Retrying `r4` still returns the original response at revision 3. For new submissions use the checked entry and its modules. To return to the immediately preceding deployment before creating **any** new application receipt, supply the original files and executable.
 
 ```sh
 set -- examples/transactions/main.mica examples/apps/booking/rules.mica examples/apps/booking/state.mica
@@ -299,6 +299,19 @@ Rollback restores the previous rules and configuration at revision 5. Replaying 
 - `upgrade` takes an explicit JSON check request. Omitting `--config` retains the exact configuration bytes. By default the trusted application must return `"compatible"` and the unchanged list of records. The host checks the encoded state byte for byte. A program that simply echoes the state cannot establish business compatibility. Review its validation logic independently.
 - Approval binds the store path, current and target deployments, both configurations, the state, the next revision, the last receipt number and the exact check bytes. An approval identifies a reviewed transition. Access to the host and store controls who may authorize it. Keep the store and its append-only receipt history intact.
 - A write transaction checks the snapshot again. A changed store requires a fresh review. The revision advances on deployment changes too, invalidating pending proposals. Receipts keep their original IDs and bytes. The commands above preserve state. They cannot discard conflicting records or migrate external effects.
+
+### Recover a lost upgrade or rollback response
+
+Two approvals can reach the same configuration. Keep the preview and its full `approval` before submitting it. If the response is lost, look up that approval in the authoritative store. After the walkthrough above, these commands return the original responses at revisions 4 and 5 respectively.
+
+```sh
+python3 "$host" change-receipt "$store" "$approval"
+python3 "$host" change-receipt "$store" "$return_approval"
+```
+
+The host records a change receipt in the same transaction as the switch. It keeps this history separate from application requests. Reading either receipt runs no application, writes nothing and leaves any immediate rollback available. In Python, `host.change_receipt(db, approval)` returns the response bytes or `None` for a missing receipt.
+
+A receipt proves a past decision in this history. Check current state separately before acting. Missing receipts give a nonzero exit and empty stdout. Older hosts did not record switches and a backup may predate them. Reconcile missing evidence before authorizing another change. The example keeps receipts indefinitely.
 
 ## Add a seat count to existing bookings
 
@@ -324,7 +337,7 @@ new_state=$(booking_state_digest '[{"end":120,"id":"b","op":"book","room":"A","s
 python3 "$host" upgrade "$store" "$@" --check "$probe" --migrate-state "$old_state" "$new_state"
 ```
 
-Check `state`, `target_state`, both deployments and configurations. After review set `migration_approval` to this preview's `approval`. The candidate must also accept the target under the same check, returning it unchanged with `"compatible"`. After revision 6 takes effect, retrying `r4` still gives the response from revision 3. Before any new receipt, reverse the digests to preview rollback.
+Check `state`, `target_state`, both deployments and configurations. After review set `migration_approval` to this preview's `approval`. The candidate must also accept the target under the same check, returning it unchanged with `"compatible"`. After revision 6 takes effect, retrying `r4` still gives the response from revision 3. Before any new application receipt, reverse the digests to preview rollback.
 
 ```sh
 python3 "$host" upgrade "$store" "$@" --check "$probe" --migrate-state "$old_state" "$new_state" --approve "$migration_approval"
