@@ -679,6 +679,8 @@ def main():
     history = sub.add_parser("receipt", help="read a past response from the selected store only")
     history.add_argument("store", type=Path)
     history.add_argument("request_id")
+    history.add_argument("--match-retry", action="store_true",
+                         help="match both original conditions, including any omitted revision or policy")
     history.add_argument("--if-revision", type=int, action="append",
                          help="require this condition on the original request")
     history.add_argument("--unguarded", dest="if_revision", action="append_const", const=None,
@@ -728,8 +730,12 @@ def main():
         raw = sys.stdin.buffer.read(INPUT_LIMIT + 1)
         validate(args.request_id, raw)
         with selected_store(readonly=True) as db:
-            saved = receipt(db, args.request_id, raw, if_revision=revision if args.if_revision else _ANY,
-                            if_policy=args.if_policy, quote_wide_ints=args.quote_wide_ints)
+            options = dict(if_policy=args.if_policy, quote_wide_ints=args.quote_wide_ints)
+            if args.match_retry:
+                saved = replay(db, args.request_id, raw, revision, **options)
+            else:
+                condition = revision if args.if_revision else _ANY
+                saved = receipt(db, args.request_id, raw, if_revision=condition, **options)
         if saved is None:
             raise ValueError("no committed receipt for this request ID")
         sys.stdout.buffer.write(saved)

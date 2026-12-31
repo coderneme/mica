@@ -1191,6 +1191,12 @@ class Transactions(StoreCase):
         self.assertEqual(json.loads(release)["result"], {"accepted": True, "total": 9})
         self.assertEqual(self.call("submit", "queued", *flags, data=b"1"), denied)
         self.assertEqual(self.call("receipt", "queued", *flags[1:], data=b"1"), denied)
+        # History can match a subset of conditions. A retry must match their absence too.
+        self.assertEqual(self.call("receipt", "queued", "--unguarded", data=b"1"), denied)
+        exact = ("receipt", "queued", "--match-retry")
+        self.assertIn("policy", self.call(*exact, data=b"1", error=True))
+        self.assertEqual(self.call(*exact, *flags[1:], data=b"1"), denied)
+        self.assertEqual(self.call("receipt", "start", "--match-retry", data=b"10"), first)
         self.assertEqual(self.saved()[:2], (3, [9]))
         fresh = self.call("submit", "fresh", *flags, data=b"1")
         self.assertEqual(json.loads(fresh)["result"], {"accepted": True, "total": 10})
@@ -2463,6 +2469,8 @@ fn main(x: Input) -> Commit {
         self.assertEqual(self.call("receipt", "near", *policy, data=near), original)
         self.assertEqual(self.call("receipt", "near", *policy, "--unguarded", data=near), original)
         self.assertEqual(self.call("receipt", "near", data=near), original)
+        self.assertEqual(self.call("receipt", "near", "--match-retry", *policy, data=near), original)
+        self.assertIn("policy", self.call("receipt", "near", "--match-retry", data=near, error=True))
         for args in [("submit", "late", *policy), ("submit", "near", *current),
                      ("submit", "near"), ("receipt", "near", *current),
                      ("receipt", "first", *policy), ("submit", "late", *policy, *current)]:
@@ -2476,6 +2484,12 @@ fn main(x: Input) -> Commit {
         self.assertEqual(self.call("receipt", "late", *current, data=near), accepted)
         self.assertEqual(self.call("receipt", "late", "--if-revision", "4", data=near), accepted)
         self.assertIn("revision", self.call("receipt", "late", *current, "--unguarded", data=near, error=True))
+        before = self.store.read_bytes()
+        exact = ("receipt", "late", "--match-retry")
+        self.assertIn("revision", self.call(*exact, *current, data=near, error=True))
+        self.assertIn("policy", self.call(*exact, "--if-revision", "4", data=near, error=True))
+        self.assertEqual(self.call(*exact, *current, "--if-revision", "4", data=near), accepted)
+        self.assertEqual(self.store.read_bytes(), before)
 
     def check_policy_at_another_store(self, selected, policy):
         # Same deployment, policy and revision. Only the intended room is busy.

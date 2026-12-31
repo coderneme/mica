@@ -16,6 +16,12 @@ The application work started at `f57a14c` and was integrated with `34c08ad`. Its
 
 The integrated CLI replayed both policies on one build. Each implementation passed 14 baseline and 23 final cases. Replay checks the source manifest, application files, test names, case IDs, failure codes and binary stability within the run. Different machines can produce different binary digests. Historical timings below describe the development branch.
 
+## 历史查询和重试条件 / History and retry conditions
+
+预约和按笔分配各核对 16 种组合。原提交和查询分别选择不附条件、只附版本、只附策略或两者都附。固定请求号和原字节，普通历史查询命中 18 次，其中 10 次省略了原有条件。[只读核对重试](README.zh-CN.md#只读核对重试条件)只命中完全一致的 8 次。32 次结果与按条件是否存在独立计算的预期、Python `replay` 和原部署下的实际重试一致。库文件保持原字节。另用只有宿主和数据库的目录核对 14 项，包括宽整数、错误目标库和重复条件。
+
+For bookings and allocations, both the original and the lookup used one of four combinations of revision and policy conditions. Of 32 lookups with matching IDs and bytes, history returned 18 results. Ten omitted an original condition. [Matching a retry](README.md#match-a-retry-without-submitting-it) returned the eight exact matches. All 32 decisions agreed with an independent comparison, Python `replay` and actual retries on the original deployment. Database bytes were unchanged. Fourteen additional checks used only the host and store, including wide integers, a different store ID and repeated conditions.
+
 ## 保留改名前的调用位置 / Keep the location of a stale reference
 
 在临时副本中分别只改带编号预约的 `applyRequest` 和分配账本的 `usage` 定义。用 `context` 和 `impact` [查询旧名](README.zh-CN.md#改名后找出旧引用)，原先四次都指向入口第 1 行。现在四次均与静态检查一致，分别指向第 71、62 行。修复后原有测试全部通过。另核对 30 次查询，10 次补上引用，20 次保持原有输出字节。更换[工具链](results/current-freeze.json)后要重新核准部署。

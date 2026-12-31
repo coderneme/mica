@@ -406,6 +406,18 @@ printf '%s' 1  | python3 "$host" submit "$ledger" fresh "$@"
 
 一起读取 `result.accepted` 和 `result.total`。首次请求返回第 2 版的 `false, 10`。释放一个单位后返回第 3 版的 `true, 9`。重试 `queued` 仍得到第 2 版的拒绝。只有 `fresh` 占用释放的额度，返回第 4 版的 `true, 10`。原请求 `start` 的回执仍以数字表示结果。按每个请求当时审阅的返回类型读取。接收方无法精确表示宽整数时，加上 `--quote-wide-ints`。
 
+### 只读核对重试条件
+
+沿用上例，在同一可信库中核对 `queued` 的原请求号、输入字节和条件。使用原先审阅的策略摘要。
+
+```sh
+printf '%s' 1 | python3 "$host" receipt "$ledger" queued --match-retry --if-policy "${target:?}" "${target_config:?}"
+```
+
+这会返回第 2 版的拒绝答复。此处省略 `--if-policy` 会失败，标准输出为空。加上 `--match-retry` 后，省略 `--if-policy` 或 `--if-revision` 表示原请求也必须没有相应条件。普通 `receipt` 只按给出的条件筛选历史。`--unguarded` 只核对原请求没有版本条件。
+
+目标库可能变化时请同时用 `--expect-store`。只读查询不执行应用，无法证明当前仍有可用额度。备份中查不到回执也不能证明请求从未提交。
+
 ## 按笔归还额度
 
 需要区分额度归属时，使用[分配账本](../../examples/transactions/total/allocations/main.mica)。上限为 8，A 和 B 各占 4。第二次归还 A 时，B 的 4 必须保留。连续两个 `-4` 无法说明归还的是哪一笔。调用方已管理归属时，仍可使用原整数示例。

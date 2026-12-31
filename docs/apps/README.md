@@ -406,6 +406,18 @@ printf '%s' 1  | python3 "$host" submit "$ledger" fresh "$@"
 
 Read `result.accepted` and `result.total` together. The first request returns `false, 10` at revision 2. Releasing one unit returns `true, 9` at revision 3. Retrying `queued` gives the original denial at revision 2. Only `fresh` consumes the available unit, returning `true, 10` at revision 4. The original `start` receipt still has a numeric result. Use the reviewed response type for each request. Add `--quote-wide-ints` for consumers that cannot represent wide integers.
 
+### Match a retry without submitting it
+
+To check the earlier `queued` request, use the original request ID, input bytes and conditions in the same trusted store. Continue the example above with the reviewed policy.
+
+```sh
+printf '%s' 1 | python3 "$host" receipt "$ledger" queued --match-retry --if-policy "${target:?}" "${target_config:?}"
+```
+
+This returns the denial at revision 2. Omitting `--if-policy` here fails with empty stdout. With `--match-retry`, leaving out `--if-policy` or `--if-revision` requires that the original request also omitted that condition. Without `--match-retry`, `receipt` filters history only by the conditions you specify. `--unguarded` checks only the absence of a revision condition.
+
+Use `--expect-store` if the destination can change. This read-only lookup runs no application and says nothing about current availability. A missing receipt in a backup does not prove the request was never committed.
+
 ## Release one allocation
 
 Use the [allocation ledger](../../examples/transactions/total/allocations/main.mica) when capacity belongs to a job. With a limit of 8 and two jobs using 4 each, a second release of A must leave B's 4 untouched. Two integer adjustments of `-4` cannot tell us which job to release. Keep the integer example for callers that already track ownership.
