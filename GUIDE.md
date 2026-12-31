@@ -1843,15 +1843,18 @@ python3 examples/decision.py
 
 Keep calls with positive units, total those units by tool and review the top three. Five calls in the [log](examples/usage.jsonl) qualify across four tools. Summing `.units` picks `build`, `lint` and `test`. Summing `.duration_ms` instead passes the same filter and type checks, but `format, lint` takes the place of `test` on the list.
 
-The [review host](examples/field_check.rs) keeps a trusted rule. It can compile that rule once and compare proposals before opening any input. On success, run the exact candidate that passed.
+The [review host](examples/field_check.rs) compiles its own ranking rule once. For a fixed ranking, run it directly. For a rewrite, compare the compiled proposal with that rule before opening the log. Run the proposal that passed. Propagate compilation and comparison errors. The next log still has to pass its own input checks.
 
 ```rust
 use mica::Program;
 
 const TOOLS: &str = "jsonl.at_least(.units, 1)\njsonl.sum_by(.tool, .units, 3)";
 let approved = Program::compile(TOOLS)?;
-let program = Program::compile(source)?;
-program.require_same_plan(&approved)?;
+let check_rewrite = |program: Program| -> anyhow::Result<Program> {
+    program.require_same_plan(&approved)?;
+    Ok(program)
+};
+let ranking = check_rewrite(Program::compile(source)?)?;
 ```
 
 For policies that allow several plans, compare against each permitted plan or inspect the individual fields with `Program::report_spec()`.

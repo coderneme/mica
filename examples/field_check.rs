@@ -109,7 +109,8 @@ fn repair_hint(program: &Program) -> &'static str {
     "check the full plan"
 }
 
-fn tools_for_review<'a>(source: &str, open: impl FnOnce() -> &'a [u8]) -> Result<Vec<String>> {
+// Run the fixed rule or a rewrite already approved by the host.
+fn tools_for_review(program: &Program, log: &[u8]) -> Result<Vec<String>> {
     #[derive(Deserialize)]
     struct Tool {
         key: String,
@@ -119,10 +120,7 @@ fn tools_for_review<'a>(source: &str, open: impl FnOnce() -> &'a [u8]) -> Result
         top: Vec<Tool>,
     }
 
-    let program = Program::compile_for(source, usage)?;
-    let approved = Program::compile_for(TOOLS, usage)?;
-    program.require_same_plan(&approved)?;
-    let report: Report = serde_json::from_slice(&program.run(open())?)?;
+    let report: Report = serde_json::from_slice(&program.run(log)?)?;
     Ok(report.top.into_iter().map(|tool| tool.key).collect())
 }
 
@@ -150,7 +148,8 @@ fn main() -> Result<()> {
             decision.as_deref().unwrap_or("hold")
         );
     }
-    println!("tools for review | {:?}", tools_for_review(TOOLS, || LOG)?);
+    let ranking = Program::compile_for(TOOLS, usage)?;
+    println!("tools for review | {:?}", tools_for_review(&ranking, LOG)?);
     Ok(())
 }
 
@@ -222,6 +221,10 @@ jsonl.at_least(.sum, 9)"#;
 #[test]
 fn check_ranking_before_opening_input() -> Result<()> {
     let approved = Program::compile_for(TOOLS, usage)?;
+    let check_rewrite = |program: Program| -> Result<Program> {
+        program.require_same_plan(&approved)?;
+        Ok(program)
+    };
     for source in [
         TOOLS.replace(".tool, .units", ".tool, .duration_ms"),
         TOOLS.replace(".tool", ".stage"),
@@ -240,21 +243,29 @@ fn check_ranking_before_opening_input() -> Result<()> {
         assert_eq!(proposal.match_conditions(), approved.match_conditions());
         assert_eq!(proposal.matched(LOG)?, 5);
         let mut opened = false;
-        let result = tools_for_review(&source, || {
+        let result = check_rewrite(proposal).and_then(|rule| {
             opened = true;
-            LOG
+            tools_for_review(&rule, LOG)
         });
         assert!(!opened && result.is_err(), "{source} gave {result:?}");
     }
-    let threshold = TOOLS.replace(".units, 1)", ".units, 0)");
-    assert!(tools_for_review(&threshold, || panic!("opened input")).is_err());
-    let wire = format!("jsonl.read(\"quote_wide\")\n{TOOLS}");
-    assert!(tools_for_review(&wire, || panic!("opened input")).is_err());
-    assert_eq!(tools_for_review(TOOLS, || LOG)?, ["build", "lint", "test"]);
+    for source in [
+        TOOLS.replace(".units, 1)", ".units, 0)"),
+        format!("jsonl.read(\"quote_wide\")\n{TOOLS}"),
+    ] {
+        assert!(check_rewrite(Program::compile_for(&source, usage)?).is_err());
+    }
+
+    // Approve the spelling change once. Every log still has to validate.
+    let proposal = Program::compile_for(&TOOLS.replace(", ", ","), usage)?;
+    let ranking = check_rewrite(proposal)?;
+    let expected = ["build", "lint", "test"];
+    assert_eq!(tools_for_review(&approved, LOG)?, expected);
+    assert_eq!(tools_for_review(&ranking, LOG)?, expected);
     let free = br#"{"tool":"test","units":0}"#;
-    assert!(tools_for_review(TOOLS, || free)?.is_empty());
+    assert!(tools_for_review(&ranking, free)?.is_empty());
     let incomplete = [LOG, br#"{"tool":"test"}"#].concat();
-    let error = tools_for_review(TOOLS, || &incomplete).unwrap_err();
+    let error = tools_for_review(&ranking, &incomplete).unwrap_err();
     assert!(format!("{error:#}").contains("row 9"));
     Ok(())
 }

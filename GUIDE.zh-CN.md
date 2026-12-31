@@ -1843,15 +1843,18 @@ python3 examples/decision.py
 
 只看用量为正的调用，按工具累计用量，送审前三名。[工具日志](examples/usage.jsonl)里有五条这样的记录，涉及四个工具。按 `.units` 求和，入选的是 `build`、`lint`、`test`。误把求和列写成 `.duration_ms`，筛选和字段类型检查都通过，`test` 却被 `format, lint` 挤出前三。
 
-[复核示例](examples/field_check.rs)由宿主独立提供可信规则。可以先编译一次，打开输入之前用它核对候选脚本。通过后直接运行刚核对过的程序。
+[复核示例](examples/field_check.rs)把宿主自己的排名规则编译一次。排名规则固定时直接运行。收到改写时，先编译候选程序，与可信规则核对，通过后再打开日志，运行刚核准的候选程序。编译或核对失败就停止。复用程序时，每份新日志仍要单独校验。
 
 ```rust
 use mica::Program;
 
 const TOOLS: &str = "jsonl.at_least(.units, 1)\njsonl.sum_by(.tool, .units, 3)";
 let approved = Program::compile(TOOLS)?;
-let program = Program::compile(source)?;
-program.require_same_plan(&approved)?;
+let check_rewrite = |program: Program| -> anyhow::Result<Program> {
+    program.require_same_plan(&approved)?;
+    Ok(program)
+};
+let ranking = check_rewrite(Program::compile(source)?)?;
 ```
 
 允许多种计划时，逐一与获准的计划比较，或用 `Program::report_spec()` 检查各项要求。
