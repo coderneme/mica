@@ -181,8 +181,14 @@ printf '{"action":{"op":"cancel","id":"a"},"ticket":1,"contract":"%s"}' "$contra
 
 - Pass `--context` when selecting this deployment, including on `init` for a fresh checked store. In Python use `host.application(paths, context=True)`. The choice is part of deployment identity. A rollback selects the **previous** entry and its original mode. The read-only `receipt` command needs neither.
 - The host adds `reviewing` and `contract` alongside `state`, `config` and `request`. The application returns state plus a `result` list and a `review` string. An ordinary run must supply one reply and an empty review. An upgrade check must supply no replies and exactly `"compatible"`. Existing state and approval checks still apply.
-- New receipts include the active contract. It covers the executable, selected modules, mode and exact configuration bytes. The application requires it on cancellation. An old lookup ID can replay an old answer or one without a contract. Use a new ID to review the current rules. Never attach a new digest automatically.
-- The digest grants no authority and does not identify a store. Returning to identical files and configuration restores the same digest. Add `--if-revision` when any intervening state or deployment change should invalidate a decision.
+- New receipts include the active contract. It covers the open database path, a stored instance ID, the executable, selected modules, mode and exact configuration bytes. The application requires it on cancellation. During an upgrade check `contract` is empty. A preview issues no active contract.
+- The digest grants no authority. An old lookup ID can replay an old answer or one without a contract. Use a new request ID and review the current booking. Never attach a new digest automatically. Within the same store, restoring the original program and configuration restores their digest. Use `--if-revision` as well if any intervening change should invalidate the decision.
+
+### Move or restore a ticket store
+
+The host assigns a random 16-byte identifier in `mica_store` when it first enables context, in the same transaction as initialization or approved activation. A policy rollback retains it. To upgrade from the earlier context protocol at `ea24e8d`, use the preview and approval steps above with the current checked sources and your intended configuration. Keep the prior host and files for immediate rollback. Old receipts remain readable.
+
+**Restore a backup at a fresh path.** A backup can contain the same instance ID and reuse an earlier ticket number at the same revision. Returning it to the original path can make a delayed cancellation valid again. Select one authoritative file, reconcile missing receipts and outstanding writes, and review the restored bookings with fresh lookup IDs. Moving a store changes the contract for new decisions. A matching historical receipt still returns its original bytes.
 
 ## Change a policy without losing bookings
 

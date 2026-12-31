@@ -33,7 +33,7 @@ fn main(input: Message) -> Outcome {
         return Outcome { state: verify(input.state, input.config.gap), review: "compatible", result: [] };
     }
     if request.action.op == "cancel" && request.contract == "" { fail "missing reviewed contract"; }
-    if request.contract != "" && request.contract != input.contract { fail "review the new policy"; }
+    if request.contract != "" && request.contract != input.contract { fail "review the store and policy"; }
     let action: Request = Request { action: request.action, ticket: request.ticket };
     let answer: Commit = applyRequest(Input { state: input.state, config: input.config, request: action });
     return Outcome { state: answer.state, result: [answer.result] };

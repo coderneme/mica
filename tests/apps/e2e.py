@@ -611,7 +611,7 @@ class BookingTickets(StoreCase):
         self.change_gap(10)
         before = self.store.read_bytes()
         self.assertEqual(self.call("submit", "look", "--context", data=lookup), seen)
-        for data, message in [(intent, "new policy"), (host.encode(self.cancel), "missing reviewed"),
+        for data, message in [(intent, "store and policy"), (host.encode(self.cancel), "missing reviewed"),
                               (b'{"action":{"op":"verify","id":"all"}}', "unknown operation")]:
             self.assertIn(message, self.call("submit", "late", "--context", data=data, error=True))
         self.assertIn("deployment", self.call("submit", "wrong", data=lookup, error=True))
@@ -648,6 +648,61 @@ class BookingTickets(StoreCase):
         self.call("rollback", "--approve", back["approval"])
         self.assertEqual(self.saved(), (4, *before[1:]))
         self.request("ok", self.cancel, dict(self.expected, event="cancelled"), 5)
+
+    def test_cancel_cannot_cross_stores_with_the_same_ticket_and_revision(self):
+        plain = self.sources
+        self.sources = self.checked
+        self.change_gap(5)
+        first = self.store
+        lookup = host.encode({"action": {"op": "get", "id": "first"}})
+        observed = json.loads(self.call("submit", "look", "--context", data=lookup))
+        intent = host.encode(dict(self.cancel, contract=observed["contract"]))
+        self.store = self.folder / "second.sqlite"
+        self.sources = plain
+        self.call("init")
+        self.request("book", {"action": dict(self.first, room="B")}, dict(self.expected, room="B"), 1)
+        self.sources = self.checked
+        self.change_gap(5)
+        other = json.loads(self.call("submit", "look", "--context", data=lookup))
+        self.assertEqual(other["revision"], observed["revision"])
+        self.assertEqual(other["result"], dict(observed["result"], room="B"))
+        before = self.store.read_bytes()
+        args = ("submit", "cancel", "--context", "--if-revision", str(observed["revision"]))
+        self.assertIn("review", self.call(*args, data=intent, error=True))
+        self.assertEqual(self.store.read_bytes(), before)
+        self.assertNotEqual(other["contract"], observed["contract"])
+        self.store = first
+        reply = self.call(*args, data=intent)
+        self.assertEqual(json.loads(reply)["result"], dict(self.expected, event="cancelled"))
+        self.assertEqual(self.call(*args, data=intent), reply)
+
+    def test_ticket_contract_checks_both_the_file_history_and_location(self):
+        self.sources = self.checked
+        self.store = self.folder / "original.sqlite"
+        path = self.store
+        lookup = host.encode({"action": {"op": "get", "id": "first"}})
+
+        def start(room):
+            self.call("init", "--context")
+            book = host.encode({"action": dict(self.first, room=room)})
+            self.call("submit", "first", "--context", data=book)
+            return self.call("submit", "read", "--context", data=lookup)
+
+        seen = start("A")
+        intent = host.encode(dict(self.cancel, contract=json.loads(seen)["contract"]))
+        self.store = self.folder / "moved.sqlite"
+        path.rename(self.store)
+        self.assertEqual(self.call("submit", "read", "--context", data=lookup), seen)
+        self.assertIn("review", self.call("submit", "late", "--context", data=intent, error=True))
+        self.store = path
+        other = start("B")
+        self.assertNotEqual(json.loads(seen)["contract"], json.loads(other)["contract"])
+        before = self.store.read_bytes()
+        self.assertIn("review", self.call("submit", "late", "--context", data=intent, error=True))
+        self.assertEqual(self.store.read_bytes(), before)
+        accepted = host.encode(dict(self.cancel, contract=json.loads(other)["contract"]))
+        reply = self.call("submit", "fresh", "--context", data=accepted)
+        self.assertEqual(json.loads(reply)["result"]["room"], "B")
 
     def test_context_distinguishes_a_text_reply_from_a_review(self):
         entry = self.folder / "main.mica"

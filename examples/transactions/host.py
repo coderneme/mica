@@ -12,6 +12,7 @@ import sys
 CLI = Path(__file__).resolve().parents[2] / "target/release/mica"
 INPUT_LIMIT = 1 << 20
 SOURCE_LIMIT = 65536
+CONTEXT_VERSION = "v3"
 
 
 class ReviewError(ValueError):
@@ -67,7 +68,7 @@ def application(paths, *, context=False):
         if not entry.is_file():
             raise ValueError("missing main.mica")
         # Keep the host, executable and store in trusted locations.
-        identity = encode(["v2" if context else "v1", executable_digest(), sorted(files.items())])
+        identity = encode([CONTEXT_VERSION if context else "v1", executable_digest(), sorted(files.items())])
         yield entry, identity
 
 
@@ -119,6 +120,8 @@ def initialize(path, app, config):
         db.execute("CREATE TABLE receipts (id TEXT PRIMARY KEY NOT NULL, "
                    "request BLOB NOT NULL, response BLOB NOT NULL)")
         db.execute("INSERT INTO snapshot VALUES(1,?,?,0,?)", (identity, config, b"[]"))
+        if uses_context(identity):
+            identify_store(db)
 
 
 def receipt(db, key, raw):
@@ -131,10 +134,39 @@ def receipt(db, key, raw):
     return found[1]
 
 
-def contract_id(identity, config):
-    if json.loads(identity)[0] == "v2":
-        return digest(encode([digest(identity), digest(config)]))
-    return None
+def uses_context(identity):
+    version = json.loads(identity)[0]
+    if version not in ("v1", CONTEXT_VERSION):
+        raise ValueError("unsupported transaction context")
+    return version == CONTEXT_VERSION
+
+
+def identify_store(db):
+    # Allocate once, in the transaction that first enables context. A rollback
+    # keeps this identity. Copies of the same file still share its history.
+    db.execute("CREATE TABLE IF NOT EXISTS mica_store (id INTEGER PRIMARY KEY CHECK(id=1), "
+               "instance BLOB NOT NULL)")
+    db.execute("INSERT OR IGNORE INTO mica_store VALUES(1,randomblob(16))")
+
+
+def store_id(db, *, required=False):
+    path = db.execute("PRAGMA database_list").fetchone()[2]
+    if not path:
+        raise ValueError("expected a file-backed store")
+    encoded = os.fsencode(path)
+    if not required and not db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='mica_store'").fetchone():
+        return digest(encoded)
+    row = db.execute("SELECT instance FROM mica_store WHERE id=1").fetchone()
+    if not row or not isinstance(row[0], bytes) or len(row[0]) != 16:
+        raise ValueError("missing store identity")
+    return digest(encoded + b"\0" + row[0])
+
+
+def contract_id(db, identity, config):
+    if not uses_context(identity):
+        return None
+    return digest(encode([store_id(db, required=True), digest(identity), digest(config)]))
 
 
 def evaluate(entry, state, config, raw, contract=None, reviewing=False):
@@ -196,7 +228,7 @@ def submit(db, app, key, raw, *, if_revision=None):
                 return saved
             if if_revision is not None and if_revision != revision:
                 raise ValueError("state revision changed, review the current state")
-        contract = contract_id(identity, config)
+        contract = contract_id(db, identity, config)
         updated, result = evaluate(entry, state, config, raw, contract)
         with db:
             db.execute("BEGIN IMMEDIATE")
@@ -281,7 +313,8 @@ def change(db, app, approval, *, check=None, config=None, state_change=None):
         if (active, policy) == (target, config):
             raise ValueError("deployment and configuration already active")
         try:
-            contract = contract_id(target, config)
+            # No active contract is issued during a read-only preview.
+            contract = "" if uses_context(target) else None
             next_state, result = evaluate(entry, state, config, check, contract, True)
         except ValueError as error:
             raise ReviewError(error, rev, state) from error
@@ -294,8 +327,7 @@ def change(db, app, approval, *, check=None, config=None, state_change=None):
                 raise ValueError("migration must be stable when checking the target state")
 
     # Receipts are append-only. Even a business refusal can advance their high-water mark.
-    path = db.execute("PRAGMA database_list").fetchone()[2]
-    report = dict(action=action, store=digest(os.fsencode(path)), revision=rev + 1,
+    report = dict(action=action, store=store_id(db), revision=rev + 1,
                   deployment=digest(active), config=digest(policy), state=digest(state),
                   last_receipt=last, target=digest(target), target_config=digest(config),
                   check=digest(check) if check is not None else None)
@@ -312,6 +344,8 @@ def change(db, app, approval, *, check=None, config=None, state_change=None):
         if snapshot(db) != before:
             raise ValueError("store changed during review, obtain a new approval")
         if action == "upgrade":
+            if uses_context(target):
+                identify_store(db)
             db.execute("CREATE TABLE IF NOT EXISTS mica_previous "
                        "(id INTEGER PRIMARY KEY CHECK(id=1), deployment BLOB, config BLOB, "
                        "revision INTEGER, state BLOB, last_receipt INTEGER)")
