@@ -175,6 +175,8 @@ fn lex(file: &str, src: &str) -> Result<Vec<Token>> {
 struct Parser {
     tokens: std::vec::IntoIter<Token>,
     now: Token,
+    // Byte just past the last consumed token, before any following comments.
+    end: usize,
     deps: Set<String>,
 }
 impl Parser {
@@ -186,7 +188,9 @@ impl Parser {
     }
     fn take(&mut self) -> String {
         let next = self.tokens.next().expect("non-EOF token");
-        std::mem::replace(&mut self.now, next).word
+        let token = std::mem::replace(&mut self.now, next);
+        self.end = token.pos.offset + token.word.len();
+        token.word
     }
     fn eat(&mut self, w: &str) -> bool {
         if self.peek() == w {
@@ -443,6 +447,7 @@ impl Project {
         let mut p = Parser {
             tokens,
             now,
+            end: 0,
             deps: Set::new(),
         };
         let mut imports = Map::new();
@@ -488,11 +493,11 @@ impl Project {
                 p.need("->")?;
                 p.ty()?
             };
-            let sig_end = p.at().offset;
+            let sig_end = p.end;
             let body = if record { vec![] } else { p.block(0)? };
             let def = Def {
-                signature: src[pos.offset..sig_end].trim().into(),
-                source: src[pos.offset..p.at().offset].trim().into(),
+                signature: src[pos.offset..sig_end].into(),
+                source: src[pos.offset..p.end].into(),
                 pos,
                 fields,
                 result,

@@ -16,6 +16,12 @@ The application work started at `f57a14c` and was integrated with `34c08ad`. Its
 
 The integrated CLI replayed both policies on one build. Each implementation passed 14 baseline and 23 final cases. Replay checks the source manifest, application files, test names, case IDs, failure codes and binary stability within the run. Different machines can produce different binary digests. Historical timings below describe the development branch.
 
+## 限制局部上下文的范围 / Keep context within a definition
+
+分配账本的 `usage` 展开正文原先包含下一函数的说明，查询输出从 1714 字节增到 1804 字节。在预约示例副本里为下一条记录加注释，`CheckedPolicy` 的查询输出也从 736 字节增到 792 字节。按各自没有这段注释时的输出大小设置上限，`context` 和 `impact` 四次都失败。用[更新后的工具链](results/current-freeze.json)重查，四次均返回与无相邻注释时相同的字节。另核对八组源码中的 24 个定义，包含中文、字符串、行末、文件末尾和两种换行。输入源码仍按全文计量，运行结果和测试报告未变。未测模型用量。
+
+The expanded `usage` body in the allocation ledger included the next function's comment, raising the report from 1,714 to 1,804 bytes. Adding a comment for the next record in a booking copy raised the `CheckedPolicy` report from 736 to 792 bytes. At the original output limits, both `context` and `impact` failed in both examples. All four now match the output without the adjacent comment byte for byte. Checks covered 24 definitions across eight sources, including Unicode, strings, end of file and both LF and CRLF. Full source limits, execution results and test reports held. Model usage was not measured.
+
 ## 历史查询和重试条件 / History and retry conditions
 
 预约和按笔分配各核对 16 种组合。原提交和查询分别选择不附条件、只附版本、只附策略或两者都附。固定请求号和原字节，普通历史查询命中 18 次，其中 10 次省略了原有条件。[只读核对重试](README.zh-CN.md#只读核对重试条件)只命中完全一致的 8 次。32 次结果与按条件是否存在独立计算的预期、Python `replay` 和原部署下的实际重试一致。库文件保持原字节。另用只有宿主和数据库的目录核对 14 项，包括宽整数、错误目标库和重复条件。

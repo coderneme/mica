@@ -424,7 +424,27 @@ fn qualifies(n: int) -> bool {
         self.entry.write_text("".join(imports[:-1]) + SMALL)
         self.assertEqual(len(self.ok("check", *flags[:-2])["modules"]), 32)
 
+    def check_definition_boundaries(self):
+        record = 'record Label { name: text = "页 // }" }'
+        signature = "fn main(x: Label) -> text"
+        function = signature + " // inside\n{ return x.name; }"
+        source = f"needs stdin;\n{record}\n{function}\n"
+        self.entry.write_text(source)
+        limit = len(self.invoke("context", "Label", grant=False).stdout)
+        annotated = source.replace(record, record + " // about main") + "// end of file"
+        self.entry.write_text(annotated)
+        label = self.ok("context", "Label", "--output-bytes", str(limit), grant=False)
+        self.assertEqual(label["signature"], record)
+        limited = self.refused("E_LIMIT", "runtime", "context", "Label", "--output-bytes", str(limit - 1))
+        self.assertTrue(limited["impact"]["truncated"])
+        main = self.ok("impact", "main", "--expand", grant=False)
+        self.assertEqual(main["dependencies"][0]["signature"], record)
+        self.assertEqual(main["signature"], signature)
+        self.assertEqual(main["source"], function)
+        self.assertEqual(self.ok("check")["entry"], signature)
+
     def test_scope_and_mutation(self):
+        self.check_definition_boundaries()
         shutil.copytree(APPS / "booking", self.folder, dirs_exist_ok=True)
         (self.folder / "other.mica").write_text(
             'fn unrelated(n: int) -> text { return "' + "UNRELATED" * 2100 + '"; }\n')
