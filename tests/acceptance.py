@@ -3137,6 +3137,24 @@ return report(run, review, reply)"""
         self.assertEqual([r["key"] for r in job["summary"]["top"]], ["build"])
         self.assertTrue(m.tool("resolve", id="amounts", request=job["request"], answer="review build")["committed"])
 
+        # No per-group counts. Switching two subtotals still preserves
+        # the grand total and order, but 6 and 8 cannot add up to 10.
+        totals = "jsonl.sum_by(.tool,.units,all)"
+        old = baseline('jsonl.require_range(.units,0,10)\n'
+                       'jsonl.require_row(.tool == "build",.units == 6)\n'
+                       'jsonl.require_row(.tool == "build",.units == 8)\n' + totals,
+                       b'{"tool":"build","units":6}\n{"tool":"build","units":8}\n'
+                       b'{"tool":"lint","units":5}\n{"tool":"lint","units":5}')
+        build, lint = old["top"]
+        wrong = dict(old, top=[dict(build, key="lint"), dict(lint, key="build")])
+        source = totals + "\njsonl.above(.sum,same_metric($prior))"
+        pin = m.tool("check", script=source, args=[arg(old)], pin=True)
+        why = "reference require_row 2 cannot fit all required .units values in group sum 10"
+        self.assertIn(why, self.cli("check", "-e", source, "--arg", arg(wrong), code=1)["error"])
+        with self.assertRaisesRegex(ValueError, why):
+            m.tool("check", script=source, args=[arg(wrong)], pin=True)
+        self.assertEqual(self.cli("check", "-e", source, "--pin", "--arg", arg(old)), pin)
+
         # Two distinct successful stages leave room for one failure.
         # The indicator has a population. For count_if, web needs at least
         # three of the six rows to reach 180 at no more than 60 per row.

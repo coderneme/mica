@@ -4847,6 +4847,69 @@ jsonl.require_row(.stage == "test",.units == 60)"#;
         }
     }
 
+    // The hit count leaves the group size open. Two hits must both
+    // cost 3, so a required 2 makes a subtotal of 6 impossible.
+    let rules = r#"jsonl.require_range(.units,0,3)
+jsonl.require_row(.tool == "build",.units == 2)
+jsonl.require_row(.tool == "build",.units == 3)"#;
+    let counted = "jsonl.group_by(.tool,.units,.sum,all,count_if(.units > 2))";
+    let data = br#"{"tool":"build","units":2}
+{"tool":"build","units":3}
+{"tool":"lint","units":3}
+{"tool":"lint","units":3}
+{"tool":"lint","units":0}"#;
+    let good = history(rules, counted, data)?;
+    let mut swapped = good.clone();
+    assert_eq!(swapped["top"][0]["sum"], 6);
+    swapped["top"][0]["key"] = json!("build");
+    swapped["top"][1]["key"] = json!("lint");
+    let query = Template::compile(&format!("{counted}\njsonl.above(.sum,same_metric($old))"))?;
+    let bind = |r: &Value| query.bind(&[&format!("old={r}")]);
+    bind(&good)?;
+    let err = bind(&swapped).err().expect("two hits leave no room for 2");
+    assert!(format!("{err:#}").contains("required .units values in group sum 6"));
+    bind(&good)?;
+
+    // The amounts and hits fit separately. With a required 4, build
+    // must use 2,4,4 to reach 10 with two hits. Lint can only use 2,4.
+    // Neither can take the sixth row after the swap.
+    let rules = r#"jsonl.require_range(.units,2,5)
+jsonl.require_row(.tool == "build",.units == 2)
+jsonl.require_row(.tool == "build",.units == 4)"#;
+    let data = br#"{"tool":"build","units":2}
+{"tool":"build","units":4}
+{"tool":"lint","units":2}
+{"tool":"lint","units":2}
+{"tool":"lint","units":3}
+{"tool":"lint","units":3}"#;
+    let mut moved = history(rules, counted, data)?;
+    bind(&moved)?;
+    moved["top"][0]["key"] = json!("build");
+    moved["top"][1]["key"] = json!("lint");
+    let err = bind(&moved).err().expect("no place for the sixth row");
+    assert!(format!("{err:#}").contains("too few places for all matched rows"));
+    moved["rows"] = json!(5);
+    moved["matched"] = json!(5);
+    bind(&moved)?;
+
+    // A required 1 and a sum of 3 need two rows in each group. Neither
+    // group may spend the other's second row.
+    let rules = r#"jsonl.require_range(.units,1,3)
+jsonl.require_row(.tool == "build",.units == 1)
+jsonl.require_row(.tool == "lint",.units == 1)"#;
+    let data = br#"{"tool":"build","units":1}
+{"tool":"build","units":2}
+{"tool":"lint","units":1}
+{"tool":"lint","units":2}"#;
+    let mut report = history(rules, costs, data)?;
+    let query = Template::compile(&format!("{costs}\njsonl.above(.sum,per_group($old))"))?;
+    let bind = |r: &Value| query.bind(&[&format!("old={r}")]);
+    bind(&report)?;
+    report["rows"] = json!(3);
+    report["matched"] = json!(3);
+    let err = bind(&report).err().expect("missing fourth charge");
+    assert!(format!("{err:#}").contains("required .units values in group sum 3"));
+
     // A required value can belong to a different group or to a hidden
     // record. Neither one has to contribute to the first group's sum.
     let either = amounts.replace(".tool == \"build\",", "");

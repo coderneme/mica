@@ -444,15 +444,15 @@ fn misses_fit(low: i128, high: i128, skip: i128, residual: i128, misses: i128) -
 // Reserve the known hits before bounding the number of remaining rows.
 fn rows_for_sum(
     count: u32,
-    sum: i64,
+    sum: i128,
     bounds: IntegerBounds,
     hit: Option<HitAmounts>,
-    group_size: Option<u32>,
+    rows: RowBudget,
 ) -> Result<(i128, i128, i128, bool)> {
     let mut low = i128::from(bounds.min);
     let mut high = i128::from(bounds.max);
     let mut excluded = None;
-    let mut residual_max = i128::from(sum);
+    let mut residual_max = sum;
     let mut residual_min = residual_max;
     let (hits, error) = if let Some(hit) = hit {
         let n = i128::from(count);
@@ -478,9 +478,13 @@ fn rows_for_sum(
     } else {
         (0, BAD_SUM)
     };
-    // Even a key with no hits and a zero sum needs one matching row.
-    let mut least = i128::from(count.max(1)) - hits;
-    let mut most = if high < low { 0 } else { i128::from(MAX_ROWS) };
+    // A complete group needs at least one row. After subtracting
+    // required amounts, zero remaining rows is also a valid answer.
+    let mut least = i128::from(count.max(rows.min)) - hits;
+    let mut most = i128::from(rows.max) - hits;
+    if high < low {
+        most = most.min(0);
+    }
 
     // Each inequality is factor * remaining_rows <= limit. Euclidean
     // division rounds down for a positive factor and up for a negative
@@ -496,13 +500,6 @@ fn rows_for_sum(
     let mut odd_step = 1;
     let mut can_shrink = true;
     if let Some(skip) = excluded {
-        // A known population must work exactly. Otherwise tighten the
-        // row bounds shared by all groups, without enumerating rows.
-        if let Some(rows) = group_size {
-            let misses = i128::from(rows) - hits;
-            least = least.max(misses);
-            most = most.min(misses);
-        }
         ensure!(least <= most, error);
         let fits = |n| misses_fit(low, high, skip, residual_max, n);
         // With only two even endpoints, every residual must be even.
@@ -713,20 +710,46 @@ struct Contribution {
     amount: i64,
     total: i64,
     bounds: IntegerBounds,
+    // The test and reported count when the amount alone decides a hit.
+    hits: Option<(IntegerBounds, u32)>,
+}
+
+impl Contribution {
+    fn remaining_rows(
+        &self,
+        previous: i128,
+        used_hits: u32,
+        available: RowBudget,
+    ) -> Option<RowBudget> {
+        let rest = i128::from(self.total) - previous - i128::from(self.amount);
+        let (count, hit) = match self.hits {
+            Some((test, count)) => {
+                let used = used_hits + u32::from(test.contains(self.amount));
+                (count.checked_sub(used)?, Some(HitAmounts::fixed(test)))
+            }
+            None => (0, None),
+        };
+        let (min, max, ..) = rows_for_sum(count, rest, self.bounds, hit, available).ok()?;
+        // Both endpoints lie in the supplied row budget.
+        Some(RowBudget {
+            min: min as u32,
+            max: max as u32,
+        })
+    }
 }
 
 // One record can satisfy any number of declarations. Different exact
 // values of the same field, however, need separate records. Charge them
 // to a group only after ruling out every other group.
 #[cold]
-fn check_required(rows: &[RequiredRow], mut spare: u32) -> Result<()> {
+fn check_required(rows: &[RequiredRow], mut spare: u32, mut excess: i128) -> Result<()> {
     #[derive(PartialEq)]
     enum Exact<'a> {
         Text(&'a str),
         Int(i64),
     }
-    // Store the extra rows each distinct demand needs above the
-    // group minimum. The largest demand is reserved once per group.
+    // Each entry keeps the group's tightened row bounds at that point.
+    // Different fields can share rows. Charge only the change in bounds.
     let mut seen = Vec::new();
     for row in rows {
         let index = row.index;
@@ -749,12 +772,15 @@ fn check_required(rows: &[RequiredRow], mut spare: u32) -> Result<()> {
             let mut note = |field, value, part: Option<&Contribution>| -> Result<()> {
                 let mut needed = 1;
                 let mut previous = 0i128;
-                let mut reserved = 0;
-                for &(other, side, name, ref seen_value, extra) in &seen {
+                let mut used_hits = 0;
+                let part = part.filter(|_| hit.is_none());
+                let hits = part.and_then(|p| p.hits);
+                let mut current = group.rows;
+                for &(other, side, name, ref seen_value, after) in &seen {
                     if group.index != other {
                         continue;
                     }
-                    reserved = reserved.max(extra);
+                    current = after;
                     if hit == side && field == name {
                         if &value == seen_value {
                             return Ok(());
@@ -762,13 +788,15 @@ fn check_required(rows: &[RequiredRow], mut spare: u32) -> Result<()> {
                         needed += 1;
                         if let Exact::Int(n) = seen_value {
                             previous += i128::from(*n);
+                            used_hits += u32::from(hits.is_some_and(|(test, _)| test.contains(*n)));
                         }
                     }
                 }
-                // Only rows beyond this group's minimum come from the
-                // shared remainder. Different fields can share a row, as
-                // can a miss and a requirement on the whole group.
-                let size = budget.max.min(budget.min + reserved + spare);
+                // A hit budget is exact. A miss or a whole-group budget
+                // may grow by the rows already reserved plus unused rows.
+                let reserved = current.min - group.rows.min;
+                let free = spare.min(current.max - current.min);
+                let size = budget.max.min(budget.min + reserved + free);
                 let kind = match hit {
                     Some(true) => "hits",
                     Some(false) => "misses",
@@ -783,22 +811,36 @@ fn check_required(rows: &[RequiredRow], mut spare: u32) -> Result<()> {
                     needed <= size,
                     "reference require_row {index} needs {needed} {kind} for distinct .{field} values in one group, found {bound}{size}"
                 );
-                if let Some(part) = part.filter(|_| hit.is_none()) {
-                    // Only the whole group has a known sum. Reserve each
-                    // distinct amount once, leaving the rest for other rows.
-                    let left = i128::from(size - needed);
-                    let rest = i128::from(part.total) - previous - i128::from(part.amount);
-                    let possible =
-                        left * i128::from(part.bounds.min)..=left * i128::from(part.bounds.max);
-                    ensure!(
-                        possible.contains(&rest),
-                        "reference require_row {index} cannot fit all required .{field} values in group sum {}",
-                        part.total
-                    );
-                }
-                let extra = needed.saturating_sub(budget.min);
-                spare -= extra.saturating_sub(reserved);
-                seen.push((group.index, hit, field, value, extra));
+                let after = if let Some(part) = part {
+                    // Reserve each distinct amount once. The remaining sum
+                    // can require more rows or rule out extra rows.
+                    let available = RowBudget {
+                        min: current.min.saturating_sub(needed),
+                        max: size - needed,
+                    };
+                    let rest = part.remaining_rows(previous, used_hits, available)
+                        .with_context(|| format!(
+                            "reference require_row {index} cannot fit all required .{field} values in group sum {}",
+                            part.total
+                        ))?;
+                    RowBudget {
+                        min: needed + rest.min,
+                        max: needed + rest.max,
+                    }
+                } else {
+                    let extra = needed.saturating_sub(budget.min);
+                    RowBudget {
+                        min: current.min.max(group.rows.min + extra),
+                        ..current
+                    }
+                };
+                spare -= after.min - current.min;
+                excess -= i128::from(current.max - after.max);
+                ensure!(
+                    excess >= 0,
+                    "reference require_row {index} leaves too few places for all matched rows"
+                );
+                seen.push((group.index, hit, field, value, after));
                 Ok(())
             };
             for c in &checks.text {
@@ -1348,6 +1390,13 @@ impl Report<'_> {
         } else {
             None
         };
+        let group_rows = group_size.map_or(
+            RowBudget {
+                min: 1,
+                max: MAX_ROWS,
+            },
+            RowBudget::exact,
+        );
         let (mut minimum_rows, mut maximum_rows) = (0i128, 0i128);
         let mut min_odd_step = i128::MAX;
         let mut can_shrink_one = false;
@@ -1404,6 +1453,7 @@ impl Report<'_> {
             }
             // If every row hits, the conditional count is the exact group size.
             let population = count.filter(|_| !conditional || hit == Some(true));
+            let mut fixed_hits = None;
             let (least, most, odd_step, can_shrink) = if let Some(n) = population {
                 ensure!(n > 0, "an ordinary group count must be positive");
                 if indicator {
@@ -1430,7 +1480,11 @@ impl Report<'_> {
                     _ => None,
                 };
                 if restricted || hit_range.is_some() {
-                    rows_for_sum(n, s, bounds, hit_range, group_size)?
+                    fixed_hits = hit_range
+                        .as_ref()
+                        .filter(|hit| hit.certain == Some(hit.possible))
+                        .map(|hit| (hit.possible, n));
+                    rows_for_sum(n, i128::from(s), bounds, hit_range, group_rows)?
                 } else {
                     (i128::from(n.max(1)), i128::from(MAX_ROWS), 1, true)
                 }
@@ -1453,7 +1507,9 @@ impl Report<'_> {
                     let matched = i128::from(self.matched);
                     RowBudget {
                         min: least.min(matched) as u32,
-                        max: most.min(matched) as u32,
+                        // Keep the same upper bound used in maximum_rows.
+                        // The shared spare rows already cap this group's size.
+                        max: most as u32,
                     }
                 };
                 // Only a proven population can fix the number of terms
@@ -1491,13 +1547,10 @@ impl Report<'_> {
                     }
                     // Save a forced amount before the next key overwrites
                     // the scratch bounds. An indicator sum counts hits.
-                    let contribution = if required > 1
-                        && size.is_some()
-                        && limits.min == limits.max
-                        && row.checks.amount.is_some()
-                    {
+                    let contribution = if limits.min == limits.max && row.checks.amount.is_some() {
                         sum.filter(|_| !indicator).map(|total| Contribution {
                             amount: limits.min,
+                            hits: fixed_hits,
                             total,
                             bounds,
                         })
@@ -1564,7 +1617,11 @@ impl Report<'_> {
             ensure!((minimum_rows..=maximum_rows).contains(&matched), BAD_SUM);
         }
         if !pending.is_empty() {
-            check_required(&pending, (matched - minimum_rows) as u32)?;
+            check_required(
+                &pending,
+                (matched - minimum_rows) as u32,
+                maximum_rows - matched,
+            )?;
         }
         // A visible identity permits only one matching row per group,
         // even when another key column splits equal identities across groups.
