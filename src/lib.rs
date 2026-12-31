@@ -30,6 +30,14 @@ pub use scripts::{check_scripts, run_scripts, run_scripts_with_receipt, verify_b
 #[doc(hidden)]
 pub mod cli {
     pub use crate::request::validate_ttl;
+
+    pub fn check_matched(
+        template: &crate::Template,
+        fields: &[(&str, &str)],
+    ) -> anyhow::Result<()> {
+        template.0.check_matched(fields)
+    }
+
     pub use crate::scripts::{session, Ranking, SessionOptions};
     pub mod parts {
         pub use crate::parts::{

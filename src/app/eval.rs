@@ -299,6 +299,30 @@ impl<'a> Machine<'a> {
                     }
                 }
             }
+            Kind::Matched(xs, prepared) => {
+                let rows = self.expr(env, &xs[0])?;
+                let query = self.expr(env, &xs[1])?;
+                let params = self.expr(env, &xs[2])?;
+                let data = rows.as_str().unwrap();
+                let values = params
+                    .as_object()
+                    .unwrap()
+                    .iter()
+                    .map(|(k, v)| match v {
+                        Value::String(text) => format!("{k}={text}"),
+                        _ => format!("{k}={v}"),
+                    })
+                    .collect::<Vec<_>>();
+                let pairs = values.iter().map(String::as_str).collect::<Vec<_>>();
+                self.charge(p, data.len() + query.as_str().unwrap().len())?;
+                let count = prepared
+                    .get()
+                    .expect("checked matched call")
+                    .bind(&pairs)
+                    .and_then(|q| q.matched(data.as_bytes()))
+                    .map_err(|e| p.error("E_SCAN", format!("{e:#}")))?;
+                Value::from(count)
+            }
             Kind::Call(n, xs) if n == "recover" => match self.expr(env, &xs[0]) {
                 Err(e) if e.code == "E_REJECT" => self.expr(env, &xs[1])?,
                 other => other?,
@@ -323,23 +347,6 @@ impl<'a> Machine<'a> {
                             .unwrap()
                             .sort_by(|a, b| a.as_str().cmp(&b.as_str()));
                         list
-                    }
-                    "matched" => {
-                        let data = args[0].as_str().unwrap();
-                        let query = args[1].as_str().unwrap();
-                        let values = args[2]
-                            .as_object()
-                            .unwrap()
-                            .iter()
-                            .map(|(k, v)| format!("{k}={v}"))
-                            .collect::<Vec<_>>();
-                        let pairs = values.iter().map(String::as_str).collect::<Vec<_>>();
-                        self.charge(p, data.len() + query.len())?;
-                        let count = mica_runtime::Template::compile(query)
-                            .and_then(|t| t.bind(&pairs))
-                            .and_then(|q| q.matched(data.as_bytes()))
-                            .map_err(|e| p.error("E_SCAN", format!("{e:#}")))?;
-                        Value::from(count)
                     }
                     _ => self.call(p, n, args)?,
                 }

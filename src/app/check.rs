@@ -234,6 +234,30 @@ impl Project {
                 }
                 format!("[{t}]")
             }
+            Kind::Matched(args, prepared) => {
+                let [data, src, params] = args.as_slice() else {
+                    return Err(p.error("E_TYPE", "wrong argument count for matched"));
+                };
+                self.want(env, data, "text")?;
+                let Kind::Lit(Value::String(query)) = &src.1 else {
+                    return Err(src.0.error("E_TYPE", "use a literal JSONL query"));
+                };
+                let t = self.infer(env, params, None)?;
+                let spec = self.resolve(p, &t, true)?;
+                if prepared.get().is_none() {
+                    let template = mica_runtime::Template::compile(query)
+                        .map_err(|e| src.0.error("E_SCAN", e.to_string()))?;
+                    let fields: Vec<_> = spec
+                        .fields
+                        .iter()
+                        .map(|f| (f.name.as_str(), f.ty.as_str()))
+                        .collect();
+                    mica_runtime::cli::check_matched(&template, &fields)
+                        .map_err(|e| params.0.error("E_SCAN", e.to_string()))?;
+                    prepared.get_or_init(|| Box::new(template));
+                }
+                "int".into()
+            }
             Kind::Call(name, args) => match (name.as_str(), args.as_slice()) {
                 ("append", [xs, x]) => {
                     let t = self.infer(env, xs, hint)?;
@@ -256,20 +280,6 @@ impl Project {
                     let t = self.infer(env, a, hint)?;
                     self.want(env, b, &t)?;
                     t
-                }
-                ("matched", [data, src, params]) => {
-                    self.want(env, data, "text")?;
-                    let Kind::Lit(Value::String(query)) = &src.1 else {
-                        return Err(src.0.error("E_TYPE", "use a literal JSONL query"));
-                    };
-                    let t = self.infer(env, params, None)?;
-                    let spec = self.resolve(p, &t, true)?;
-                    if spec.fields.iter().any(|f| f.ty != "int") {
-                        return Err(params.0.error("E_TYPE", "query bindings must be integers"));
-                    }
-                    mica_runtime::Template::compile(query)
-                        .map_err(|e| src.0.error("E_SCAN", e.to_string()))?;
-                    "int".into()
                 }
                 (n, _) if BUILTINS.contains(&n) => {
                     return Err(p.error("E_TYPE", format!("wrong argument count for {name}")))

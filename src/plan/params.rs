@@ -259,6 +259,16 @@ enum ArgumentType {
     Report,
 }
 
+impl ArgumentType {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Scalar(Kind::Text) => "text",
+            Self::Scalar(Kind::Int) => "int",
+            Self::Report => "report",
+        }
+    }
+}
+
 impl Slot {
     fn kind(&self) -> ArgumentType {
         ArgumentType::Scalar(match self {
@@ -333,11 +343,7 @@ impl Parameters {
         );
         let kind = site.slot.kind();
         if let Some(annotated) = annotation {
-            let expected = match kind {
-                ArgumentType::Scalar(Kind::Text) => "text",
-                ArgumentType::Scalar(Kind::Int) => "int",
-                ArgumentType::Report => "report",
-            };
+            let expected = kind.name();
             ensure!(
                 annotated == expected,
                 "line {line}, argument {position}: expected ${name}: {expected}"
@@ -1003,6 +1009,38 @@ impl Prepared {
 
     pub(crate) fn waits(&self) -> bool {
         matches!(&self.local, Local::Report(plan) if plan.wait)
+    }
+
+    // A literal matched() call must accept exactly the application's scalar fields.
+    // Check the real operand sites without binding dummy values or reading rows.
+    pub(crate) fn check_matched(&self, fields: &[(&str, &str)]) -> Result<()> {
+        ensure!(self.is_report(), "matched needs a report, not jsonl.select");
+        for (name, uses) in &self.params.uses {
+            let first = &uses[0];
+            let expected = first.slot.kind();
+            let at = || format!("line {}, argument {}", first.line, first.position);
+            ensure!(
+                expected != ArgumentType::Report,
+                "{}: matched cannot bind report ${name}",
+                at()
+            );
+            let Some((_, actual)) = fields.iter().find(|(field, _)| *field == name) else {
+                bail!("{}: missing argument ${name}", at());
+            };
+            ensure!(
+                *actual == expected.name(),
+                "{}: ${name} expects {}, found {actual}",
+                at(),
+                expected.name()
+            );
+        }
+        for &(name, _) in fields {
+            ensure!(
+                self.params.uses.contains_key(name),
+                "unused argument ${name}"
+            );
+        }
+        Ok(())
     }
 
     pub(crate) fn is_report(&self) -> bool {

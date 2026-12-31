@@ -38,9 +38,37 @@ $m app test "$d"
 ## 如何修改
 
 - 一份应用以 `main.mica` 为根，默认情况下，同层文件用 `import rules;` 直接引入。模块共享唯一符号名。记录名首字母大写。`record` 声明具名字段，支持标量默认值。`int` 是有溢出检查的有符号 64 位整数，另有 `bool`、`text`、`[T]`。更深集合用记录包装。JSON 记录拒绝多余字段、重复字段及缺少的必填字段。
-- `fn` 声明参数和返回类型。`let` 带类型，赋值只更新局部值。`if`、`else` 分支和 `for x in xs` 遍历使用块作用域。遍历使用开始时的列表。运算支持整数加减乘、比较、相等、短路逻辑和取反。`append` 产生新列表，`sorted` 对文本列表升序排列，`ascii` 检查字符范围。`matched` 接收原始文本、字面量查询和整数字段记录。模板在检查期解析，运行期绑定实参、核验每行。`recover(expr, fallback)` 仅捕获 `fail` 的显式拒绝。权限、扫描、预算和溢出错误继续终止。
+- `fn` 声明参数和返回类型。`let` 带类型，赋值只更新局部值。`if`、`else` 分支和 `for x in xs` 遍历使用块作用域。遍历使用开始时的列表。运算支持整数加减乘、比较、相等、短路逻辑和取反。`append` 产生新列表，`sorted` 对文本列表升序排列，`ascii` 检查字符范围。`matched` 接收原始文本、字面量查询和包含整数或文本字段的记录。模板在检查期解析，运行期绑定实参、核验每行。`recover(expr, fallback)` 仅捕获 `fail` 的显式拒绝。权限、扫描、预算和溢出错误继续终止。
 - `app check` 检查入口、导入模块和可选的 `tests.mica`，不执行业务或读取 stdin。`app run` 只加载入口及其导入。`app test` 在同一个预算内执行所有返回布尔值的 `test`，不读取请求。应用错误非零退出，stdout 为空，stderr 输出一份带错误码、阶段、文件、行列、原因和修正建议的 JSON。命令行参数格式错误仍由 CLI 报告。
 - `context` 给出签名、直接依赖、调用者和传递影响的测试。`--expand` 展开所选定义。`impact` 采用同一依赖图。静态类型检查失败时，错误对象带 `impact` 并扩大范围。解析失败或输出截断时按 `incomplete` 提示复核全部。修复后始终跑完整测试。没有按选择性测试结果放行的机制。
+
+## 同时按文本编号和整数阈值匹配
+
+账号 `007` 和 `7` 属于不同账户。编号传文本，最低金额传整数。
+
+```sh
+dir=$(mktemp -d)
+cat > "$dir/main.mica" <<'MICA'
+needs stdin;
+record Filter { account: text, minimum: int }
+record Request { rows: text, filter: Filter }
+
+fn main(input: Request) -> int {
+    return matched(input.rows,
+        "jsonl.at_least(.amount,$minimum:int)\njsonl.count_value(.account,$account:text)",
+        input.filter);
+}
+MICA
+./target/release/mica app check "$dir/main.mica" --allow stdin
+printf '%s' '{"rows":"{\"account\":\"007\",\"amount\":25}\n{\"account\":\"7\",\"amount\":50}\n","filter":{"account":"007","minimum":20}}' |
+  ./target/release/mica app run "$dir/main.mica" --allow stdin
+```
+
+执行结果为 `1`。把最低金额调到 30，结果变为 `0`，账号 `7` 的较大金额不会计入。
+
+- 查询使用本地报告脚本的字面量。`matched` 返回分组筛选和排名之前的命中行数。不能返回投影行、等待答复或绑定报告参数。
+- `app check` 检查每处调用，包括空输入可能跳过的分支。每个不同参数名在记录中对应一个 `int` 或 `text` 字段。即使省略类型标注，查询中使用参数的位置也决定了类型。漏绑、多绑或类型不符都会产生静态 `E_SCAN`。旧应用若曾用整数传入文本条件，请把记录字段改为 `text` 并传入原始字符串。数字转换丢掉的前导零无法自动恢复。
+- 循环内的调用复用已检查的模板，每轮重新绑定值并扫描本轮输入。文本中的引号和等号都按数据处理。参数值约束、`name=value` 合计 4,096 字节上限和逐行核验仍在运行时执行。
 
 ## 跨应用共用模块
 

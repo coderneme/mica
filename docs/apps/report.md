@@ -16,6 +16,16 @@ The application work started at `f57a14c` and was integrated with `34c08ad`. Its
 
 The integrated CLI replayed both policies on one build. Each implementation passed 14 baseline and 23 final cases. Replay checks the source manifest, application files, test names, case IDs, failure codes and binary stability within the run. Different machines can produce different binary digests. Historical timings below describe the development branch.
 
+## 应用查询参数 / Application query parameters
+
+原来整数 7 可以传给文本条件，漏掉账号 `007`，真正的文本编号却无法传入。参数改名、多余字段和投影查询能通过检查并在空输入分支返回零。[按查询核对绑定](README.zh-CN.md#同时按文本编号和整数阈值匹配)后，这些错配都在静态检查时被拒绝。29 项独立核对中，13 个文本值的结果与旧版 JSONL 引擎和 Python 逐行计算均一致。无效分组名仍拒绝。另对构建审核的两种输入规模核对 24 项结果、用量和限额，原版与新版输出和错误字节一致。
+
+每个调用位置复用自己的模板。与同样能检查参数、每次重新编译的版本交替比较，两批各六对，每次处理 72 份清单，含启动、运行和结果核对。仅用整数时配对中位少 30 和 69 微秒，混合文本和整数时少 106 和 33 微秒。其他输入的结果有反向变化，单次执行未证实稳定提速。最终程序比原版大 32 字节。工作负载为合成或公开输入，未测真实 Agent 成本。
+
+The old application accepted integer 7 for a text condition and missed account `007`, but rejected a text argument. Renamed and extra arguments and projection queries could survive checking and an empty input. [Matching the query contract](README.md#match-text-ids-and-integer-thresholds) catches these mismatches statically. Of 29 independent checks, 13 compared text matches against both the previous JSONL engine and a Python row count. Invalid group names still failed. Another 24 build-review checks across two input sizes preserved result, profile and error bytes.
+
+Each call site keeps its own unbound template. Against the same type checks with recompilation, two batches of six alternating pairs each processed 72 manifests per invocation including startup and result verification. Median paired savings were 30 and 69 µs for integers, 106 and 33 µs for mixed arguments. Other workloads showed reversals. Single runs showed no consistent speedup. The final binary grew by 32 bytes over the original. Public and synthetic examples do not establish Agent costs.
+
 ## 核准唯一的部署变更 / One deployment decision per command
 
 分别预览 5 分钟和 15 分钟间隔。单用前者的核准值不能启用后者，但把两个值依次传入时，旧宿主会按最后一个执行。[部署命令](README.zh-CN.md#保留预约并更换规则)现在拒绝重复指定，Python 回退也拒绝额外配置。14 个对照中原有 8 次写入，修改后 14 次全部拒绝，另 18 次参数组合也未写入。改用唯一核准值后，升级、增加座位数的迁移和回退均可完成，应用和变更回执保持可读。
@@ -154,9 +164,9 @@ python3 tests/apps/compat.py
 
 [两次独立请求](results/independent.json) 对同一房间和时段都返回 booked。普通批量程序每次从空状态开始，继续保留这个行为。现在可以选择[本地事务宿主](README.zh-CN.md#跨进程共用一个预约簿)。[新入口](../../examples/transactions/main.mica)复用同一套预约规则和状态函数。原来的两次应用变更、合并版清单和 Rust 工具链没有改动。
 
-运行 `python3 tests/apps/e2e.py` 可复核 17 组应用检查、10 组部署、输入诊断与初始配置检查、19 组事务检查、13 组预约序号和核验检查、22 组部署切换与迁移检查。交错测试在选定步骤启动另一个独立进程，等其提交后继续。使用实际 Mica 结果和两个独立数据库连接。
+运行 `python3 tests/apps/e2e.py` 可复核 20 组应用检查、10 组部署、输入诊断与初始配置检查、19 组事务检查、13 组预约序号和核验检查、22 组部署切换与迁移检查。交错测试在选定步骤启动另一个独立进程，等其提交后继续。使用实际 Mica 结果和两个独立数据库连接。
 
-全量检查可选 `python3 tests/apps/e2e.py --parallel`。按发现顺序轮流分给三个进程，当前各 27 项。单项内部的进程重启、交错步骤和临时数据库保持独立。与串行逐项核对测试名和结果，81 项无缺漏或重复。下列计时和反例采集时是 57 项，每个进程 19 项。用当时的测试检查 `e0023b0` 的预约应用，保留了两条缺少冲突详情的错误和一条应用测试名单不符的失败，整组非零退出。
+全量检查可选 `python3 tests/apps/e2e.py --parallel`。按发现顺序轮流分给三个进程，当前各 28 项。单项内部的进程重启、交错步骤和临时数据库保持独立。与串行逐项核对测试名和结果，84 项无缺漏或重复。下列计时和反例采集时是 57 项，每个进程 19 项。用当时的测试检查 `e0023b0` 的预约应用，保留了两条缺少冲突详情的错误和一条应用测试名单不符的失败，整组非零退出。
 
 用已构建的工作树交替执行两对。整轮从日常 `verify.sh source` 开始，接着运行端到端检查和 `replay.py`，包括核对结果的时间。没有计入打包、干净重建、手册和远端核对。
 
@@ -179,7 +189,7 @@ The optional `--parallel` run saved about 16.7 seconds per local verification cy
 
 另用没有 CLI 和应用源码的独立目录运行只读 `receipt` 查询。取消后能按原请求号和字节读回预约时的答复，未知号或不同字节被拒绝，数据库内容逐字节不变。跨构建复核中，`submit` 仍拒绝不同部署，`receipt` 返回原结果。这一步只读回历史决定。
 
-The [local host](README.md#one-booking-across-processes) keeps state and a byte-exact receipt in one SQLite transaction. The 81 end-to-end groups include 17 application checks, 10 deployment, input diagnostic and initialization checks, 19 transaction and receipt checks, 13 booking ticket and review checks and 22 deployment and migration checks. Controlled interleavings cover stale writes and retries. Load, interruption during a write, remote services and delivery to third parties remain untested.
+The [local host](README.md#one-booking-across-processes) keeps state and a byte-exact receipt in one SQLite transaction. The 84 end-to-end groups include 20 application checks, 10 deployment, input diagnostic and initialization checks, 19 transaction and receipt checks, 13 booking ticket and review checks and 22 deployment and migration checks. Controlled interleavings cover stale writes and retries. Load, interruption during a write, remote services and delivery to third parties remain untested.
 
 ## 保留状态的部署切换 / State-preserving upgrades
 

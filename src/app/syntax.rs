@@ -94,6 +94,8 @@ pub(super) enum Kind {
     Var(String),
     Get(Box<Expr>, String),
     Call(String, Vec<Expr>),
+    // Keep only the checked, unbound query. Each evaluation supplies fresh data and arguments.
+    Matched(Vec<Expr>, std::cell::OnceCell<Box<mica_runtime::Template>>),
     List(Vec<Expr>),
     Make(String, Vec<(String, Expr)>),
     Binary(String, Box<Expr>, Box<Expr>),
@@ -370,7 +372,12 @@ impl Parser {
             let name = self.name()?;
             if self.eat("(") {
                 self.deps.insert(name.clone());
-                Kind::Call(name, self.args(")", d)?)
+                let args = self.args(")", d)?;
+                if name == "matched" {
+                    Kind::Matched(args, Default::default())
+                } else {
+                    Kind::Call(name, args)
+                }
             } else if name.as_bytes()[0].is_ascii_uppercase() && self.eat("{") {
                 self.deps.insert(name.clone());
                 let mut fields = vec![];

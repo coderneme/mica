@@ -346,6 +346,77 @@ fn main(x: Request) -> int { return x.order.amount + identity(x.order).amount; }
         self.refused("E_INPUT", "runtime", "run", data=b'{"jsonl":"","minimum":0,"minimum":1}')
         self.refused("E_REJECT", "runtime", "run", data=b'{"jsonl":"","minimum":-1}')
 
+    def test_matched_checks_the_complete_record_before_running(self):
+        def program(fields, query):
+            return f"""needs stdin;
+record Bindings {{ {fields} }}
+record Input {{ rows: text, params: Bindings }}
+fn main(i: Input) -> int {{
+    if i.rows == "" {{ return 0; }}
+    return matched(i.rows, {json.dumps(query)}, i.params);
+}}
+"""
+
+        query = 'jsonl.at_least(.amount,$minimum:int)\njsonl.count_value(.account,$id)'
+        for fields, script, reason in [
+            ("id: text", query, "$minimum"),
+            ("id: text, minimum: int, extra: int", query, "$extra"),
+            ("id: int, minimum: int", query, "$id"),
+            ("id: text, minimum: text", query, "$minimum"),
+            ("", "jsonl.select(.amount: int)", "report"),
+            ("prior: text", "jsonl.sum_by(.name,.amount,1)\njsonl.above(.sum,per_group($prior: report))",
+             "$prior"),
+        ]:
+            self.entry.write_text(program(fields, script))
+            issue = self.refused("E_SCAN", "static", "check")
+            self.assertEqual(issue["line"], 6)
+            self.assertIn(reason, issue["message"])
+            self.assertEqual(self.refused("E_SCAN", "static", "run", data=b"")["message"], issue["message"])
+        self.entry.write_text(program("id: text, minimum: int", query))
+        self.ok("check")
+        self.entry.write_text(program("id: text, minimum: int", query + "\nawait llm.analyze()"))
+        self.refused("E_SCAN", "static", "check")
+
+    def test_matched_binds_exact_text_and_integer_values(self):
+        self.entry.write_text(r'''needs stdin;
+record Criteria { minimum: int, account: text }
+record Input { rows: text, params: Criteria }
+fn main(i: Input) -> int {
+    return matched(i.rows,
+        "jsonl.at_least(.amount,$minimum:int)\njsonl.count_value(.account,$account:text)", i.params);
+}
+''')
+        accounts = ["007", "7", ' x=é "a" ', "$minimum:int", "é", "e\u0301"]
+        limit = 2**53 + 1
+        rows = [{"account": name, "amount": limit} for name in accounts]
+        rows += [{"account": "007", "amount": limit - 1}, {"account": "7", "amount": limit + 1}]
+        data = {"rows": "".join(json.dumps(r) + "\n" for r in rows)}
+        for account in accounts + ["missing"]:
+            data["params"] = {"minimum": limit, "account": account}
+            expected = sum(r["amount"] >= limit and r["account"] == account for r in rows)
+            self.assertEqual(self.ok("run", data=json.dumps(data).encode()), expected)
+        data["params"]["account"] = 7
+        self.assertEqual(self.refused("E_INPUT", "runtime", "run", data=json.dumps(data).encode())["input_path"],
+                         ["params", "account"])
+
+    def test_matched_rebinds_the_same_query_for_each_call(self):
+        self.entry.write_text(r'''needs stdin;
+record Key { name: text }
+record Batch { rows: text, names: [text] }
+fn main(batch: Batch) -> [int] {
+    let results: [int] = [];
+    for name in batch.names {
+        let n: int = matched(batch.rows, "jsonl.count_value(.name,$name)", Key { name: name });
+        results = append(results, n);
+    }
+    return results;
+}
+''')
+        data = {"rows": '{"name":"a"}\n{"name":"b"}\n{"name":"a"}\n', "names": ["a", "c", "b", "a"]}
+        self.assertEqual(self.ok("run", data=json.dumps(data).encode()), [2, 0, 1, 2])
+        data["rows"] += "{"
+        self.refused("E_SCAN", "runtime", "run", data=json.dumps(data).encode())
+
     def test_reuse_field_checks_the_encoded_answer(self):
         self.entry.write_text("""needs stdin;
 record Page { cursor: int }

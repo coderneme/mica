@@ -38,9 +38,37 @@ $m app test "$d"
 ## Editing a rule
 
 - The host selects `main.mica`. By default, direct imports like `import rules;` load sibling modules. Symbol names are unique across loaded modules. Capitalize record names. A `record` has named fields and optional scalar defaults. Use checked signed 64-bit `int`, `text`, `bool` and `[T]`. Wrap nested collections in records. JSON records reject duplicate, unknown and missing required fields.
-- Each `fn` has typed parameters and an explicit result. Declare typed locals with `let` and update them with assignment. Branches use `if` and `else`. Each `for x in xs` traverses a snapshot of the list with block-local bindings. Expressions include integer addition, subtraction, multiplication, comparisons, equality, short-circuit logic and negation. `append` returns a new list, `sorted` orders text, and `ascii` checks text. `matched` takes raw text, a literal JSONL query and a record of integer parameters. Checking parses the template. Execution binds arguments and validates rows. `recover(expr, fallback)` catches explicit `fail` rejections only. Limits, overflow, permission and scan errors stop delivery.
+- Each `fn` has typed parameters and an explicit result. Declare typed locals with `let` and update them with assignment. Branches use `if` and `else`. Each `for x in xs` traverses a snapshot of the list with block-local bindings. Expressions include integer addition, subtraction, multiplication, comparisons, equality, short-circuit logic and negation. `append` returns a new list, `sorted` orders text, and `ascii` checks text. `matched` takes raw text, a literal JSONL query and a record of integer or text parameters. Checking parses the template. Execution binds arguments and validates rows. `recover(expr, fallback)` catches explicit `fail` rejections only. Limits, overflow, permission and scan errors stop delivery.
 - `app check` checks declarations and all bodies including an optional sibling `tests.mica`, without reading the request or running business code. `app run` loads just the entry and imports. `app test` runs every boolean `test` against a shared budget without stdin. Application failures exit nonzero with empty stdout and JSON on stderr containing code, phase, file, line, column, reason and repair hint. Invalid CLI syntax uses the existing CLI diagnostics.
 - `context` shows the signature, direct definitions, callers and transitively affected tests. Add `--expand` for the selected body. `impact` uses the same graph. A type failure includes a conservative impact report. For incomplete or truncated analysis check the entire project. Always run the full tests after repair.
+
+## Match text IDs and integer thresholds
+
+The account codes `007` and `7` identify different accounts. Pass the code as text and the minimum amount as an integer.
+
+```sh
+dir=$(mktemp -d)
+cat > "$dir/main.mica" <<'MICA'
+needs stdin;
+record Filter { account: text, minimum: int }
+record Request { rows: text, filter: Filter }
+
+fn main(input: Request) -> int {
+    return matched(input.rows,
+        "jsonl.at_least(.amount,$minimum:int)\njsonl.count_value(.account,$account:text)",
+        input.filter);
+}
+MICA
+./target/release/mica app check "$dir/main.mica" --allow stdin
+printf '%s' '{"rows":"{\"account\":\"007\",\"amount\":25}\n{\"account\":\"7\",\"amount\":50}\n","filter":{"account":"007","minimum":20}}' |
+  ./target/release/mica app run "$dir/main.mica" --allow stdin
+```
+
+The run returns `1`. Raising the minimum to 30 returns `0` even though account `7` has a larger amount.
+
+- Use a literal local report query. `matched` returns the matching row count before group filters and ranking. It cannot return selected rows, wait for a reply or bind a report parameter.
+- `app check` checks every call, even in branches skipped by an empty request. Supply exactly one `int` or `text` field per distinct parameter name. The query operand determines its type even without an annotation. Missing, extra or mismatched fields give a static `E_SCAN`. If you previously passed an integer to a text operand, change the record field to `text` and supply the original string. Digits lost during numeric conversion cannot be recovered.
+- A call in a loop reuses its checked template. Each iteration binds fresh values and scans its own input. Text is data, including quotes and equals signs. Value restrictions, the 4,096-byte total for `name=value` arguments and row validation still apply at runtime.
 
 ## Share modules across applications
 
