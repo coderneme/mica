@@ -1,5 +1,5 @@
 """Use one local Mica process for decisions that depend on earlier reports."""
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from hashlib import sha256
 import json
 import re
@@ -29,13 +29,25 @@ def decode_reply(wire):
     return _REPLY.decode(wire if isinstance(wire, str) else wire.decode("utf-8"))
 
 
+_DIGEST = re.compile("[a-fA-F0-9]{64}")
+
+
+def _approved_digest(value):
+    if not isinstance(value, str) or not _DIGEST.fullmatch(value):
+        raise ValueError("expected an approved SHA-256 digest")
+    return value.lower()
+
+
+def _approval(pair):
+    # A saved pair can be a JSON array. Missing pins on both sides
+    # must never count as a successful receipt check.
+    if not isinstance(pair, (tuple, list)) or len(pair) != 2:
+        raise ValueError("expected approved program and input digests")
+    return _approved_digest(pair[0]), _approved_digest(pair[1])
+
+
 def read_batch(wire, array_sha256, program_sha256=None):
     """Verify before unpacking. Use the fixed program pin only for --inputs."""
-    def digest(value):
-        if not isinstance(value, str) or not re.fullmatch("[a-fA-F0-9]{64}", value):
-            raise ValueError("expected an approved SHA-256 digest")
-        return value.lower()
-
     reply = decode_reply(wire)
     if not isinstance(reply, dict) or set(reply) != {"batch_text", "batch_sha256"}:
         raise ValueError("expected a batch receipt")
@@ -43,8 +55,8 @@ def read_batch(wire, array_sha256, program_sha256=None):
     if not isinstance(text, str) or len(text) < 2 or not text.endswith("\n") or text.count("\n") != 1:
         raise ValueError("expected one complete batch")
     raw = text.encode("utf-8")
-    program = None if program_sha256 is None else digest(program_sha256)
-    fields = ["mica/batch/v1", digest(array_sha256), program, sha256(raw).hexdigest()]
+    program = None if program_sha256 is None else _approved_digest(program_sha256)
+    fields = ["mica/batch/v1", _approved_digest(array_sha256), program, sha256(raw).hexdigest()]
     expected = sha256(json.dumps(fields, separators=(",", ":")).encode()).hexdigest()
     if expected != reply["batch_sha256"]:
         raise ValueError("batch receipt mismatch")
@@ -53,6 +65,12 @@ def read_batch(wire, array_sha256, program_sha256=None):
 
 def read_report(line, request_id, expected=None, *, select=False, summary_text=False, rankings=False):
     """Match the entire reply to the host's copy of the approved request."""
+    if expected is not None:
+        expected = _approval(expected)
+    return _read_report(line, request_id, expected, select, summary_text, rankings)
+
+
+def _read_report(line, request_id, expected, select, summary_text, rankings):
     if not line.endswith(b"\n"):
         raise ValueError("incomplete Mica reply")
     reply = decode_reply(line)
@@ -107,6 +125,7 @@ class RequestNotSent(ValueError):
     """The host rejected the frame before writing to Mica."""
 
 
+_REQUEST = json.JSONEncoder(ensure_ascii=False, separators=(",", ":"))
 _SESSION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}")
 
 
@@ -124,7 +143,7 @@ def _reserve_request(sent, request_id, size):
 @contextmanager
 def report_session(command, *, approvals=None, allow_select=False, summary_text=False, rankings=False,
                    popen=sp.Popen):
-    """For forwarded replies keep (program, input) digests by ID in the host."""
+    """Keep approved (program, input) digests by ID. A script uses its approved pin."""
     options = ["--session"]
     if rankings:
         if allow_select or summary_text:
@@ -136,27 +155,53 @@ def report_session(command, *, approvals=None, allow_select=False, summary_text=
         options.append("--summary-text")
     if approvals is not None:
         options.append("--receipts")
-    with popen([*command, *options], stdin=sp.PIPE, stdout=sp.PIPE) as proc:
+    args = [*command, *options]
+    with ExitStack() as stack:
+        def start():
+            return stack.enter_context(popen(args, stdin=sp.PIPE, stdout=sp.PIPE))
+
+        # Check approval before startup. Encode the frame while Mica starts.
+        proc = start() if approvals is None else None
         sent = set()
 
         def report(request_id, raw, *, select=False, **rule):
+            nonlocal proc
+            if not active:
+                raise RequestNotSent("closed Mica session")
             if select and not allow_select:
                 raise ValueError("selection requires allow_select")
             digest = sha256(raw).hexdigest()
             expected = None
             if approvals is not None:
-                expected = approvals[request_id]
-                if digest != expected[1] or rule.get("program_sha256", expected[0]) != expected[0]:
-                    raise ValueError("unapproved Mica input or rule")
+                try:
+                    expected = _approval(approvals[request_id])
+                    program, source = expected
+                    supplied = rule.get("program_sha256", program)
+                    if supplied != program:
+                        supplied = _approved_digest(supplied)
+                except (KeyError, TypeError, ValueError) as error:
+                    raise RequestNotSent("missing or invalid Mica approval") from error
+                if digest != source or supplied != program:
+                    raise RequestNotSent("unapproved Mica input or rule")
+                if "script" in rule:
+                    rule.setdefault("program_sha256", program)
+            if proc is None:
+                proc = start()
             item = dict(id=request_id, jsonl=raw.decode("utf-8"), input_sha256=digest, **rule)
-            wire = json.dumps(item, ensure_ascii=False, separators=(",", ":")).encode() + b"\n"
+            wire = _REQUEST.encode(item).encode() + b"\n"
             _reserve_request(sent, request_id, len(wire))
             proc.stdin.write(wire)
             proc.stdin.flush()
-            return read_report(proc.stdout.readline(), request_id, expected,
-                               select=select, summary_text=summary_text, rankings=rankings)
+            # Compare with the exact pair checked before dispatch.
+            return _read_report(proc.stdout.readline(), request_id, expected, select, summary_text, rankings)
 
-        yield report
+        active = True
+        try:
+            yield report
+        finally:
+            active = False
+        if proc is None:
+            raise ValueError("empty Mica session")
         proc.stdin.close()
         if proc.stdout.read() or proc.wait() != 0:
             raise ValueError("unexpected output or unsuccessful Mica session")
@@ -175,18 +220,18 @@ def decisions():
         cmd = [BIN, "--home", home, "--quote-wide-ints"]
         approved = sp.check_output([*cmd, "check", "--scripts", "--pin"],
                                    input=json.dumps(checks).encode())
-        for n, rule, pin in zip(limits, rules, decode_reply(approved)["items"], strict=True):
+        pins = decode_reply(approved)["items"]
+        for n, pin in zip(limits, pins, strict=True):
             want = dict(at_least=dict(field="bytes", value=n), count_by="extension",
                         only_key="js", limit=1, wait=False)
             if pin["id"] != f"limit-{n}" or pin["plan"] != want or pin["output_integers"] != "quote_wide":
                 raise ValueError("unexpected build rule")
-            rule["program_sha256"] = pin["program_sha256"]
 
         (first, _, _), (grown, _, _), _ = stages()
         approvals = {
-            "initial": (rules[0]["program_sha256"], sha256(first).hexdigest()),
-            "grown": (rules[0]["program_sha256"], sha256(grown).hexdigest()),
-            "lower": (rules[1]["program_sha256"], sha256(grown).hexdigest()),
+            "initial": (pins[0]["program_sha256"], sha256(first).hexdigest()),
+            "grown": (pins[0]["program_sha256"], sha256(grown).hexdigest()),
+            "lower": (pins[1]["program_sha256"], sha256(grown).hexdigest()),
         }
         with report_session([*cmd, "run", "--scripts"], approvals=approvals) as report:
             results = [action(report("initial", first, **rules[0])["matched"])]

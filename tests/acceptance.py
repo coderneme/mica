@@ -686,6 +686,15 @@ class Acceptance(unittest.TestCase):
             read_report(b'{"id":"prior",' + good[1:], "today", approved)
         stale = receipt(dict(prior,id="today"))
         self.assertEqual(json.loads(stale)["summary"],expected[1]["summary"])
+        # A lookup with missing values must not approve yesterday's
+        # unpinned summary, even when both requests use the same ID.
+        prior_report = dict(id="today", summary=expected[1]["summary"])
+        for partial, record in [(prior_report, (None, None)),
+                                (dict(prior_report, program_sha256=approved[0]), (approved[0], None))]:
+            with self.assertRaisesRegex(ValueError, "approved"):
+                read_report(json.dumps(partial).encode()+b"\n", "today", record)
+        restored = json.loads(json.dumps(approved))
+        self.assertEqual(read_report(good, "today", restored), expected[0]["summary"])
         for wrong in [stale, json.dumps(expected[0]).encode()+b"\n"]:
             with self.assertRaisesRegex(ValueError,"receipt"):
                 read_report(wrong,"today",approved)
@@ -760,16 +769,40 @@ class Acceptance(unittest.TestCase):
         rejected, good = result.stdout.splitlines(keepends=True)
         self.assertEqual(set(json.loads(rejected)), {"id", "error"})
         self.assertEqual(read_report(good, "bill", approved, summary_text=True), expected)
-        approvals = {"rows": (sender, approved[1]), "bill": approved}
-        with report_session([*self.args, "run", "--scripts"], approvals=approvals,
-                            summary_text=True, allow_select=True) as run:
-            selected = run("rows", raw, script=select, program_sha256=sender, select=True)
+        # A saved approval can supply both pins without duplicating
+        # the program digest at each call site.
+        approvals = json.loads(json.dumps({"rows": (sender, approved[1]),
+                                           "bill": (digest.upper(), approved[1].upper()),
+                                           "incomplete": (None, approved[1])}))
+        def unexpected_start(*args, **kwargs):
+            self.fail("a rejected first request must not start Mica")
+
+        command = [*self.args, "run", "--scripts"]
+        with self.assertRaises(RequestNotSent), report_session(
+                command, approvals=approvals, popen=unexpected_start) as refused:
+            refused("incomplete", raw, script=src)
+        with self.assertRaisesRegex(RequestNotSent, "closed"):
+            refused("bill", raw, script=src)
+        with report_session(command, approvals=approvals, summary_text=True, allow_select=True) as run:
+            for key in ("missing", "incomplete"):
+                with self.assertRaises(RequestNotSent):
+                    run(key, raw, script=src)
+            with self.assertRaises(RequestNotSent):
+                run("bill", raw, script=src, program_sha256=sender)
+            with self.assertRaises(RequestNotSent):
+                run("bill", raw.rstrip(), script=src)
+            selected = run("rows", raw, script=select, program_sha256=sender.upper(), select=True)
             self.assertEqual(selected, raw)
             # A duplicate must never reach Mica. The next approved request
             # can still use the same session.
             with self.assertRaisesRegex(RequestNotSent, "duplicate session id"):
                 run("rows", raw, script=select, program_sha256=sender, select=True)
-            self.assertEqual(run("bill", selected, script=src, program_sha256=digest), expected)
+            self.assertEqual(run("bill", selected, script=src), expected)
+        # The host can supply the approved pin, never a replacement for
+        # the runtime check of the script and its arguments.
+        with self.assertRaisesRegex(ValueError, "program SHA-256 mismatch"):
+            with report_session(command, approvals=approvals) as run:
+                run("bill", raw, script=src + "\n")
         proc = sp.run([*self.args, "run", "--summary-text", "-e", src], input=raw, capture_output=True)
         self.assertEqual((proc.returncode, proc.stdout), (2, b""))
         self.assertIn(b"--session", proc.stderr)

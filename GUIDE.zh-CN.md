@@ -2805,6 +2805,8 @@ python3 examples/report_session.py
 
 第一条命令先返回 `initial`，其中 `summary.matched` 为 0，再返回 `grown`，命中 1 项。[Python 宿主](examples/report_session.py)预先核对两个门槛，只在第二份清单需要复核时才试较低的门槛。预期得到 `["clear", "review", "split"]`。已有合适的函数时直接调用即可。
 
+核准时按请求编号保存程序和输入的摘要。Python 示例接受二元组或含两个元素的 JSON 数组，例如 `approvals={"grown": [program, input_digest]}`。使用 `run --scripts` 时，把这份记录交给 `report_session`，再调用 `report("grown", raw, script=rule)`。示例会填入已核准的程序摘要，在第一条通过核准检查的请求到来时才启动 Mica。编号未核准、摘要缺项、输入变化或显式给出不同摘要时，发送前就抛出 `RequestNotSent`。实际脚本和参数仍由 Mica 核验。固定规则在启动时传 `--program-sha256`。读取转交的回复时，把先前保存的两项摘要交给 `read_report`。省略这对摘要会选择普通回复格式。
+
 Python 宿主在写入前检查每条请求。编号无效或重复、编码后含换行超过 256 KiB，或会话已发满 100 条时，示例会在本地抛出 `RequestNotSent`（`ValueError` 的子类），本条请求尚未发给 Mica。已发出的请求即使收到错误回复也占用名额。示例不会自动重启会话或重试。
 
 Python 宿主使用回复前会检查对象内是否有重名字段，包括排名中的每项。同时出现 `"groups":4` 和 `"groups":3` 时，宿主无法判断三个复核名额是否够用，应停止交付。接收整批结果时，先用 `read_batch` 核对回执，再用 `decode_reply` 解析原始字节。
