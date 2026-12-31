@@ -324,6 +324,33 @@ fn endpoint(
     Ok(WideField(side).deserialize(&mut serde_json::Deserializer::from_str(raw.get()))?)
 }
 
+// A requirement describes one row. Decode it with the same predicates as
+// the row filters, which describe every contributing row.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Predicates<'a> {
+    #[serde(default, borrow, deserialize_with = "present")]
+    at_least: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "present")]
+    above: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "present")]
+    equals: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "present")]
+    equals_int: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "present")]
+    compare_int: Option<&'a RawValue>,
+}
+
+impl Predicates<'_> {
+    fn is_empty(&self) -> bool {
+        self.at_least.is_none()
+            && self.above.is_none()
+            && self.equals.is_none()
+            && self.equals_int.is_none()
+            && self.compare_int.is_none()
+    }
+}
+
 #[derive(Deserialize)]
 struct Report<'a> {
     rows: u32,
@@ -372,6 +399,8 @@ struct Report<'a> {
     require_unique: Option<Keys>,
     #[serde(default, deserialize_with = "crate::parts::expected_digest")]
     inventory_sha256: Option<InputSha256>,
+    #[serde(default, borrow, deserialize_with = "present")]
+    require_rows: Option<Vec<&'a RawValue>>,
     #[serde(flatten)]
     extra: BTreeMap<String, serde::de::IgnoredAny>,
 }
@@ -446,6 +475,30 @@ const UNBOUNDED: IntegerBounds = IntegerBounds {
     min: i64::MIN,
     max: i64::MAX,
 };
+
+// If n is known, the other n - 1 contributions bound any one row.
+// A maximum caps every value but determines it only in a singleton.
+fn possible_amount(
+    mut bounds: IntegerBounds,
+    size: Option<u32>,
+    sum: Option<i64>,
+    max: Option<i64>,
+) -> IntegerBounds {
+    if let Some(peak) = max {
+        bounds.max = peak;
+        if size == Some(1) {
+            bounds.min = peak;
+        }
+    } else if let (Some(n), Some(total)) = (size, sum) {
+        let other = i128::from(n) - 1;
+        let remaining = |n: i64| i128::from(total) - other * i128::from(n);
+        let low = remaining(bounds.max);
+        let high = remaining(bounds.min);
+        bounds.min = bounds.min.max(i64::try_from(low).unwrap_or(i64::MIN));
+        bounds.max = bounds.max.min(i64::try_from(high).unwrap_or(i64::MAX));
+    }
+    bounds
+}
 
 impl CountIf {
     // Only prove a hit or miss if every contributing row agrees.
@@ -530,25 +583,37 @@ impl RowChecks {
         &self,
         key: &ReferenceKey<'_>,
         value_key: Option<usize>,
-    ) -> Result<IntegerBounds> {
+    ) -> Result<Option<IntegerBounds>> {
         let mut bounds = self.limits;
         if let Some(i) = value_key {
             let n = key.integer(i)?;
-            ensure!(bounds.contains(n), BAD_KEY);
+            if !bounds.contains(n) {
+                return Ok(None);
+            }
             bounds = IntegerBounds { min: n, max: n };
         }
         for test in &self.tests {
             match *test {
-                KeyTest::Text(i, ref text) => ensure!(key.text(i)? == text, BAD_KEY),
-                KeyTest::Range(i, limits) => ensure!(limits.contains(key.integer(i)?), BAD_KEY),
+                KeyTest::Text(i, ref text) => {
+                    if key.text(i)? != text {
+                        return Ok(None);
+                    }
+                }
+                KeyTest::Range(i, limits) => {
+                    if !limits.contains(key.integer(i)?) {
+                        return Ok(None);
+                    }
+                }
                 KeyTest::Compare(i, op, j) => {
-                    ensure!(op.matches(key.integer(i)?, key.integer(j)?), BAD_KEY);
+                    if !op.matches(key.integer(i)?, key.integer(j)?) {
+                        return Ok(None);
+                    }
                 }
                 KeyTest::Lower(i, op) => {
                     let n = key.integer(i)?;
-                    let min = n
-                        .checked_add(i64::from(op == ColumnOp::Above))
-                        .context(BAD_KEY)?;
+                    let Some(min) = n.checked_add(i64::from(op == ColumnOp::Above)) else {
+                        return Ok(None);
+                    };
                     bounds.min = bounds.min.max(min);
                     if op == ColumnOp::Equals {
                         bounds.max = bounds.max.min(n);
@@ -556,9 +621,9 @@ impl RowChecks {
                 }
                 KeyTest::Upper(i, op) => {
                     let n = key.integer(i)?;
-                    let max = n
-                        .checked_sub(i64::from(op == ColumnOp::Above))
-                        .context(BAD_KEY)?;
+                    let Some(max) = n.checked_sub(i64::from(op == ColumnOp::Above)) else {
+                        return Ok(None);
+                    };
                     bounds.max = bounds.max.min(max);
                     if op == ColumnOp::Equals {
                         bounds.min = bounds.min.max(n);
@@ -566,8 +631,10 @@ impl RowChecks {
                 }
             }
         }
-        ensure!(bounds.min <= bounds.max, BAD_KEY);
-        Ok(bounds)
+        if bounds.min > bounds.max {
+            return Ok(None);
+        }
+        Ok(Some(bounds))
     }
 }
 
@@ -580,6 +647,48 @@ impl Report<'_> {
     ) -> Result<RowChecks> {
         let original = cols.original_metric();
         let group = original.map_or(cols.aggregate.fields().0, |m| &m.group_by);
+        let row = original.map_or(&cols.filters.row, |m| &m.row);
+        let filters = Predicates {
+            at_least: self.at_least,
+            above: self.above,
+            equals: self.equals,
+            equals_int: self.equals_int,
+            compare_int: self.compare_int,
+        };
+        let checks = self.row_checks(
+            group,
+            &filters,
+            compare_rows.then_some(row),
+            self.require_ranges,
+        )?;
+        ensure!(
+            self.matched == self.rows || !filters.is_empty(),
+            "reference without row filters reports {} matches for {} rows, pass the original summary with its filters",
+            self.matched, self.rows
+        );
+        if compare_value {
+            let value = match original {
+                Some(m) => m.value.as_deref(),
+                None => cols.aggregate.fields().1,
+            };
+            if let Some(field) = value {
+                ensure!(
+                    self.value.as_deref() == Some(field),
+                    "same_metric requires the same {} column .{field}",
+                    if self.max_by.is_some() { "max" } else { "sum" }
+                );
+            }
+        }
+        Ok(checks)
+    }
+
+    fn row_checks(
+        &self,
+        group: &GroupColumns,
+        filters: &Predicates<'_>,
+        expected: Option<&RowRequirement>,
+        ranges: Option<&RawValue>,
+    ) -> Result<RowChecks> {
         let mut checks = RowChecks {
             limits: UNBOUNDED,
             left: UNBOUNDED,
@@ -588,7 +697,6 @@ impl Report<'_> {
             tests: Vec::new(),
             complete: Vec::new(),
         };
-        let row = original.map_or(&cols.filters.row, |m| &m.row);
         let integer = |c: IntegerCondition| c.0;
         // Use the historical summand even for a cross-metric comparison.
         // An unrelated column can vary freely within the group.
@@ -632,17 +740,27 @@ impl Report<'_> {
             };
             checks.tests.push(test);
         };
-        for (name, raw, filters, op) in [
-            ("at_least", self.at_least, &row.at_least, ColumnOp::AtLeast),
-            ("above", self.above, &row.above, ColumnOp::Above),
+        for (name, raw, expected, op) in [
+            (
+                "at_least",
+                filters.at_least,
+                expected.map(|row| row.at_least.as_slice()),
+                ColumnOp::AtLeast,
+            ),
+            (
+                "above",
+                filters.above,
+                expected.map(|row| row.above.as_slice()),
+                ColumnOp::Above,
+            ),
             (
                 "equals_int",
-                self.equals_int,
-                &row.equals_int,
+                filters.equals_int,
+                expected.map(|row| row.equals_int.as_slice()),
                 ColumnOp::Equals,
             ),
         ] {
-            check_filter(name, raw, compare_rows.then_some(filters), integer, |c| {
+            check_filter(name, raw, expected, integer, |c| {
                 if !identifier(&c.field) || (op == ColumnOp::Above && c.value == i64::MAX) {
                     return false;
                 }
@@ -663,8 +781,8 @@ impl Report<'_> {
         }
         check_filter(
             "equals",
-            self.equals,
-            compare_rows.then_some(&row.equals),
+            filters.equals,
+            expected.map(|row| row.equals.as_slice()),
             std::convert::identity,
             |c| {
                 if !identifier(&c.field) || c.value.len() > TEXT_LIMIT {
@@ -683,8 +801,8 @@ impl Report<'_> {
         )?;
         check_filter(
             "compare_int",
-            self.compare_int,
-            compare_rows.then_some(&row.compare_int),
+            filters.compare_int,
+            expected.map(|row| row.compare_int.as_slice()),
             std::convert::identity,
             |c| {
                 if !identifier(&c.field) || !identifier(&c.other) || c.field == c.other {
@@ -694,30 +812,7 @@ impl Report<'_> {
                 true
             },
         )?;
-        ensure!(
-            self.matched == self.rows
-                || self.at_least.is_some()
-                || self.above.is_some()
-                || self.equals_int.is_some()
-                || self.equals.is_some()
-                || self.compare_int.is_some(),
-            "reference without row filters reports {} matches for {} rows, pass the original summary with its filters",
-            self.matched, self.rows
-        );
-        if compare_value {
-            let value = match original {
-                Some(m) => m.value.as_deref(),
-                None => cols.aggregate.fields().1,
-            };
-            if let Some(field) = value {
-                ensure!(
-                    self.value.as_deref() == Some(field),
-                    "same_metric requires the same {} column .{field}",
-                    if self.max_by.is_some() { "max" } else { "sum" }
-                );
-            }
-        }
-        if let Some(raw) = self.require_ranges {
+        if let Some(raw) = ranges {
             let ranges = serde_json::from_str::<Vec<&RawValue>>(raw.get())?;
             ensure!(!ranges.is_empty(), "empty reference require_ranges");
             let mut seen = std::collections::HashSet::new();
@@ -765,6 +860,28 @@ impl Report<'_> {
         Ok(checks)
     }
 
+    // Each declaration needs a possible witness. Different declarations can
+    // share a row, or be satisfied by different rows. A discarded input row
+    // can also be a witness, so only search a complete set of matches.
+    fn required(&self, group: &GroupColumns) -> Result<Vec<(usize, RowChecks)>> {
+        let mut pending = Vec::new();
+        if let Some(rows) = &self.require_rows {
+            ensure!(
+                self.rows != 0 && !rows.is_empty(),
+                "reference require_rows needs input rows and conditions"
+            );
+            for (i, raw) in rows.iter().enumerate() {
+                let Named(row) = serde_json::from_str::<Named<Predicates>>(raw.get())?;
+                ensure!(!row.is_empty(), "empty reference require_row {}", i + 1);
+                let checks = self.row_checks(group, &row, None, None)?;
+                if self.matched == self.rows {
+                    pending.push((i + 1, checks));
+                }
+            }
+        }
+        Ok(pending)
+    }
+
     fn bind(
         self,
         checks: RowChecks,
@@ -786,12 +903,15 @@ impl Report<'_> {
             "per_group needs a complete all report with quote_wide and consistent counts"
         );
         // A reference must keep every group, including zero-hit groups.
+        let original = cols.original_metric();
+        let group = original.map_or(cols.aggregate.fields().0, |m| &m.group_by);
+        let mut pending = self.required(group)?;
         if let Some(Named(bounds)) = self.require_groups {
             bounds.check_groups(self.groups)?;
         }
         for field in self.extra.keys() {
             ensure!(
-                matches!(field.as_str(), "input_counted" | "input_integers" | "require_rows" | "require_selection"),
+                matches!(field.as_str(), "input_counted" | "input_integers" | "require_selection"),
                 "unsupported reference field {field}, use a single ranking without group filters or totals"
             );
         }
@@ -835,8 +955,6 @@ impl Report<'_> {
         } else {
             None
         };
-        let original = cols.original_metric();
-        let group = original.map_or(cols.aggregate.fields().0, |m| &m.group_by);
         ensure!(
             keys.matches(group),
             "reference grouping must match names, order and types"
@@ -918,7 +1036,7 @@ impl Report<'_> {
                 ensure!(range.contains(total), "reference sum outside require_sum");
             }
             let key = ReferenceKey::decode(&key, group.columns())?;
-            let bounds = checks.group_bounds(&key, value_key)?;
+            let bounds = checks.group_bounds(&key, value_key)?.context(BAD_KEY)?;
             let restricted = bounds.min != i64::MIN || bounds.max != i64::MAX;
             let hit = match test {
                 Some(t) => {
@@ -977,6 +1095,34 @@ impl Report<'_> {
                 minimum_rows += min;
                 maximum_rows += max;
             }
+            if !pending.is_empty() {
+                let size = count
+                    .filter(|_| !conditional || hit == Some(true))
+                    .or(group_size);
+                let amount = possible_amount(bounds, size, sum.filter(|_| !indicator), max);
+                let hits = if indicator {
+                    sum.map(|s| s as u32)
+                } else {
+                    count
+                };
+                pending.retain(|(_, row)| {
+                    let Ok(Some(mut limits)) = row.group_bounds(&key, None) else {
+                        return true;
+                    };
+                    limits.min = limits.min.max(amount.min);
+                    limits.max = limits.max.min(amount.max);
+                    if limits.min > limits.max {
+                        return true;
+                    }
+                    let Some(test) = test else { return false };
+                    match test.outcome(group, &key, row, self.value.as_deref(), limits) {
+                        Ok(Some(true)) => hits == Some(0),
+                        Ok(Some(false)) => size.is_some() && hits == size,
+                        Ok(None) => false,
+                        Err(_) => true,
+                    }
+                });
+            }
             // A historical observation can be at the domain maximum.
             // A prior 100% share can never increase, but it must not
             // prevent another key's increase from being reported.
@@ -1012,6 +1158,9 @@ impl Report<'_> {
             );
         } else if has_sum {
             ensure!((minimum_rows..=maximum_rows).contains(&matched), BAD_SUM);
+        }
+        if let Some((index, _)) = pending.first() {
+            bail!("reference require_row {index} cannot match any reported group");
         }
         // A visible identity permits only one matching row per group,
         // even when another key column splits equal identities across groups.

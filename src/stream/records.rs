@@ -1809,9 +1809,14 @@ fn reduce<T: Default + Copy>(
         let mut de = serde_json::Deserializer::from_str(line);
         // Keep short tuples on the stack. Only the active slots take part
         // in missing-field checks and in the key sent to the group table.
-        let mut local = [const { Part::Missing }; GroupColumns::INLINE];
+        let mut single;
+        let mut local;
         let mut wide;
-        let parts = if width <= local.len() {
+        let parts = if width == 1 {
+            single = Part::Missing;
+            std::slice::from_mut(&mut single)
+        } else if width <= GroupColumns::INLINE {
+            local = [const { Part::Missing }; GroupColumns::INLINE];
             &mut local[..width]
         } else {
             wide = vec![Part::Missing; width];
@@ -1839,7 +1844,7 @@ fn reduce<T: Default + Copy>(
         if population.period != Period::Other && (keep || pair_before_filter) {
             let key = keys::join(parts, &mut scratch);
             let count = if compared.hit { contribution } else { 0 };
-            let slot = groups.slot(&key)?;
+            let slot = groups.slot(key)?;
             let first = slot == aggregates.len();
             if first {
                 aggregates.push(T::default());

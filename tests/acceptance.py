@@ -3043,6 +3043,29 @@ return report(run, review, reply)"""
         self.assertEqual(m.tool("check", script=source, args=[arg(original)], pin=True), pin)
         self.assertEqual(m.tool("submit", **job, program_sha256=pin["program_sha256"])["summary"]["top"], [])
 
+        # Swapping the two keys preserves the inventory, order by total,
+        # counts and grand total. A required row still puts 100 in build.
+        old = baseline('jsonl.require_row(.tool == "build",.units == 100)\n' + group,
+                       b'{"tool":"build","units":100}\n{"tool":"test","units":300}')
+        first, second = old["top"]
+        swapped = dict(old, top=[dict(first, key=second["key"]), dict(second, key=first["key"])])
+        rule = group + "\njsonl.above(.sum,per_group($prior))\nawait llm.analyze()"
+        pin = m.tool("check", script=rule, args=[arg(old)], pin=True)
+        why = "reference require_row 1"
+        self.assertIn(why, self.cli("check", "-e", rule, "--arg", arg(swapped), code=1)["error"])
+        with self.assertRaisesRegex(ValueError, why):
+            m.tool("check", script=rule, args=[arg(swapped)], pin=True)
+        (self.inputs / "cost.jsonl").write_bytes(
+            b'{"tool":"test","units":80}\n{"tool":"build","units":200}')
+        submit = dict(id="cost", input="cost.jsonl", program_sha256=pin["program_sha256"])
+        with self.assertRaisesRegex(ValueError, "no matching pinned report"):
+            m.tool("submit", **submit)
+        self.assertEqual(m.tool("check", script=rule, args=[arg(old)], pin=True), pin)
+        job = m.tool("submit", **submit)
+        self.assertEqual(job["state"], "waiting")
+        self.assertEqual([r["key"] for r in job["summary"]["top"]], ["build"])
+        self.assertTrue(m.tool("resolve", id="cost", request=job["request"], answer="review build")["committed"])
+
         # The prior ceiling rules out any late calls, even though duration
         # is neither the key nor a subtotal. A false hit would hide today's
         # only late call and let the job complete without review.

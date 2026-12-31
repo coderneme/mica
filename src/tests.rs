@@ -4490,6 +4490,50 @@ fn reference_measures_follow_typed_keys() -> Result<()> {
         json!(i64::MAX.to_string()),
     )?;
 
+    // Each requirement needs a possible row, not a distinct group. The
+    // same input can satisfy both, or each can select a different row.
+    let required = r#"jsonl.require_row(.k == "x",.ms > .cap)
+jsonl.require_row(.k == "y",.ms == 1)
+jsonl.require_row(.k == "x",.ms == 4)
+jsonl.require_row(.ms == 1)"#;
+    let data = r#"{"k":"x","ms":4,"cap":2}
+{"k":"y","ms":1,"cap":3}"#;
+    for (group, field, wrong) in [
+        ("jsonl.max_by(.k,.ms,all)", "max", 0),
+        (
+            "jsonl.group_by(.k,indicator(.ms > .cap),.sum,all)",
+            "sum",
+            0,
+        ),
+        (
+            "jsonl.group_by(.k,.ms,.count,all,count_if(.ms > .cap))",
+            "count",
+            0,
+        ),
+    ] {
+        check(&format!("{required}\n{group}"), data, field, json!(wrong))?;
+    }
+    let hidden = format!("{required}\njsonl.equals(.k,\"y\")\njsonl.sum_by(.k,.ms,all)");
+    let producer = Program::compile(&format!("{hidden}\njsonl.report(\"quote_wide\")"))?;
+    let report = String::from_utf8(producer.run(data.as_bytes())?)?;
+    // The required x row was filtered out. Only y needs a visible group.
+    Template::compile("jsonl.sum_by(.k,.ms,all)\njsonl.above(.sum,per_group($old))")?
+        .bind(&[&format!("old={report}")])?;
+
+    // Reserve one known contribution, allowing the other to cancel it.
+    let source = r#"jsonl.require_row(.fee == 1)
+jsonl.require_range(.fee,-1,1)
+jsonl.sum_by(.k,.fee,all)"#;
+    let old = Program::compile(&format!("{source}\njsonl.report(\"quote_wide\")"))?;
+    let rows = b"{\"k\":\"a\",\"fee\":1}\n{\"k\":\"a\",\"fee\":-1}";
+    let mut report: Value = serde_json::from_slice(&old.run(rows.as_slice())?)?;
+    let template = Template::compile(&format!("{source}\njsonl.above(.sum,same_metric($old))"))?;
+    for sum in -2..=2 {
+        report["top"][0]["sum"] = json!(sum);
+        let possible = (-1..=1).any(|other| 1 + other == sum);
+        assert_eq!(template.bind(&[&format!("old={report}")]).is_ok(), possible);
+    }
+
     // A non-key test can be decided by the prior rows alone. A new
     // selection need not carry the same limits as the old one.
     for (filters, group, change, field, bad) in [

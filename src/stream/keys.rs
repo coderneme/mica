@@ -211,11 +211,12 @@ const SEPARATOR: char = '\0';
 const INTEGER: char = '\u{1}';
 
 #[inline]
-pub(super) fn join<'a>(parts: &mut [Part<'a>], scratch: &'a mut String) -> Cow<'a, str> {
-    if let [Part::Text(text)] = parts {
-        return std::mem::take(text);
+pub(super) fn join<'a>(parts: &'a [Part<'_>], scratch: &'a mut String) -> &'a str {
+    // The lookup borrows this row. Only a new group copies the key.
+    match parts {
+        [Part::Text(text)] => text,
+        _ => join_parts(parts, scratch),
     }
-    Cow::Borrowed(join_parts(parts, scratch))
 }
 
 fn join_parts<'a>(parts: &[Part<'_>], scratch: &'a mut String) -> &'a str {
