@@ -126,9 +126,7 @@ impl Script {
             .as_deref()
             .context("missing jsonl input")?
             .as_bytes();
-        if let Some(hash) = &self.input_sha256 {
-            hash.check(&InputSha256::of(raw))?;
-        }
+        parts::check_bytes(raw, self.input_sha256.as_ref())?;
         Ok((raw, local))
     }
 }

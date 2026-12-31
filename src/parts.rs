@@ -111,9 +111,7 @@ impl InlineInput {
 
     pub(crate) fn checked_bytes(&self) -> Result<&[u8]> {
         let raw = self.jsonl.as_bytes();
-        if let Some(digest) = &self.input_sha256 {
-            digest.check(&InputSha256::of(raw))?;
-        }
+        check_bytes(raw, self.input_sha256.as_ref())?;
         Ok(raw)
     }
 }
@@ -138,18 +136,23 @@ pub fn run_inputs(
     );
     let mut ids = HashSet::with_capacity(inputs.len());
     let mut unique = HashMap::new();
+    let mut verified = [None; MAX_PARTS];
     let mut ready = Vec::with_capacity(inputs.len());
     for plan::Named(item) in &inputs {
         ensure!(
             stream::valid_id(&item.id) && ids.insert(&item.id),
             "invalid or duplicate input id"
         );
-        let raw = item
-            .checked_bytes()
-            .with_context(|| format!("input {}", item.id))?;
         // Only identical bytes under this one fixed rule share a scan.
+        // An omitted pin never vouches for a later copy.
         let next = unique.len();
-        let index = *unique.entry(raw).or_insert(next);
+        let index = *unique.entry(item.jsonl.as_str()).or_insert(next);
+        let pin = item.input_sha256.as_ref();
+        if pin.is_some() && pin != verified[index] {
+            item.checked_bytes()
+                .with_context(|| format!("input {}", item.id))?;
+            verified[index] = pin;
+        }
         ready.push(index);
     }
     let mut items = crate::scripts::Reports::new(None, unique.len(), inputs.len())?;
@@ -194,10 +197,15 @@ pub(crate) fn inline_bytes(input: impl Read, expected: Option<&InputSha256>) -> 
         bytes.len() as u64 <= INLINE_LIMIT,
         "inline inputs over 256 KiB"
     );
-    if let Some(digest) = expected {
-        digest.check(&InputSha256::of(&bytes))?;
-    }
+    check_bytes(&bytes, expected)?;
     Ok(bytes)
+}
+
+pub(crate) fn check_bytes(raw: &[u8], expected: Option<&InputSha256>) -> Result<()> {
+    if let Some(pin) = expected {
+        pin.check(&InputSha256::of(raw))?;
+    }
+    Ok(())
 }
 
 #[derive(Debug, Deserialize, Serialize)]

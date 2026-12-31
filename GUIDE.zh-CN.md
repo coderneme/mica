@@ -2783,7 +2783,7 @@ for r in items:
 PY
 ```
 
-* **一个程序。** `run --inputs --receipts` 要求 `--program-sha256` 和 `--input-sha256`。后者覆盖实际发送的整个数组，包括编号、顺序、输入原文及末尾换行。相同输入仍只扫描一次。例如两个编号对应相同字节时，扫描一次，交付两项结果。宿主要核对 `items` 里的编号和顺序。`input_scans` 记录扫描次数，可能小于结果条数。
+* **一个程序。** `run --inputs --receipts` 要求 `--program-sha256` 和 `--input-sha256`。后者覆盖实际发送的整个数组，包括编号、顺序、输入原文及末尾换行。相同原文只扫描一次。Mica 逐项核对所有给出的输入摘要。同一数组内，只有原文字节和所给摘要都相同时，后续副本才能沿用前一项的核验结果。行尾不同就按两份输入处理。例如两个编号对应相同字节时，扫描一次，交付两项结果。宿主要核对 `items` 里的编号和顺序。`input_scans` 记录扫描次数，可能小于结果条数。
 * **多个程序。** `run --scripts --receipts` 要求 `--input-sha256` 和每项的 `program_sha256`。沿用[前面的脚本清单](#一次核对和运行多份脚本)，用 `read_batch(reply, array)` 核对。程序摘要已在批准的数组内。两种方式都可另给每项 `input_sha256`。所有程序和已给的输入摘要在扫描前核对，任何一项失败都没有批量输出。
 * **转交。** 外层只有 `batch_text` 和 `batch_sha256`。前者是普通批量结果的 UTF-8 原文，包含末尾 LF。[Python](examples/report_session.py) 返回原始字节，[JavaScript](examples/review.mjs) 的 `verifiedBatchText(reply, array, program)` 接收解码后的外层对象，返回原文。多脚本时省略第三个参数。转发时不要重新编码内层数字。JavaScript 需要读数时，事先核准 `--quote-wide-ints`，按 `BigInt` 读取大整数。
 * **独立核对。** 将 `["mica/batch/v1",数组摘要,程序摘要或null,原文摘要]` 编为无空格、无末尾换行的紧凑 JSON，各摘要都是小写 SHA-256 十六进制。再对这些 UTF-8 字节计算 SHA-256，结果应为 `batch_sha256`。数组和固定程序摘要必须来自发送前的批准记录。它能发现错配和转码，不验证发送者身份。完全相同的请求可重放。若要区分轮次，将轮次写进任务编号。

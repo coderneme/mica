@@ -1448,6 +1448,32 @@ jsonl.sum_by(.tool,.units,1)"#,
             "{bad}"
         );
     }
+    // A copy without a pin cannot approve a later one. Equal pins
+    // cannot approve different bytes, even with the same JSON value.
+    let pin = InputSha256::of(valid.as_bytes());
+    let mut copies = json!([
+        {"id":"free","jsonl":valid},
+        {"id":"first","jsonl":valid,"input_sha256":pin},
+        {"id":"again","jsonl":valid,"input_sha256":pin.as_str().to_uppercase()}
+    ]);
+    let run = |batch: &Value| one.run_inputs(batch.to_string().as_bytes(), None, Numbers);
+    let checked: Value = serde_json::from_slice(&run(&copies)?)?;
+    assert_eq!(checked["input_scans"], 1);
+    assert_eq!(checked["items"][2]["id"], "again");
+    let changed = format!("{valid}\n");
+    for (i, context) in [(1, "input first"), (2, "input again")] {
+        let mut stale = copies.clone();
+        stale[i]["input_sha256"] = json!(InputSha256::of(changed.as_bytes()));
+        let err = run(&stale).unwrap_err();
+        assert_eq!(err.to_string(), context);
+        assert_eq!(err.root_cause().to_string(), "input SHA-256 mismatch");
+    }
+    copies[2]["jsonl"] = json!(changed);
+    assert_eq!(run(&copies).unwrap_err().to_string(), "input again");
+    copies[2]["input_sha256"] = json!(InputSha256::of(changed.as_bytes()));
+    let checked: Value = serde_json::from_slice(&run(&copies)?)?;
+    assert_eq!(checked["input_scans"], 2);
+
     // In-memory batches and a streaming reader must agree at the line
     // limit, including CRLF and a final row without a newline.
     let plain = "{\"tool\":\"茶\"}";

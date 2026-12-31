@@ -1044,6 +1044,19 @@ class Acceptance(unittest.TestCase):
         before = run(inputs, *args, "-e", other, "--program-sha256", pins[1], "--receipts")
         current = run(inputs, *fixed, "--receipts")
         self.assertEqual(json.loads(read_batch(before, digest(inputs), pins[1]))["input_scans"], 1)
+        # Refresh the outer approval for each array. A stale pin on a
+        # later copy must withhold the whole receipt before the first scan.
+        def repeated(items, code=0):
+            wire = pack(items)
+            return run(wire, "--inputs", "-e", rule, "--program-sha256", pins[0],
+                       "--input-sha256", digest(wire), "--receipts", code=code)
+
+        pinned = [dict(j, input_sha256=digest(raw.encode())) for j in jobs]
+        approval = digest(pack(pinned))
+        self.assertEqual(read_batch(repeated(pinned), approval, pins[0]), run(inputs, *fixed))
+        stale_pin = dict(pinned[1], input_sha256=digest(raw.rstrip().encode()))
+        late = [dict(id="bad-row", jsonl="invalid"), pinned[0], stale_pin]
+        self.assertIn(b"input time: input SHA-256 mismatch", repeated(late, code=1))
         run(inputs, *args, "-e", rule, "--receipts", code=1)
         run(inputs, "--inputs", "-e", rule, "--receipts", code=2)
         run(inputs, "-e", rule, "--input-sha256", digest(inputs), "--receipts", code=1)
