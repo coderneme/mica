@@ -2453,6 +2453,44 @@ fn main(x: Input) -> Commit {
         self.assertIn("stable", error)
         self.assertEqual(self.store.read_bytes(), before)
 
+        # The same diagnostic can come from either main.mica. Only the host
+        # knows which deployment was running and which state it received.
+        converter = self.folder / "convert" / "main.mica"
+        converter.parent.mkdir()
+        convert = f"fn main(rows: [int]) -> [int] {{ return append(rows, checked({amount})); }}"
+        review = """record Policy {}
+record Input { state: [int], config: Policy, request: int }
+record Commit { state: [int], result: text }
+fn main(x: Input) -> Commit {
+    for n in x.state {
+        if checked(n) != x.request { fail "wrong amount"; }
+    }
+    return Commit { state: x.state, result: "compatible" };
+}
+"""
+        change = ("upgrade", "--convert-with", converter, "--check", amount,
+                  "--migrate-state", empty, expected)
+        messages = []
+        for stage, program, state in [("converter", converter, empty), ("target", entry, expected)]:
+            for path, body in [(converter, convert), (entry, review)]:
+                limit = int(amount) - (path == program)
+                path.write_text(f"""needs stdin;
+fn checked(n: int) -> int {{
+    if n > {limit} {{ fail "outside quota"; }}
+    return n;
+}}
+{body}
+""")
+            problem = self.call(*change, full_error=True)
+            messages.append(problem["message"])
+            self.assertEqual(json.loads(problem["message"])["code"], "E_REJECT")
+            with host.application([program]) as (_, identity):
+                self.assertEqual(problem.get("migration"), {
+                    "stage": stage, "deployment": sha256(identity).hexdigest(), "state": state,
+                })
+            self.assertEqual(self.store.read_bytes(), before)
+        self.assertEqual(messages[0], messages[1])
+
     def test_approval_binds_store_and_actual_rule_module(self):
         booking = dict(self.first, start=750, end=780)
         self.request("booking", booking, "booked", 1)

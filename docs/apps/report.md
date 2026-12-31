@@ -16,6 +16,12 @@ The application work started at `f57a14c` and was integrated with `34c08ad`. Its
 
 The integrated CLI replayed both policies on one build. Each implementation passed 14 baseline and 23 final cases. Replay checks the source manifest, application files, test names, case IDs, failure codes and binary stability within the run. Different machines can produce different binary digests. Historical timings below describe the development branch.
 
+## 区分两份程序的迁移拒绝 / Identify a failed migration call
+
+在 `7fe64c7` 上，两份同名程序都能对 `9007199254740993` 报出相同位置、相同消息的 `E_REJECT`。分别把转换或核验上限调低 1，原始错误仍然相同。[定位迁移失败](README.zh-CN.md#定位迁移失败)用宿主记录的阶段、部署和状态摘要区分两次调用。两次拒绝都没有交付结果，原库逐字节不变。
+
+Run `python3 tests/apps/e2e.py Upgrades.test_migrated_state_must_survive_a_second_check` after building the release CLI. The two programs report an identical rejection at the same location when either limit is one below the exact input. The [migration diagnostic](README.md#locate-a-migration-failure) identifies the program and state in each case. Both refusals leave stdout empty and the store unchanged.
+
 ## 分散耗时最长的升级检查 / Distribute long upgrade checks
 
 在 `ce220d4` 的 100 项应用验收中，串行测得最慢的三项都分到了第一个进程。用 Mica 排名，按同一批耗时复算，把这三项分别排到三个进程的开头。其余项目仍按发现顺序轮流分配。三项的选择是静态的，项目变化后要重新测量。串行入口和每个用例内的操作顺序保持原样。

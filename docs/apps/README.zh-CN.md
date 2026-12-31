@@ -916,6 +916,17 @@ python3 "$host" rollback "$store" "$@" --approve "${undo_numbering:?}"
 
 只有 `upgrade` 接受 `--convert-with`，须列出转换程序自己的 `main.mica` 和全部导入文件。Python 把路径列表作为 `convert_with` 传给 `host.change`。新旧状态摘要都必填。预览和应用变更时，转换程序各执行一次，只接收原状态。宿主按独立的目标摘要核对输出列表，目标程序还须核验并原样返回该列表。每次调用都受原有应用限额约束。核准包括转换程序的部署摘要。转换程序、快照或最后一条回执发生变化时要重新审阅。状态字节不变时使用普通升级，无需迁移。
 
+### 定位迁移失败
+
+使用 `--convert-with` 时，两份程序都可能在 `main.mica` 的同一行报错。任一次调用中 Mica 报错时，读取宿主 `E_TRANSACTION` 的 `migration` 字段。Python 可读 `ApplicationError.migration`。原始 `message` 及已有的输入或输出路径都会保留。
+
+| `migration.stage` | 用哪个已审阅程序核对 `migration.deployment` | 用哪份状态的摘要核对 `migration.state` |
+| --- | --- | --- |
+| `converter` | 转换程序及其导入文件 | 作为全部输入的原列表 |
+| `target` | 目标程序及其导入文件，沿用所选上下文模式 | 核验输入中 `state` 下的转换结果列表 |
+
+修改前先与对应的 `check` 部署摘要比对。例如，转换程序的 `input_path` 为 `[0]` 时指向原列表首项。目标程序的 `["state",0]` 指向转换后列表的首项。阶段只说明哪次调用失败。仍需核对原数据、配置和规则，再决定修改哪里。宿主发现摘要不符、测试套件失败时均无 `migration` 字段。诊断不能用于核准。
+
 ## 在现有 Python 进程中连续提交
 
 处理多次独立请求时，可以复用 Python 解释器。下面仍然**每次**核对程序和选定的模块，分别打开、提交并关闭数据库。每个新的业务决定都由 Mica 做出。重放 `first` 会返回原回执。后续失败不撤销已经提交的请求。

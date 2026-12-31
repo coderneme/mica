@@ -24,6 +24,7 @@ class ApplicationError(ValueError):
         self.input_path = None
         self.output_path = None
         self.suite_sha256 = None
+        self.migration = None
         try:
             issue = json.loads(message)
         except (ValueError, RecursionError):
@@ -590,14 +591,24 @@ def change(db, app, approval, *, check=None, config=None, state_change=None, set
             # A separate Mica program can read a layout the target no longer accepts.
             # Give it only the pinned state, never the receipts or a live contract.
             with application(convert_with) as (program, converter):
-                converted = invoke(program, "run", state)
+                try:
+                    converted = invoke(program, "run", state)
+                except ApplicationError as error:
+                    error.migration = dict(stage="converter", deployment=digest(converter), state=digest(state))
+                    raise
             if not isinstance(converted, list):
                 raise ValueError("migration must produce a state list")
             next_state = encode(converted)
         check_state(state, next_state, state_change)
         if state_change is not None:
             # A successful conversion does not prove the new application can read its own state.
-            if evaluate(entry, next_state, config, check, contract, True) != (next_state, "compatible"):
+            try:
+                reviewed = evaluate(entry, next_state, config, check, contract, True)
+            except ApplicationError as error:
+                if convert_with is not None:
+                    error.migration = dict(stage="target", deployment=digest(target), state=digest(next_state))
+                raise
+            if reviewed != (next_state, "compatible"):
                 raise ValueError("migration must be stable when checking the target state")
 
     # Receipts are append-only. Even a business refusal can advance their high-water mark.
@@ -817,8 +828,11 @@ if __name__ == "__main__":
                 problem["input_path"] = error.input_path
             if error.output_path is not None:
                 problem["output_path"] = error.output_path
-        if isinstance(error, ApplicationError) and error.suite_sha256 is not None:
-            problem["suite_sha256"] = error.suite_sha256
+        if isinstance(error, ApplicationError):
+            if error.suite_sha256 is not None:
+                problem["suite_sha256"] = error.suite_sha256
+            if error.migration is not None:
+                problem["migration"] = error.migration
         if isinstance(error, ReviewError):
             problem["review"] = error.review
         print(json.dumps(problem), file=sys.stderr)

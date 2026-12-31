@@ -916,6 +916,17 @@ Revision 4 restores the original list. Rollback uses the saved bytes and reverse
 
 Only `upgrade` accepts `--convert-with`. List the converter's own `main.mica` and every imported file. In Python pass these paths as `convert_with` to `host.change`. Both migration digests are mandatory. Preview and application each run the converter on the original state alone, check its output list against the independent target digest, then require the target application to verify that list unchanged. Each invocation has its own existing application limits. The approval binds the converter deployment. A different converter, a changed snapshot or a new receipt requires a new review. If the bytes do not change, use an ordinary upgrade without migration.
 
+### Locate a migration failure
+
+With `--convert-with`, both programs can report the same line in a file called `main.mica`. When Mica fails during either call, read `migration` on the host's `E_TRANSACTION` error or `ApplicationError.migration` in Python. The original `message` and any input or output path stay available.
+
+| `migration.stage` | Match `migration.deployment` to the reviewed program | Match `migration.state` to the digest of |
+| --- | --- | --- |
+| `converter` | Converter and its imports | Original list supplied as the whole input |
+| `target` | Target and its imports, with the selected context mode | Converted list under `state` in the review input |
+
+Compare the deployment with the corresponding `check` result before editing. For example, `input_path` of `[0]` in the converter points to the first old item. In the target, `["state",0]` points to the first converted item. The stage identifies the call that failed. Check the source data, configuration and rules before deciding what to fix. Host digest mismatches and test suite failures carry no `migration` field. A diagnostic grants no approval.
+
 ## Use an existing Python process
 
 For several independent requests, keep the Python interpreter running. The following example rechecks the executable and selected modules, opens the store and closes it for **each** request. Mica still makes every new business decision. Replaying `first` returns its original receipt. Each completed request remains committed if a later one fails.
