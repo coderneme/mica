@@ -1820,7 +1820,7 @@ await llm.analyze()"""
         self.assertIn(err, str(failure.exception))
 
         # A one-unit change can admit a tie, even when a double cannot
-        # distinguish the two thresholds. Check both kinds of producer.
+        # distinguish the two thresholds.
         due = 2**53 + 1
 
         def check_floor(src, downstream):
@@ -1851,6 +1851,15 @@ jsonl.select(.vendor:text,.paid:int,.due:int,.floor:int)""",
                     """jsonl.equals(.paid,.due)
 jsonl.at_least(.due,.floor)
 jsonl.at_least(.floor,$minimum)
+jsonl.sum_by(.vendor,.paid,all)
+jsonl.report("quote_wide")""")
+
+        # Neither private column is available to the consumer.
+        check_floor(f"""jsonl.require_range(.cap,0,.ceiling)
+jsonl.require_range(.ceiling,0,{due})
+jsonl.above(.paid,.cap)
+jsonl.select(.vendor:text,.paid:int)""",
+                    """jsonl.above(.paid,$minimum)
 jsonl.sum_by(.vendor,.paid,all)
 jsonl.report("quote_wide")""")
 

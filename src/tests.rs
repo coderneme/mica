@@ -2547,6 +2547,38 @@ fn check_column_bounds_across_scripts() -> Result<()> {
     }
     let fixed = send("jsonl.require_range(.hits,1,9)")?;
     assert!(Program::compile_preserving_matches(&check("0", ".calls"), &fixed, Numbers).is_err());
+    // The cap need not cross the boundary. Recheck its bound on every bind.
+    let select = "jsonl.above(.used,.cap)\njsonl.select(.vendor:text,.used:int)";
+    let rule = Template::compile(&format!("jsonl.require_range(.cap,0,$max)\n{select}"))?;
+    let review = "jsonl.above(.used,100)\njsonl.sum_by(.vendor,.used,1)";
+    let sender = rule.bind(&["max=100"])?;
+    Program::compile_preserving_matches(review, &sender, Numbers)?;
+    let wider = rule.bind(&["max=101"])?;
+    assert!(Program::compile_preserving_matches(review, &wider, Numbers).is_err());
+    let need = format!("jsonl.require_row(.used >= 100)\n{review}");
+    let err = Program::compile_preserving_matches(&need, &sender, Numbers)
+        .err()
+        .unwrap();
+    assert!(err.to_string().contains("require_row #1"));
+    Program::compile_preserving_matches(&need.replace(">=", ">"), &sender, Numbers)?;
+    let one = Program::compile(&format!("jsonl.require_row(.cap == 100)\n{select}"))?;
+    assert!(Program::compile_preserving_matches(review, &one, Numbers).is_err());
+
+    // A checked column endpoint links two comparisons on the same row.
+    let timed = Program::compile(
+        "jsonl.require_range(.warning,.budget,1000)
+jsonl.above(.duration,.budget)
+jsonl.select(.team:text,.duration:int,.warning:int)",
+    )?;
+    let late = "jsonl.above(.duration,.warning)\njsonl.count_by(.team,all)";
+    Program::compile_preserving_matches(late, &timed, Numbers)?;
+    assert!(Program::compile_preserving_matches(
+        &late.replace("above", "at_least"),
+        &timed,
+        Numbers
+    )
+    .is_err());
+
     let missing = Program::compile("jsonl.select(.agent:text,.hits:int)")?;
     assert!(Program::compile_after(&check("0", ".calls"), &missing, Numbers).is_err());
     Ok(())

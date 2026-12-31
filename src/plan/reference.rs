@@ -865,6 +865,34 @@ fn check_required(rows: &[RequiredRow], mut spare: u32, mut excess: i128) -> Res
 
 const BAD_KEY: &str = "reference key contradicts a row filter or input range";
 
+fn at_least(left: &str, right: &str) -> ColumnTest {
+    ColumnTest {
+        field: left.into(),
+        op: ColumnOp::AtLeast,
+        other: right.into(),
+    }
+}
+
+impl RowRequirement {
+    // Only the producer's input checks hold on every discarded row.
+    // Reuse the reference proof for one downstream population at a time.
+    pub(super) fn covered_with_ranges(
+        &self,
+        downstream: &Self,
+        key: Option<(&str, &str)>,
+        ranges: &[InputRange],
+    ) -> bool {
+        let mut row = downstream.clone();
+        let mut checks = RowChecks::default();
+        for range in ranges {
+            checks.restrict(&range.field, range.bounds.constants());
+            range.comparisons(|a, b| row.compare_int.push(at_least(a, b)));
+        }
+        checks.add(&row);
+        checks.propagate() && self.uncovered(&row, key, &checks.fields).is_none()
+    }
+}
+
 impl RowChecks {
     fn slot(&mut self, field: &str) -> usize {
         if let Some(i) = self.fields.iter().position(|c| c.field == field) {
@@ -1138,13 +1166,7 @@ impl Report<'_> {
                     .field
                     .as_deref()
                     .context("reference input range needs a field")?;
-                let limits = range.constants(|a, b| {
-                    terms.links.push(ColumnTest {
-                        field: a.into(),
-                        op: ColumnOp::AtLeast,
-                        other: b.into(),
-                    });
-                })?;
+                let limits = range.constants(|a, b| terms.links.push(at_least(a, b)))?;
                 ensure!(
                     range.complete != Some(true)
                         || limits.min.abs_diff(limits.max).checked_add(1)

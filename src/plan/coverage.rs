@@ -189,10 +189,14 @@ impl RowRequirement {
         &self,
         downstream: &Self,
         key: Option<(&str, &str)>,
+        ranges: &[InputRange],
         needed: impl std::fmt::Display,
     ) -> Result<()> {
         match self.uncovered(downstream, key, &[]) {
             None => Ok(()),
+            Some(_) if !ranges.is_empty() && self.covered_with_ranges(downstream, key, ranges) => {
+                Ok(())
+            }
             Some(Uncovered::Filter(op, field)) => {
                 bail!("upstream jsonl.{op} on .{field} may discard {needed}")
             }
@@ -323,10 +327,15 @@ impl Local {
                                 .collect(),
                             ..Default::default()
                         };
-                        upstream.covers(&period, None, "jsonl.require_pairs before filtering")?;
+                        upstream.covers(
+                            &period,
+                            None,
+                            ranges,
+                            "jsonl.require_pairs before filtering",
+                        )?;
                     }
                 } else {
-                    upstream.covers(&rows, key, "same_metric comparison rows")?;
+                    upstream.covers(&rows, key, ranges, "same_metric comparison rows")?;
                 }
             }
             let counts = cols.aggregate.partial_count().map(|n| ("totals count", n));
@@ -370,13 +379,14 @@ impl Local {
                 need.field
             );
         }
-        upstream.covers(&filters.row, key, "downstream matches")?;
+        upstream.covers(&filters.row, key, ranges, "downstream matches")?;
         // Each required row is independent of the main query and of the
         // other requirements. It must survive even if it cannot be counted.
         for (i, row) in filters.required_rows().iter().enumerate() {
             upstream.covers(
                 row,
                 None,
+                ranges,
                 format_args!("downstream jsonl.require_row #{}", i + 1),
             )?;
         }

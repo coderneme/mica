@@ -45,6 +45,18 @@ pub(crate) struct ColumnCheck {
     pub purpose: Purpose,
 }
 
+impl InputRange {
+    // Keep the proof and the scan in the same direction: left >= right.
+    pub(super) fn comparisons(&self, mut at_least: impl FnMut(&str, &str)) {
+        if let InputBound::Field { field } = &self.bounds.min {
+            at_least(&self.field, field);
+        }
+        if let InputBound::Field { field } = &self.bounds.max {
+            at_least(field, &self.field);
+        }
+    }
+}
+
 impl InputRequirements {
     pub(super) fn register_pair(&mut self, pair: &ColumnTest) {
         self.field(&pair.field, Kind::Int);
@@ -444,12 +456,7 @@ impl Predicates {
             });
         };
         for range in &r.require_ranges {
-            if let InputBound::Field { field } = &range.bounds.min {
-                emit(&range.field, ColumnOp::AtLeast, field, Purpose::Range);
-            }
-            if let InputBound::Field { field } = &range.bounds.max {
-                emit(field, ColumnOp::AtLeast, &range.field, Purpose::Range);
-            }
+            range.comparisons(|a, b| emit(a, ColumnOp::AtLeast, b, Purpose::Range));
         }
         let mut compare =
             |test: &ColumnTest, purpose| emit(&test.field, test.op, &test.other, purpose);

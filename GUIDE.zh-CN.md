@@ -2226,6 +2226,7 @@ jsonl.group_by(.tool, .duration_ms, .mean, 1)' --arg ms=80
 * 同一行的整数列可以连起来核对。上游只保留 `.duration > .budget` 时，下游可用 `jsonl.above(.duration,.warning)` 和 `jsonl.at_least(.warning,.budget)` 筛行。若把第一项改成 `at_least`，三列可能相等，上游就会漏掉这行。相等关系可双向使用。要证明两列相等，须能证明它们分别不小于对方。
 * 整数下限可以来自另一列。下游要求 `.duration > .warning`、`.warning > .budget` 和 `.budget >= 100` 时，上游可只保留 `.duration >= 102`。每一步严格大于都让下限增加 1。耗时恰好等于 102 的行仍可能命中，要求大于 102 就会漏行。预算参数改变后须重新检查。
 * 固定配额也能证明两列的关系。上游保留 `.used > .cap` 时，下游可用 `jsonl.equals(.cap,100)` 和 `jsonl.above(.used,100)`。后者改成 `jsonl.at_least(.used,100)` 会漏掉用量刚好为 100 的记录。只知道配额下限也无法证明用量超过配额。
+* 上游可以不转发 `.cap`。若筛选 `.used > .cap` 前用 `jsonl.require_range(.cap,0,100)` 检查**每条输入记录**，下游只需 `jsonl.above(.used,100)` 就能证明不会漏行。上限改为 101 时，用量和配额都为 101 的记录就可能丢失。`require_row` 只要求存在符合条件的记录，不能用于证明所有行的上限。
 * 每条下游 `require_row` 单独核对。下游若有 `require_unique`，上游一旦可能删行，就要在筛选前对同一组字段检查唯一性。下游如果还要求[清单摘要](#核对预先批准的标识清单)，上游必须保留所有行。跨文件时把整份输入交给上游[一次检查](#多份文件合计一次)。分开检查各份文件可能漏掉跨文件的重复。
 * 下游若对原始列使用普通的 [`require_range`](#交付前检查整数范围)，可能删行的上游必须在筛选前对同一列检查相同或更窄的范围。上游范围更窄会拒绝更多输入，宿主须批准这个差异。下游的合计范围只在计算出合计后检查。
 * `mica_check` 在 `from_select` 对象中传 `"preserve_matches":true`。Rust 用 `Program::compile_preserving_matches(source, &sender, format)` 或 `Template::compile_preserving_matches`。每次绑定都按实际值核对。与 [`--pin`](#运行宿主核准的程序) 合用时，保存两份程序摘要并核准这对计划。更换脚本、参数或对应的发送端时重新检查。
