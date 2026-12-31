@@ -82,11 +82,25 @@ def connect(path, *, readonly=False):
                            isolation_level=None, timeout=1)
 
 
+def input_bytes(value, name, limit):
+    # The caller may reuse a buffer as soon as evaluation starts. Take one snapshot
+    # for validation, evaluation, approval and storage. Preserve the exact JSON bytes.
+    if not isinstance(value, (bytes, bytearray)):
+        raise ValueError(f"{name} must be bytes")
+    if len(value) > limit:
+        raise ValueError(f"{name} too large")
+    return bytes(value)
+
+
+def json_input(value, name, limit):
+    raw = input_bytes(value, name, limit)
+    json.loads(raw.decode())
+    return raw
+
+
 def initialize(path, app, config):
     entry, identity = app
-    if len(config) > 65536:
-        raise ValueError("configuration too large")
-    json.loads(config.decode())
+    config = json_input(config, "configuration", 65536)
     invoke(entry, "check")
     # Reserve a fresh path. Missing stores are never initialized on submit.
     os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
@@ -101,6 +115,7 @@ def initialize(path, app, config):
 
 
 def receipt(db, key, raw):
+    raw = input_bytes(raw, "request", INPUT_LIMIT)
     found = db.execute("SELECT request,response FROM receipts WHERE id=?", (key,)).fetchone()
     if found is None:
         return None
@@ -129,8 +144,7 @@ def validate(key, raw):
 def submit(db, app, key, raw):
     entry, identity = app
     validate(key, raw)
-    # Require a single JSON value before inserting the unchanged bytes in the envelope.
-    json.loads(raw.decode())
+    raw = json_input(raw, "request", INPUT_LIMIT)
     config = None
     for _ in range(3):
         # Observe the deployment and its receipt in one read snapshot.
@@ -185,6 +199,10 @@ def previous(db, current):
 
 def change(db, app, approval, *, check=None, config=None):
     """Preview or approve a state-preserving deployment. Never replay external effects."""
+    if check is not None:
+        check = json_input(check, "check", INPUT_LIMIT)
+        if config is not None:
+            config = json_input(config, "configuration", 65536)
     entry, target = app
     before = snapshot(db)
     active, policy, rev, state, last = before
@@ -197,13 +215,9 @@ def change(db, app, approval, *, check=None, config=None):
     else:
         action = "upgrade"
         if config is None:
-            config = policy
+            config = json_input(policy, "configuration", 65536)
         if (active, policy) == (target, config):
             raise ValueError("deployment and configuration already active")
-        if len(config) > 65536:
-            raise ValueError("configuration too large")
-        json.loads(config.decode())
-        json.loads(check.decode())
         verified, result = evaluate(entry, state, config, check)
         if result != "compatible" or verified != state:
             raise ValueError("review must return compatible and the exact current state")

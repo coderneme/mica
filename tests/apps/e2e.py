@@ -197,6 +197,57 @@ class StoreCase(unittest.TestCase):
 
 
 class Transactions(StoreCase):
+    def test_resident_host_reuses_an_input_buffer(self):
+        self.call("init", "--config", '{"gap":15}')
+        first = host.encode(self.first)
+        cancel = host.encode({"id": "first", "op": "cancel"})
+        incoming = bytearray(first)
+        original = host.evaluate
+
+        def next_message(*args):
+            decision = original(*args)
+            incoming[:] = cancel
+            return decision
+
+        with host.application(self.sources) as app, closing(host.connect(self.store)) as db:
+            with patch.object(host, "evaluate", next_message):
+                booked = host.submit(db, app, "r1", incoming)
+            self.assertEqual(json.loads(booked), {"revision": 1, "result": "booked"})
+            self.assertEqual(host.submit(db, app, "r1", first), booked)
+            with self.assertRaisesRegex(ValueError, "different bytes"):
+                host.submit(db, app, "r1", incoming)
+        self.assertEqual(self.call("receipt", "r1", data=first), booked)
+        self.request("r2", {"id": "first", "op": "cancel"}, "cancelled", 2)
+
+    def test_receipt_compares_the_original_lookup_bytes(self):
+        self.call("init")
+        self.request("r1", self.first, "booked", 1)
+        query = bytearray(host.encode(self.second))
+        booked = host.encode(self.first)
+        with closing(host.connect(self.store, readonly=True)) as db:
+            class Reader:
+                def execute(self, *args):
+                    rows = db.execute(*args)
+                    query[:] = booked
+                    return rows
+
+            with self.assertRaisesRegex(ValueError, "different bytes"):
+                host.receipt(Reader(), "r1", query)
+
+    def test_initial_configuration_is_pinned_before_checking_sources(self):
+        initial = bytearray(b'{"gap":15}')
+        original = host.invoke
+
+        def reuse(*args):
+            value = original(*args)
+            initial[:] = b'{"gap":0}'
+            return value
+
+        with host.application(self.sources) as app, patch.object(host, "invoke", reuse):
+            host.initialize(self.store, app, initial)
+        self.request("r1", self.first, "booked", 1)
+        self.request("r2", dict(self.second, start=15, end=30), "conflict", 1)
+
     def test_restart_replay_and_release(self):
         raw = host.encode(self.first)
         self.call("submit", "r1", data=raw, error=True)
@@ -346,6 +397,27 @@ class Upgrades(StoreCase):
         result = json.loads(self.call(*self.proposal, "--approve", key))
         self.assertTrue(result["applied"])
         return result["revision"]
+
+    def test_policy_and_check_match_the_bytes_actually_evaluated(self):
+        self.request("first", self.first, "booked", 1)
+        self.request("late", dict(self.second, start=30, end=45), "booked", 2)
+        self.sources = self.target
+        approved = self.preview(*self.proposal)
+        config = bytearray(self.proposal[4].encode())
+        check = bytearray(self.proposal[2].encode())
+        original = host.evaluate
+
+        def reuse(*args):
+            result = original(*args)
+            config[:] = b'{"gap":16}'
+            check[:] = b'{}'
+            return result
+
+        with host.application(self.sources) as app, closing(host.connect(self.store)) as db:
+            with patch.object(host, "evaluate", reuse):
+                report = host.change(db, app, approved, config=config, check=check)
+            self.assertTrue(report["applied"])
+            self.assertEqual(host.snapshot(db)[1], b'{"gap":15}')
 
     def test_present_does_not_mean_still_admissible(self):
         self.request("late", dict(self.second, start=15, end=30), "booked", 1)

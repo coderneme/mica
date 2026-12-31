@@ -139,6 +139,40 @@ Rollback restores the previous rules and configuration at revision 5. Replaying 
 - Approval binds the store path, current and target deployments, both configurations, the state, the next revision, the last receipt number and the exact check bytes. An approval identifies a reviewed transition. Access to the host and store controls who may authorize it. Keep the store and its append-only receipt history intact.
 - A write transaction checks the snapshot again. A changed store requires a fresh review. The revision advances on deployment changes too, invalidating pending proposals. Receipts keep their original IDs and bytes. This procedure supports compatible state only. It does not convert schemas, discard conflicting records or migrate external effects.
 
+## Use an existing Python process
+
+For several independent requests, keep the Python interpreter running. The following example rechecks the executable and selected modules, opens the store and closes it for **each** request. Mica still makes every new business decision. Replaying `first` returns its original receipt. Each completed request remains committed if a later one fails.
+
+```sh
+python3 - <<'PY'
+from contextlib import closing
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from examples.transactions import host
+
+sources = [Path("examples/transactions/checked/main.mica"),
+           Path("examples/apps/booking/rules.mica"), Path("examples/apps/booking/state.mica")]
+a = b'{"op":"book","id":"a","room":"A","start":60,"end":90}'
+b = b'{"op":"book","id":"b","room":"A","start":104,"end":120}'
+requests = [("first", a), ("second", b), ("first", a),
+            ("release", b'{"op":"cancel","id":"a"}'), ("next", b),
+            ("lookup", b'{"op":"get","id":"b"}')]
+
+with TemporaryDirectory() as tmp:
+    store = Path(tmp) / "book.sqlite"
+    with host.application(sources) as app:
+        host.initialize(store, app, b'{"gap":15}')
+    for key, raw in requests:
+        with host.application(sources) as app, closing(host.connect(store)) as db:
+            response = host.submit(db, app, key, raw)
+        print(response.decode(), end="")
+PY
+```
+
+Expect `booked, conflict, booked, cancelled, booked, present` with revisions `1, 1, 1, 2, 3, 3`. The temporary store disappears after the example. Use your existing trusted store for persistent work and initialize a new one only once. Keep the executable and sources immutable while processing a request.
+
+Pass the original JSON as `bytes` or `bytearray`. The host snapshots mutable input before checking it. This also applies to configuration, upgrade checks and receipt lookups. Keep the same bytes for retries. No listener, shared write transaction or additional application permission is needed.
+
 ## Evaluation and next steps
 
 `python3 tests/apps/replay.py` runs both versions with their Mica tests and Python controls. Run `python3 tests/apps/e2e.py` for negative checks and `python3 tests/apps/score.py` for the current unmeasured Agent metrics. The [evaluation protocol](evaluation.md) separates application regression from complete change cost.

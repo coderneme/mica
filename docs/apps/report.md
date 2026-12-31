@@ -80,7 +80,7 @@ python3 tests/apps/compat.py
 
 [两次独立请求](results/independent.json) 对同一房间和时段都返回 booked。普通批量程序每次从空状态开始，继续保留这个行为。现在可以选择[本地事务宿主](README.zh-CN.md#跨进程共用一个预约簿)。[新入口](../../examples/transactions/main.mica)复用同一套预约规则和状态函数。原来的两次应用变更、合并版清单和 Rust 工具链没有改动。
 
-运行 `python3 tests/apps/e2e.py` 可复核原有 7 组检查、8 组事务检查和 9 组部署切换检查。交错测试在第一次求值完成后启动另一个独立进程，等其提交后继续。使用实际 Mica 结果和两个独立数据库连接。
+运行 `python3 tests/apps/e2e.py` 可复核原有 7 组检查、11 组事务检查和 10 组部署切换检查。交错测试在第一次求值完成后启动另一个独立进程，等其提交后继续。使用实际 Mica 结果和两个独立数据库连接。
 
 | 场景 | 核对结果 |
 | --- | --- |
@@ -93,7 +93,7 @@ python3 tests/apps/compat.py
 
 另用没有 CLI 和应用源码的独立目录运行只读 `receipt` 查询。取消后能按原请求号和字节读回预约时的答复，未知号或不同字节被拒绝，数据库内容逐字节不变。跨构建复核中，`submit` 仍拒绝不同部署，`receipt` 返回原结果。这一步只读回历史决定。
 
-The [local host](README.md#one-booking-across-processes) keeps state and a byte-exact receipt in one SQLite transaction. The 24 end-to-end groups include eight transaction and receipt checks plus nine deployment checks. Controlled interleavings cover stale writes and retries. Load, interruption during a write, remote services and delivery to third parties remain untested.
+The [local host](README.md#one-booking-across-processes) keeps state and a byte-exact receipt in one SQLite transaction. The 28 end-to-end groups include 11 transaction and receipt checks plus 10 deployment checks. Controlled interleavings cover stale writes and retries. Load, interruption during a write, remote services and delivery to third parties remain untested.
 
 ## 保留状态的部署切换 / State-preserving upgrades
 
@@ -106,3 +106,9 @@ The [local host](README.md#one-booking-across-processes) keeps state and a byte-
 - 立即回退恢复前一部署，版本号向前推进。重放先前请求不写入。即使只新增一条冲突回执也会拒绝回退。
 
 The [walkthrough](README.md#change-a-policy-without-losing-bookings) uses one live store. Preview and application both validate the candidate against the current state. Deployment changes advance the revision without changing any booking or original receipt. The previous snapshot supports a single immediate rollback. Incompatible records require a separate decision by the host.
+
+## 复用输入缓冲区 / Reused buffers
+
+常驻 Python 调用者可能把同一块缓冲区用于下一条消息。原宿主可能按预约请求求值，却将随后写入缓冲区的取消请求与预约成功的答复一起保存。配置也可能在检查后改变。四个回归检查覆盖提交、历史回执查询、初始化以及升级时的配置和检查请求。每项操作在交接前固定原字节，不通过重新编码 JSON 来判等。
+
+The [Python example](README.md#use-an-existing-python-process) shares one interpreter across six requests. Each call rechecks the deployment and uses its own connection. A mutable buffer reused while a call is running cannot change the bytes already captured for that call.

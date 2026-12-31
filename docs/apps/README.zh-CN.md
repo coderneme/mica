@@ -139,6 +139,40 @@ python3 "$host" rollback "$store" "$@" --approve "$return_approval"
 - 核准范围涵盖数据库路径、原部署和候选部署、两份配置、状态、下一版编号、最后一条回执的序号和检查请求原始字节。摘要标识经审阅的切换，操作权限仍由宿主和数据库访问控制决定。保留可信原库，回执只追加。
 - 写事务开始后再次核对快照。数据库变化就要重新审阅。部署变更也会推进版本号，旧的在途计算随之失效。历史回执保留原请求号和原字节。此流程仅适用于完整保留原状态的切换，不改写数据结构、不删除冲突记录、不迁移外部操作。
 
+## 在现有 Python 进程中连续提交
+
+处理多次独立请求时，可以复用 Python 解释器。下面仍然**每次**核对程序和选定的模块，分别打开、提交并关闭数据库。每个新的业务决定都由 Mica 做出。重放 `first` 会返回原回执。后续失败不撤销已经提交的请求。
+
+```sh
+python3 - <<'PY'
+from contextlib import closing
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from examples.transactions import host
+
+sources = [Path("examples/transactions/checked/main.mica"),
+           Path("examples/apps/booking/rules.mica"), Path("examples/apps/booking/state.mica")]
+a = b'{"op":"book","id":"a","room":"A","start":60,"end":90}'
+b = b'{"op":"book","id":"b","room":"A","start":104,"end":120}'
+requests = [("first", a), ("second", b), ("first", a),
+            ("release", b'{"op":"cancel","id":"a"}'), ("next", b),
+            ("lookup", b'{"op":"get","id":"b"}')]
+
+with TemporaryDirectory() as tmp:
+    store = Path(tmp) / "book.sqlite"
+    with host.application(sources) as app:
+        host.initialize(store, app, b'{"gap":15}')
+    for key, raw in requests:
+        with host.application(sources) as app, closing(host.connect(store)) as db:
+            response = host.submit(db, app, key, raw)
+        print(response.decode(), end="")
+PY
+```
+
+顺序应为 `booked, conflict, booked, cancelled, booked, present`，对应版本为 `1, 1, 1, 2, 3, 3`。示例结束后临时库会清理。需要持久保存时使用已有的可信库，仅在首次建库时初始化。单次处理期间保持程序和源码不变。
+
+原始 JSON 可传入 `bytes` 或 `bytearray`。宿主在核验前固定可变输入的内容，配置、升级检查和历史回执查询也遵守相同约定。重试时保留相同字节。无需监听、共享写事务或扩大应用权限。
+
 ## 离线对照与后续
 
 `python3 tests/apps/replay.py` 重放两版 Mica、应用测试和同输入的两版 Python。`python3 tests/apps/e2e.py` 另测权限、错误和预算。`python3 tests/apps/score.py` 显示目前缺失的 Agent 指标。[计量办法](evaluation.md) 单列真实变更总成本。公开用例只做回归。
