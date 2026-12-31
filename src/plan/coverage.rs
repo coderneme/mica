@@ -37,6 +37,24 @@ pub(super) fn reaches(tests: &[ColumnTest], from: &str, to: &str, strict: bool) 
     false
 }
 
+impl ColumnOp {
+    // For a monotone comparison both extreme assignments must agree.
+    // Equality is certain only for two identical singleton intervals.
+    pub(super) fn outcome(self, left: IntegerBounds, right: IntegerBounds) -> Option<bool> {
+        if self == ColumnOp::Equals {
+            return if left.max < right.min || right.max < left.min {
+                Some(false)
+            } else if left.min == left.max && right.min == right.max {
+                Some(true)
+            } else {
+                None
+            };
+        }
+        let all = self.matches(left.min, right.max);
+        (all == self.matches(left.max, right.min)).then_some(all)
+    }
+}
+
 pub(super) enum Uncovered<'a> {
     Filter(&'static str, &'a str),
     Comparison(&'a ColumnTest),
@@ -124,6 +142,7 @@ impl RowRequirement {
         &self,
         downstream: &Self,
         key: Option<(&str, &str)>,
+        limits: &[Condition<IntegerBounds>],
     ) -> Option<Uncovered<'_>> {
         for c in &self.equals {
             if value(&downstream.equals, &c.field) != Some(&c.value)
@@ -138,14 +157,31 @@ impl RowRequirement {
             ("above", ColumnOp::Above, &self.above),
         ] {
             for c in terms {
-                if !downstream.implies_value(&c.field, op, c.value) {
+                let implied = match limits.iter().find(|b| b.field == c.field) {
+                    Some(b) => op.matches(b.value.min, c.value) && op.matches(b.value.max, c.value),
+                    None => downstream.implies_value(&c.field, op, c.value),
+                };
+                if !implied {
                     return Some(Uncovered::Filter(name, &c.field));
                 }
             }
         }
+        let bounds = |name: &str| {
+            limits.iter().find(|b| b.field == name).map_or_else(
+                || IntegerBounds {
+                    min: downstream.floor(name),
+                    max: downstream.ceiling(name),
+                },
+                |b| b.value,
+            )
+        };
         self.compare_int
             .iter()
-            .find(|c| !downstream.implies_pair(c))
+            .find(|c| {
+                !downstream.implies_pair(c)
+                    && (limits.is_empty()
+                        || c.op.outcome(bounds(&c.field), bounds(&c.other)) != Some(true))
+            })
             .map(Uncovered::Comparison)
     }
 
@@ -155,7 +191,7 @@ impl RowRequirement {
         key: Option<(&str, &str)>,
         needed: impl std::fmt::Display,
     ) -> Result<()> {
-        match self.uncovered(downstream, key) {
+        match self.uncovered(downstream, key, &[]) {
             None => Ok(()),
             Some(Uncovered::Filter(op, field)) => {
                 bail!("upstream jsonl.{op} on .{field} may discard {needed}")

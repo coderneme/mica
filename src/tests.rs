@@ -4551,6 +4551,41 @@ jsonl.sum_by(.k,.fee,all)"#;
     Template::compile("jsonl.sum_by(.k,.fee,all)\njsonl.above(.sum,per_group($old))")?
         .bind(&[&format!("old={report}")])?;
 
+    // A required payment of 100 must pass a positive bill filter.
+    // An independent cap of 90 also places that row above its limit.
+    let paid = r#"{"tool":"build","v":100,"bill":100,"limit":80}
+{"tool":"free","v":0,"bill":0,"limit":0}"#;
+    for rule in [
+        "jsonl.require_range(.v,0,.bill)\njsonl.above(.bill,0)",
+        "jsonl.require_range(.limit,0,90)\njsonl.above(.v,.limit)",
+    ] {
+        check(
+            &format!("jsonl.require_row(.v == 100)\n{rule}\njsonl.sum_by(.tool,.v,all)"),
+            paid,
+            "sum",
+            json!(300),
+        )?;
+    }
+    // The same report parameter can now contain a different ceiling.
+    // At equality the required row can stay outside the ranking.
+    let source = r#"jsonl.require_row(.v == 100)
+jsonl.require_range(.limit,0,$cap)
+jsonl.above(.v,.limit)
+jsonl.sum_by(.tool,.v,all)
+jsonl.report("quote_wide")"#;
+    let rows = br#"{"tool":"build","v":300,"limit":80}
+{"tool":"build","v":100,"limit":100}"#;
+    let template = Template::compile(source)?;
+    let valid = template.bind(&["cap=100"])?.run(rows.as_slice())?;
+    let mut history: Value = serde_json::from_slice(&valid)?;
+    let query = Template::compile("jsonl.sum_by(.tool,.v,all)\njsonl.above(.sum,per_group($old))")?;
+    let bind = |report: &Value| query.bind(&[&format!("old={report}")]);
+    bind(&history)?;
+    history["require_ranges"][0]["max"] = json!(99);
+    let error = bind(&history).err().expect("required payment must match");
+    assert!(format!("{error:#}").contains("reference require_row 1"));
+    bind(&serde_json::from_slice(&valid)?)?;
+
     // Reserve one known contribution, allowing the other to cancel it.
     let source = r#"jsonl.require_row(.fee == 1)
 jsonl.require_range(.fee,-1,1)

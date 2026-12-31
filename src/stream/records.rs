@@ -140,6 +140,7 @@ struct Fields<'a> {
     required: RequiredRows<'a>,
     columns: &'a [crate::plan::Selected],
     by_name: &'a [usize],
+    key_only: bool,
     value: Option<&'a str>,
     numbers: Checks<'a, IntTest>,
     targets: Checks<'a, &'a str>,
@@ -215,11 +216,20 @@ impl<'a> Fields<'a> {
             Kind::Int => numbers.require(field, slot),
             Kind::Text => targets.require(field, slot),
         });
+        // A single text key cannot supply numeric checks. Text filters,
+        // identities and required rows have registered their slots above.
+        let key_only = match group.columns() {
+            [col] if col.kind == Kind::Text => {
+                !targets.slots.iter().any(|c| c.field == col.field.as_ref())
+            }
+            _ => false,
+        };
         let fields = Self {
             integers: cols.filters.input_integers,
             required,
             columns: group.columns(),
             by_name: group.by_name(),
+            key_only,
             value,
             numbers,
             targets,
@@ -304,63 +314,70 @@ impl<'de> Visitor<'de> for Row<'_, '_, 'de> {
                     "duplicate grouping field .{name}"
                 )));
             }
-            let addend = fields.value == Some(name.as_ref());
-            let numeric = fields.numbers.read::<M::Error>(&name)?;
-            if numeric.is_some() || addend || group.is_some_and(|i| columns[i].kind == Kind::Int) {
-                let n = fields.integers.read(&mut map, &name)?;
-                if let Some(i) = group {
-                    key[i] = Part::Int(n);
-                }
-                if let Some(test) = numeric {
-                    let mut mask = test.thresholds;
-                    while mask != 0 {
-                        fields.thresholds.values[mask.trailing_zeros() as usize] = n;
-                        mask &= mask - 1;
+            let target = if fields.key_only && group.is_some() {
+                None
+            } else {
+                let addend = fields.value == Some(name.as_ref());
+                let numeric = fields.numbers.read::<M::Error>(&name)?;
+                if numeric.is_some()
+                    || addend
+                    || group.is_some_and(|i| columns[i].kind == Kind::Int)
+                {
+                    let n = fields.integers.read(&mut map, &name)?;
+                    if let Some(i) = group {
+                        key[i] = Part::Int(n);
                     }
-                    if test.denominator {
-                        fields.thresholds.denominator =
-                            Some(u32::try_from(n).ok().and_then(NonZeroU32::new).ok_or_else(
-                                || {
+                    if let Some(test) = numeric {
+                        let mut mask = test.thresholds;
+                        while mask != 0 {
+                            fields.thresholds.values[mask.trailing_zeros() as usize] = n;
+                            mask &= mask - 1;
+                        }
+                        if test.denominator {
+                            fields.thresholds.denominator =
+                                Some(u32::try_from(n).ok().and_then(NonZeroU32::new).ok_or_else(
+                                    || {
+                                        M::Error::custom(format_args!(
+                                            "per_group denominator .{name} must be 1..{}",
+                                            u32::MAX
+                                        ))
+                                    },
+                                )?);
+                        }
+                        if let Some(slot) = test.required {
+                            fields.required.record_int::<M::Error>(slot, n)?;
+                        }
+                        if let Some(filter) = test.row {
+                            if !filter.matches(n) {
+                                population.mismatch(
+                                    test.paired,
+                                    || matches!(fields.prior, Some(PriorValue::Int(p)) if n == *p),
+                                );
+                            }
+                        }
+                        if let Some(filter) = test.measure {
+                            contribution = u32::from(filter.matches(n));
+                        }
+                        if test.partial_count {
+                            contribution =
+                                u32::try_from(n).ok().filter(|v| *v != 0).ok_or_else(|| {
                                     M::Error::custom(format_args!(
-                                        "per_group denominator .{name} must be 1..{}",
+                                        "totals count .{name} must be 1..{}",
                                         u32::MAX
                                     ))
-                                },
-                            )?);
-                    }
-                    if let Some(slot) = test.required {
-                        fields.required.record_int::<M::Error>(slot, n)?;
-                    }
-                    if let Some(filter) = test.row {
-                        if !filter.matches(n) {
-                            population.mismatch(
-                                test.paired,
-                                || matches!(fields.prior, Some(PriorValue::Int(p)) if n == *p),
-                            );
+                                })?;
                         }
                     }
-                    if let Some(filter) = test.measure {
-                        contribution = u32::from(filter.matches(n));
+                    if addend && amount.replace(n).is_some() {
+                        return Err(M::Error::custom(format_args!(
+                            "duplicate {} field",
+                            fields.value_role()
+                        )));
                     }
-                    if test.partial_count {
-                        contribution =
-                            u32::try_from(n).ok().filter(|v| *v != 0).ok_or_else(|| {
-                                M::Error::custom(format_args!(
-                                    "totals count .{name} must be 1..{}",
-                                    u32::MAX
-                                ))
-                            })?;
-                    }
+                    continue;
                 }
-                if addend && amount.replace(n).is_some() {
-                    return Err(M::Error::custom(format_args!(
-                        "duplicate {} field",
-                        fields.value_role()
-                    )));
-                }
-                continue;
-            }
-            let target = fields.targets.read::<M::Error>(&name)?;
+                fields.targets.read::<M::Error>(&name)?
+            };
             if target.is_none() && group.is_none() {
                 map.next_value::<IgnoredAny>()?;
                 continue;
@@ -2254,6 +2271,18 @@ jsonl.group_by(.app,indicator(.paid > .cap),.mean,all)"#;
                 let expected = format!("invalid record at row 4: {reason}");
                 assert!(format!("{message:#}").contains(&expected), "{message:#}");
             }
+        }
+        // A text key can also be a predicate or part of a required row.
+        // Both spellings of the escaped key must follow these checks.
+        let filter = "jsonl.equals(.tool,\"b\")\njsonl.sum_by(.tool,.n,1)";
+        let only = run(filter, data)?;
+        assert_eq!(only["top"], json!([{"key":"b","sum":1}]));
+        let required = "jsonl.require_row(.tool == \"a,b\",.n == 5)\njsonl.sum_by(.tool,.n,1)";
+        assert_eq!(run(required, data)?["top"], json!([{"key":"a,b","sum":3}]));
+        assert!(run(&required.replace("a,b", "missing"), data).is_err());
+        for query in ["jsonl.sum_by(.tool,.n,1)", filter] {
+            let err = run(query, r#"{"tool":" ","n":0}"#).unwrap_err();
+            assert!(format!("{err:#}").contains("invalid group name .tool"));
         }
         // Revisit earlier keys before and after the small directory fills.
         // Equal byte lengths, common prefixes and escapes must not alias.

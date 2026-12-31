@@ -3050,7 +3050,12 @@ return report(run, review, reply)"""
         rule = group + "\njsonl.above(.sum,per_group($prior))\nawait llm.analyze()"
         for old in [baseline(paid + group, payments),
                     baseline(paid + "jsonl.above(.units,0)\n" + group,
-                             payments + b'\n{"tool":"other","units":0}')]:
+                             payments + b'\n{"tool":"other","units":0}'),
+                    baseline(paid + "jsonl.require_range(.units,0,.bill)\n"
+                             "jsonl.above(.bill,0)\n" + group,
+                             b'{"tool":"build","units":100,"bill":100}\n'
+                             b'{"tool":"test","units":300,"bill":300}\n'
+                             b'{"tool":"other","units":0,"bill":0}')]:
             first, second = old["top"]
             swapped = dict(old, top=[dict(first, key=second["key"]), dict(second, key=first["key"])])
             pin = m.tool("check", script=rule, args=[arg(old)], pin=True)

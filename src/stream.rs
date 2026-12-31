@@ -515,6 +515,19 @@ fn read_lines(
     }
 }
 
+// The final count is local to one source, independent of the
+// accumulator. Decode it once at the end of each counted part.
+fn check_row_count(line: &[u8], actual: u64) -> Result<()> {
+    let (tag, expected): (String, u64) =
+        serde_json::from_slice(line).context("invalid final row count")?;
+    ensure!(tag == COUNT_TAG, "invalid final row count tag");
+    ensure!(
+        actual == expected,
+        "row count mismatch: final count {expected}, read {actual}"
+    );
+    Ok(())
+}
+
 // All sources share the same input accounting. Only saved jobs and callers
 // checking a particular input need to hash the original bytes.
 fn visit(
@@ -546,14 +559,7 @@ fn visit(
                 // A data row is always an object. The final array belongs to
                 // this source alone, even when groups span several files.
                 if line.trim_ascii_start().starts_with(b"[") {
-                    let (tag, expected): (String, u64) =
-                        serde_json::from_slice(line).context("invalid final row count")?;
-                    ensure!(tag == COUNT_TAG, "invalid final row count tag");
-                    let actual = rows - before;
-                    ensure!(
-                        actual == expected,
-                        "row count mismatch: final count {expected}, read {actual}"
-                    );
+                    check_row_count(line, rows - before)?;
                     ended = true;
                     return Ok(());
                 }

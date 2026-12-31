@@ -543,17 +543,7 @@ impl CountIf {
             });
         };
         let right = limits(&c.other, checks.right)?;
-        if c.op == ColumnOp::Equals {
-            return Ok(if left.max < right.min || right.max < left.min {
-                Some(false)
-            } else if left.min == left.max && right.min == right.max {
-                Some(true)
-            } else {
-                None
-            });
-        }
-        let all = c.op.matches(left.min, right.max);
-        Ok((all == c.op.matches(left.max, right.min)).then_some(all))
+        Ok(c.op.outcome(left, right))
     }
 }
 
@@ -562,13 +552,86 @@ impl CountIf {
 struct RowChecks {
     // A partially filtered report may still force a required row into
     // the ranking. Keep predicates only until that implication is checked.
-    terms: Option<Box<RowRequirement>>,
+    terms: Option<Box<RowTerms>>,
     fixed_hit: Option<bool>,
     left: IntegerBounds,
     right: IntegerBounds,
     limits: IntegerBounds,
     tests: Vec<KeyTest>,
     complete: Vec<usize>,
+}
+
+// Only input ranges apply to every row. Never use a filter as its
+// own proof, or borrow a condition from a different required row.
+#[derive(Default)]
+struct RowTerms {
+    row: RowRequirement,
+    limits: Vec<Condition<IntegerBounds>>,
+    links: Vec<ColumnTest>,
+}
+
+impl RowTerms {
+    fn selects(&self, mut required: RowTerms) -> bool {
+        if self.row.uncovered(&required.row, None, &[]).is_none() {
+            return true;
+        }
+        if self.limits.is_empty() && self.links.is_empty() {
+            return false;
+        }
+        let row = &mut required.row;
+        row.compare_int.extend_from_slice(&self.links);
+        // More than one range can constrain the same column. Keep all
+        // edges for pair comparisons and give each endpoint one slot.
+        let mut limits = self.limits.clone();
+        let mut slot = |field: &str| {
+            if let Some(i) = limits.iter().position(|b| b.field == field) {
+                return i;
+            }
+            limits.push(Condition {
+                field: field.into(),
+                value: UNBOUNDED,
+            });
+            limits.len() - 1
+        };
+        let edges: Vec<_> = row
+            .compare_int
+            .iter()
+            .map(|c| (slot(&c.field), slot(&c.other), c.op))
+            .collect();
+        for c in &mut limits {
+            c.value.min = c.value.min.max(row.floor(&c.field));
+            c.value.max = c.value.max.min(row.ceiling(&c.field));
+        }
+        // Transfer lower bounds up a chain and upper bounds down it.
+        // At most one pass per edge is needed for a simple path.
+        for _ in &edges {
+            let mut changed = false;
+            for &(left, right, op) in &edges {
+                let a = limits[left].value;
+                let b = limits[right].value;
+                let step = i64::from(op == ColumnOp::Above);
+                let Some(min) = b.min.checked_add(step) else {
+                    return false;
+                };
+                let Some(max) = a.max.checked_sub(step) else {
+                    return false;
+                };
+                let low = a.min.max(min);
+                let high = b.max.min(max);
+                limits[left].value.min = low;
+                limits[right].value.max = high;
+                if op == ColumnOp::Equals {
+                    limits[left].value.max = high;
+                    limits[right].value.min = low;
+                }
+                changed |= a != limits[left].value || b != limits[right].value;
+            }
+            if !changed {
+                break;
+            }
+        }
+        self.row.uncovered(row, None, &limits).is_none()
+    }
 }
 
 enum KeyTest {
@@ -790,7 +853,7 @@ impl Report<'_> {
                         },
                     },
                 );
-                if let Some(row) = &mut checks.terms {
+                if let Some(row) = checks.terms.as_mut().map(|terms| &mut terms.row) {
                     let target = match op {
                         ColumnOp::Equals => &mut row.equals_int,
                         ColumnOp::Above => &mut row.above,
@@ -815,7 +878,7 @@ impl Report<'_> {
                         checks.fixed_hit = Some(t.value == c.value);
                     }
                 }
-                if let Some(row) = &mut checks.terms {
+                if let Some(row) = checks.terms.as_mut().map(|terms| &mut terms.row) {
                     if let Some(i) = group.position(&c.field) {
                         checks.tests.push(KeyTest::Text(i, c.value.clone()));
                     }
@@ -836,7 +899,7 @@ impl Report<'_> {
                     return false;
                 }
                 compare(&mut checks, &c.field, c.op, &c.other);
-                if let Some(row) = &mut checks.terms {
+                if let Some(row) = checks.terms.as_mut().map(|terms| &mut terms.row) {
                     remember(&mut row.compare_int, c, |c| &c.field);
                 }
                 true
@@ -852,10 +915,24 @@ impl Report<'_> {
                     .field
                     .as_deref()
                     .context("reference input range needs a field")?;
-                let limits =
-                    range.constants(|a, b| compare(&mut checks, a, ColumnOp::AtLeast, b))?;
+                let limits = range.constants(|a, b| {
+                    compare(&mut checks, a, ColumnOp::AtLeast, b);
+                    if let Some(terms) = &mut checks.terms {
+                        terms.links.push(ColumnTest {
+                            field: a.into(),
+                            op: ColumnOp::AtLeast,
+                            other: b.into(),
+                        });
+                    }
+                })?;
                 if limits.min != i64::MIN || limits.max != i64::MAX {
                     restrict(&mut checks, field, limits);
+                    if let Some(terms) = &mut checks.terms {
+                        terms.limits.push(Condition {
+                            field: field.into(),
+                            value: limits,
+                        });
+                    }
                 }
                 ensure!(
                     range.complete != Some(true)
@@ -867,7 +944,7 @@ impl Report<'_> {
                     checks.complete.extend(group.position(field));
                 }
                 ensure!(
-                    identifier(field) && seen.insert(range.field),
+                    identifier(field) && seen.insert(range.field.expect("checked range name")),
                     "invalid or duplicate reference range field"
                 );
             }
@@ -895,7 +972,7 @@ impl Report<'_> {
     fn required(
         &self,
         group: &GroupColumns,
-        filters: Option<&RowRequirement>,
+        filters: Option<&RowTerms>,
     ) -> Result<Vec<(usize, RowChecks)>> {
         let mut pending = Vec::new();
         if let Some(rows) = &self.require_rows {
@@ -910,7 +987,7 @@ impl Report<'_> {
                 if self.rows == self.matched
                     || filters
                         .zip(checks.terms.take())
-                        .is_some_and(|(filters, terms)| filters.uncovered(&terms, None).is_none())
+                        .is_some_and(|(filters, terms)| filters.selects(*terms))
                 {
                     pending.push((i + 1, checks));
                 }
