@@ -162,7 +162,7 @@ class Applications(unittest.TestCase):
         self.refused("E_INPUT", "runtime", "run", data=raw.replace(b'"get"', b'false'))
 
 
-class Transactions(unittest.TestCase):
+class StoreCase(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
@@ -195,6 +195,8 @@ class Transactions(unittest.TestCase):
             rows = db.execute("SELECT id,request,response FROM receipts ORDER BY id").fetchall()
             return state[0], json.loads(state[1]), rows
 
+
+class Transactions(StoreCase):
     def test_restart_replay_and_release(self):
         raw = host.encode(self.first)
         self.call("submit", "r1", data=raw, error=True)
@@ -322,6 +324,192 @@ fn main(input: Input) -> Commit {
             self.interleave(self.second, "winner")
         revision, state, rows = self.saved()
         self.assertEqual((revision, state, len(rows)), (1, [self.first], 1))
+
+
+class Upgrades(StoreCase):
+    proposal = ('upgrade', '--check', '{"op":"verify","id":"all"}', '--config', '{"gap":15}')
+
+    def setUp(self):
+        super().setUp()
+        self.old = self.sources
+        self.target = [self.old[0].parent / "checked/main.mica", *self.old[1:]]
+        self.call("init")
+
+    def preview(self, *args):
+        before = self.store.read_bytes()
+        result = json.loads(self.call(*args))
+        self.assertFalse(result["applied"])
+        self.assertEqual(self.store.read_bytes(), before)
+        return result["approval"]
+
+    def activate(self, key):
+        result = json.loads(self.call(*self.proposal, "--approve", key))
+        self.assertTrue(result["applied"])
+        return result["revision"]
+
+    def test_present_does_not_mean_still_admissible(self):
+        self.request("late", dict(self.second, start=15, end=30), "booked", 1)
+        self.request("early", self.first, "booked", 2)
+        before = self.store.read_bytes()
+        self.sources = self.target
+        self.assertIn("conflict", self.call(*self.proposal, error=True))
+        self.assertEqual(self.store.read_bytes(), before)
+        self.sources = self.old
+        self.request("lookup", {"op": "get", "id": "first"}, "present", 2)
+
+    def test_upgrade_and_guarded_return_to_exact_previous_deployment(self):
+        result = self.request("first", self.first, "booked", 1)
+        self.request("late", dict(self.second, start=30, end=45), "booked", 2)
+        old = self.saved()
+        self.sources = self.target
+        approval = self.preview(*self.proposal)
+        self.assertEqual(self.activate(approval), 3)
+        self.assertEqual(self.saved(), (3, *old[1:]))
+        self.assertEqual(self.call("submit", "first", data=host.encode(self.first)), result)
+        self.call("submit", "first", data=host.encode(self.second), error=True)
+        self.call(*self.proposal, "--approve", approval, error=True)
+        self.call("rollback", error=True)
+        self.sources = self.old
+        self.call("submit", "other", data=host.encode(self.second), error=True)
+        key = self.preview("rollback")
+        self.assertEqual(json.loads(self.call("rollback", "--approve", key))["revision"], 4)
+        self.assertEqual(self.saved(), (4, *old[1:]))
+        self.request("middle", dict(self.first, start=15, end=30, id="third"), "booked", 5)
+
+    def test_stale_approval_and_intervening_receipt(self):
+        self.request("first", self.first, "booked", 1)
+        self.sources = self.target
+        approval = self.preview(*self.proposal)
+        for change in [(*self.proposal[:-1], '{"gap":14}'),
+                       ("upgrade", "--check", '{"id":"all","op":"verify"}', *self.proposal[3:])]:
+            self.assertIn("approval", self.call(*change, "--approve", approval, error=True))
+        self.sources = self.old
+        self.request("late", dict(self.second, start=30, end=45), "booked", 2)
+        self.sources = self.target
+        self.assertIn("approval", self.call(*self.proposal, "--approve", approval, error=True))
+        self.activate(self.preview(*self.proposal))
+        self.sources = self.old
+        back = self.preview("rollback")
+        self.sources = self.target
+        self.request("near", dict(self.first, start=15, end=20, id="third"), "conflict", 3)
+        self.sources = self.old
+        before = self.store.read_bytes()
+        self.call("rollback", "--approve", back, error=True)
+        self.assertEqual(self.store.read_bytes(), before)
+
+    def test_untrusted_result_cannot_rewrite_state(self):
+        self.request("first", self.first, "booked", 1)
+        before = self.store.read_bytes()
+        entry = self.folder / "main.mica"
+        self.sources = [entry, *self.old[1:]]
+        code = self.target[0].read_text()
+        for edited in [code.replace('verify(input.state, input.config.gap)', '[]'),
+                       code.replace('"compatible"', '"booked"')]:
+            entry.write_text(edited)
+            self.assertIn("compatible", self.call(*self.proposal, error=True))
+        self.assertEqual(self.store.read_bytes(), before)
+
+    def test_approval_binds_store_and_actual_rule_module(self):
+        self.request("booking", dict(self.first, start=750, end=780), "booked", 1)
+        self.sources = self.target
+        approval = self.preview(*self.proposal)
+        original = self.store
+        self.store = self.folder / "other.sqlite"
+        shutil.copyfile(original, self.store)
+        self.assertIn("approval", self.call(*self.proposal, "--approve", approval, error=True))
+        self.store = original
+        raw = self.store.read_bytes()
+        rules = self.folder / "rules.mica"
+        self.sources = [self.target[0], rules, self.target[2]]
+        code = self.target[1].read_text()
+        rules.write_text(code.replace("entry.end > 1440", "entry.end > 900"))
+        self.assertIn("approval", self.call(*self.proposal, "--approve", approval, error=True))
+        rules.write_text(code.replace("entry.end > 1440", "entry.end > 720"))
+        self.assertIn("invalid", self.call(*self.proposal, error=True))
+        self.assertEqual(self.store.read_bytes(), raw)
+
+    def test_same_program_policy_change_invalidates_an_in_flight_request(self):
+        self.sources = self.target
+        initial = (*self.proposal[:-1], '{"gap":0}')
+        key = self.preview(*initial)
+        self.call(*initial, "--approve", key)
+        self.request("first", self.first, "booked", 2)
+        key = self.preview(*self.proposal)
+        original = host.evaluate
+
+        def after_compute(*args):
+            pending = original(*args)
+            self.assertEqual(pending[1], "booked")
+            self.activate(key)
+            return pending
+
+        close = dict(self.second, start=15, end=30)
+        with host.application(self.sources) as app, closing(host.connect(self.store)) as db:
+            with patch.object(host, "evaluate", after_compute):
+                with self.assertRaisesRegex(ValueError, "deployment"):
+                    host.submit(db, app, "second", host.encode(close))
+            self.assertEqual(db.total_changes, 0)
+        self.request("second", close, "conflict", 3)
+
+    def test_new_receipt_between_check_and_activation(self):
+        self.request("first", self.first, "booked", 1)
+        self.sources = self.target
+        key = self.preview(*self.proposal)
+        original = host.evaluate
+
+        def after_review(*args):
+            verified = original(*args)
+            self.sources = self.old
+            self.request("lookup", {"op": "get", "id": "first"}, "present", 1)
+            return verified
+
+        with host.application(self.target) as app, closing(host.connect(self.store)) as db:
+            with patch.object(host, "evaluate", after_review):
+                with self.assertRaisesRegex(ValueError, "changed during review"):
+                    host.change(db, app, key, check=self.proposal[2].encode(),
+                                config=self.proposal[4].encode())
+            self.assertEqual(db.total_changes, 0)
+        self.request("late", dict(self.second, start=15, end=30), "booked", 2)
+
+    def test_new_deployment_receipt_cannot_approve_an_old_proposal(self):
+        self.request("first", self.first, "booked", 1)
+        self.sources = self.target
+        approval = self.preview(*self.proposal)
+        original = host.evaluate
+        close = dict(self.second, start=15, end=30)
+
+        def after_compute(*args):
+            pending = original(*args)
+            self.activate(approval)
+            self.request("second", close, "conflict", 2)
+            return pending
+
+        with host.application(self.old) as app, closing(host.connect(self.store)) as db:
+            with patch.object(host, "evaluate", after_compute):
+                with self.assertRaisesRegex(ValueError, "deployment"):
+                    host.submit(db, app, "second", host.encode(close))
+            self.assertEqual(db.total_changes, 0)
+
+    def test_old_proposal_cannot_commit_across_upgrade(self):
+        self.request("first", self.first, "booked", 1)
+        self.sources = self.target
+        approval = self.preview(*self.proposal)
+        original = host.evaluate
+
+        def before_commit(*args):
+            pending = original(*args)
+            self.assertEqual(pending[1], "booked")
+            self.activate(approval)
+            return pending
+
+        raw = host.encode(dict(self.second, start=15, end=30))
+        with host.application(self.old) as app, closing(host.connect(self.store)) as db:
+            with patch.object(host, "evaluate", before_commit):
+                with self.assertRaisesRegex(ValueError, "deployment"):
+                    host.submit(db, app, "second", raw)
+        self.assertEqual(len(self.saved()[2]), 1)
+        self.assertEqual(json.loads(self.call("submit", "second", data=raw)),
+                         {"revision": 2, "result": "conflict"})
 
 
 if __name__ == "__main__":

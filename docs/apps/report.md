@@ -80,7 +80,7 @@ python3 tests/apps/compat.py
 
 [两次独立请求](results/independent.json) 对同一房间和时段都返回 booked。普通批量程序每次从空状态开始，继续保留这个行为。现在可以选择[本地事务宿主](README.zh-CN.md#跨进程共用一个预约簿)。[新入口](../../examples/transactions/main.mica)复用同一套预约规则和状态函数。原来的两次应用变更、合并版清单和 Rust 工具链没有改动。
 
-运行 `python3 tests/apps/e2e.py` 可复核原有 7 组检查和新增 8 组事务检查。交错测试在第一次求值完成后启动另一个独立进程，等其提交后继续。使用实际 Mica 结果和两个独立数据库连接。
+运行 `python3 tests/apps/e2e.py` 可复核原有 7 组检查、8 组事务检查和 9 组部署切换检查。交错测试在第一次求值完成后启动另一个独立进程，等其提交后继续。使用实际 Mica 结果和两个独立数据库连接。
 
 | 场景 | 核对结果 |
 | --- | --- |
@@ -91,6 +91,18 @@ python3 tests/apps/compat.py
 | 配置与拒绝 | 保留最短间隔。无效区间只留拒绝回执。未知操作、重复字段和部署变化均未改变状态或回执 |
 | 跨应用 | 另一份 Mica 程序用同一宿主累计整数。9,007,199,254,740,993 原样保存，溢出无提交，原请求号可用于随后有效输入 |
 
-另用没有 CLI 和应用源码的独立目录运行只读 `receipt` 查询。取消后能按原请求号和字节读回预约时的答复，未知号或不同字节被拒绝，数据库内容逐字节不变。跨构建复核中，`submit` 仍拒绝不同部署，`receipt` 返回原结果。这只验证了历史读回，未实现状态迁移。
+另用没有 CLI 和应用源码的独立目录运行只读 `receipt` 查询。取消后能按原请求号和字节读回预约时的答复，未知号或不同字节被拒绝，数据库内容逐字节不变。跨构建复核中，`submit` 仍拒绝不同部署，`receipt` 返回原结果。这一步只读回历史决定。
 
-The [local host](README.md#one-booking-across-processes) keeps state and a byte-exact receipt in one SQLite transaction. The 15 end-to-end groups include eight host checks covering transactions and read-only receipt lookup. Controlled interleavings cover stale writes and retries. Load, interruption during a write, remote services and delivery to third parties remain untested.
+The [local host](README.md#one-booking-across-processes) keeps state and a byte-exact receipt in one SQLite transaction. The 24 end-to-end groups include eight transaction and receipt checks plus nine deployment checks. Controlled interleavings cover stale writes and retries. Load, interruption during a write, remote services and delivery to third parties remain untested.
+
+## 保留状态的部署切换 / State-preserving upgrades
+
+两笔相邻预约在间隔为零时都能订到。间隔改为 15 分钟后，单独查询两笔仍会返回 present。[新版入口](../../examples/transactions/checked/main.mica)用候选规则重放有效预约。一笔冲突就拒绝整个切换。宿主还会拒绝缺失记录、改写记录、错误的返回标记和过期核准。独立核对 4 个间隔、5 种时间差、同房与不同房、先早与先晚的组合，共 64 组可保留，16 组发生冲突。结果与 Python 参考和直接比较时间差一致。这些合成数据没有衡量 Agent 的生成效果。
+
+`python3 tests/apps/e2e.py Upgrades` 覆盖以下情况。
+
+- 两个预约相邻、间隔恰好足够、缩短营业时间、空状态和新旧配置。改动目标模块、数据库路径或检查请求会使旧核准失效。
+- 在核准检查和写入之间产生一条只读查询回执，旧核准也会失效。在旧部署求值后切换程序或只改间隔，不沿用旧判断。若新程序先提交同号结果，旧程序不能据此放行。
+- 立即回退恢复前一部署，版本号向前推进。重放先前请求不写入。即使只新增一条冲突回执也会拒绝回退。
+
+The [walkthrough](README.md#change-a-policy-without-losing-bookings) uses one live store. Preview and application both validate the candidate against the current state. Deployment changes advance the revision without changing any booking or original receipt. The previous snapshot supports a single immediate rollback. Incompatible records require a separate decision by the host.

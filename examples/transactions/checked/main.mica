@@ -1,0 +1,28 @@
+needs stdin;
+import rules;
+import state;
+
+record Policy { gap: int = 0 }
+record Input { state: [Op], config: Policy, request: Op }
+record Commit { state: [Op], result: text }
+
+// Replay the active bookings, including their rooms and times, under the proposed policy.
+fn verify(active: [Op], gap: int) -> [Op] {
+    let accepted: [Op] = [];
+    for saved in active {
+        if saved.op != "book" { fail "unexpected operation in active bookings"; }
+        let step: Change = apply(accepted, saved, gap);
+        if step.event != "booked" { fail step.event; }
+        accepted = step.active;
+    }
+    return accepted;
+}
+
+fn main(input: Input) -> Commit {
+    if input.config.gap < 0 { fail "gap must be nonnegative"; }
+    if input.request.op == "verify" && input.request.id == "all" {
+        return Commit { state: verify(input.state, input.config.gap), result: "compatible" };
+    }
+    let step: Change = apply(input.state, input.request, input.config.gap);
+    return Commit { state: step.active, result: step.event };
+}

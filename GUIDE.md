@@ -20,7 +20,7 @@ jsonl.sum_by(.extension, .bytes, 3)
 
 Both inputs give the same 196-byte [count report](examples/files.mica). The size report catches the change. Swap the fields to total [tool usage](examples/usage.jsonl) or [test time](examples/ci.jsonl) with the same two lines.
 
-**Experimental applications**　Start with [build review](examples/apps/decision/main.mica) or [room booking](examples/apps/booking/main.mica). Build from source to use the separate `mica app` entry. Released builds and ordinary scripts keep their existing interfaces. [Run, check and modify the applications](docs/apps/README.md). [Keep bookings across requests with an explicit local host](docs/apps/README.md#one-booking-across-processes).
+**Experimental applications**　Start with [build review](examples/apps/decision/main.mica) or [room booking](examples/apps/booking/main.mica). Build from source to use the separate `mica app` entry. Released builds and ordinary scripts keep their existing interfaces. [Run, check and modify the applications](docs/apps/README.md). [Keep bookings across requests and check a policy change](docs/apps/README.md#one-booking-across-processes).
 
 After building from this checkout, run `./target/release/mica app check examples/apps/booking/main.mica --allow stdin`. Checking reads no business input. The host grants access again when running. Applications have no file, network, process, model or waiting-job API. Use `app context` for contracts and related tests, then `app test` for the full suite. [Changes and offline verification](docs/apps/report.md).
 

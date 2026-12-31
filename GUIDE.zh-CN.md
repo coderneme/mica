@@ -20,7 +20,7 @@ jsonl.sum_by(.extension, .bytes, 3)
 
 两份输入的[计数报告](examples/files.mica)完全相同，都是 196 字节。求和能看出差别。换掉字段和门槛，同样两行还能汇总[工具用量](examples/usage.jsonl)或[测试耗时](examples/ci.jsonl)。
 
-**源码开发版 · 应用模式**　从 [构建审核](examples/apps/decision/main.mica) 或 [预约簿](examples/apps/booking/main.mica) 开始。从源码构建后可使用独立的 `mica app` 入口，普通脚本和已发布版本沿用原有接口。[运行、检查和修改两个应用](docs/apps/README.zh-CN.md)。[通过显式宿主跨请求保存预约](docs/apps/README.zh-CN.md#跨进程共用一个预约簿)。
+**源码开发版 · 应用模式**　从 [构建审核](examples/apps/decision/main.mica) 或 [预约簿](examples/apps/booking/main.mica) 开始。从源码构建后可使用独立的 `mica app` 入口，普通脚本和已发布版本沿用原有接口。[运行、检查和修改两个应用](docs/apps/README.zh-CN.md)。[跨请求保存预约并核对规则变更](docs/apps/README.zh-CN.md#跨进程共用一个预约簿)。
 
 从仓库根目录构建后，先运行 `./target/release/mica app check examples/apps/booking/main.mica --allow stdin`。检查不读取业务输入。执行时宿主再次授权。本地应用没有文件、网络、进程、模型或等待任务接口。用 `app context` 读取签名和关联测试，用 `app test` 运行完整测试。[变更记录和离线复核](docs/apps/report.md)。
 

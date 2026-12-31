@@ -7,9 +7,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
-import subprocess
 import sys
-import tempfile
 
 CLI = Path(__file__).resolve().parents[2] / "target/release/mica"
 INPUT_LIMIT = 1 << 20
@@ -30,9 +28,19 @@ def read_file(path, limit):
     return data
 
 
+def executable_digest():
+    digest = sha256()
+    with CLI.open("rb") as exe:
+        while block := exe.read(128 * 1024):
+            digest.update(block)
+    return digest.hexdigest()
+
+
 @contextmanager
 def application(paths):
     """Stage precisely the host-selected modules, including imports, once per request."""
+    import tempfile
+
     if len(paths) > 32:
         raise ValueError("too many modules")
     with tempfile.TemporaryDirectory() as tmp:
@@ -52,11 +60,13 @@ def application(paths):
         if not entry.is_file():
             raise ValueError("missing main.mica")
         # Keep the host, executable and store in trusted locations.
-        identity = encode(["v1", sha256(CLI.read_bytes()).hexdigest(), sorted(files.items())])
+        identity = encode(["v1", executable_digest(), sorted(files.items())])
         yield entry, identity
 
 
 def invoke(entry, mode, data=b""):
+    import subprocess
+
     proc = subprocess.run([CLI, "app", mode, entry, "--allow", "stdin"],
                           input=data, capture_output=True)
     if proc.returncode:
@@ -121,23 +131,29 @@ def submit(db, app, key, raw):
     validate(key, raw)
     # Require a single JSON value before inserting the unchanged bytes in the envelope.
     json.loads(raw.decode())
+    config = None
     for _ in range(3):
-        row = db.execute("SELECT deployment,config,revision,state FROM snapshot WHERE id=1").fetchone()
-        if row is None or row[0] != identity:
-            raise ValueError("store or deployment mismatch")
-        saved = receipt(db, key, raw)
-        if saved is not None:
-            return saved
-        _, config, revision, state = row
-        updated, result = evaluate(entry, state, config, raw)
+        # Observe the deployment and its receipt in one read snapshot.
         with db:
-            db.execute("BEGIN IMMEDIATE")
-            # Another process may have committed after our read, even a no-op.
+            db.execute("BEGIN")
+            row = db.execute("SELECT deployment,config,revision,state FROM snapshot WHERE id=1").fetchone()
+            if row is None or row[0] != identity or (config is not None and row[1] != config):
+                raise ValueError("store or deployment mismatch")
+            _, config, revision, state = row
             saved = receipt(db, key, raw)
             if saved is not None:
                 return saved
-            if db.execute("SELECT revision FROM snapshot WHERE id=1").fetchone() != (revision,):
+        updated, result = evaluate(entry, state, config, raw)
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            # A receipt from a different deployment cannot authorize this submission.
+            current = db.execute("SELECT revision FROM snapshot "
+                                 "WHERE id=1 AND deployment=? AND config=?", (identity, config))
+            if current.fetchone() != (revision,):
                 continue
+            saved = receipt(db, key, raw)
+            if saved is not None:
+                return saved
             if updated != state:
                 revision += 1
                 db.execute("UPDATE snapshot SET revision=?,state=? WHERE id=1", (revision, updated))
@@ -147,6 +163,83 @@ def submit(db, app, key, raw):
             db.execute("INSERT INTO receipts VALUES(?,?,?)", (key, raw, response))
             return response
     raise ValueError("state changed repeatedly, retry the same request ID and bytes")
+
+
+def snapshot(db):
+    row = db.execute(
+        "SELECT deployment,config,revision,state,"
+        "(SELECT coalesce(max(rowid),0) FROM receipts) FROM snapshot WHERE id=1"
+    ).fetchone()
+    if row is None:
+        raise ValueError("missing snapshot")
+    return row
+
+
+def previous(db, current):
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='mica_previous'").fetchone():
+        old = db.execute("SELECT deployment,config,revision,state,last_receipt FROM mica_previous WHERE id=1").fetchone()
+        if old and old[2] + 1 == current[2] and old[3:] == current[3:]:
+            return old
+    raise ValueError("no unused deployment to roll back")
+
+
+def change(db, app, approval, *, check=None, config=None):
+    """Preview or approve a state-preserving deployment. Never replay external effects."""
+    entry, target = app
+    before = snapshot(db)
+    active, policy, rev, state, last = before
+    if check is None:
+        action = "rollback"
+        old = previous(db, before)
+        if old[0] != target:
+            raise ValueError("provide the previous deployment")
+        config = old[1]
+    else:
+        action = "upgrade"
+        if config is None:
+            config = policy
+        if (active, policy) == (target, config):
+            raise ValueError("deployment and configuration already active")
+        if len(config) > 65536:
+            raise ValueError("configuration too large")
+        json.loads(config.decode())
+        json.loads(check.decode())
+        verified, result = evaluate(entry, state, config, check)
+        if result != "compatible" or verified != state:
+            raise ValueError("review must return compatible and the exact current state")
+
+    def digest(data):
+        return sha256(data).hexdigest()
+
+    # Receipts are append-only. Even a business refusal can advance their high-water mark.
+    path = db.execute("PRAGMA database_list").fetchone()[2]
+    report = dict(action=action, store=digest(os.fsencode(path)), revision=rev + 1,
+                  deployment=digest(active), config=digest(policy), state=digest(state),
+                  last_receipt=last, target=digest(target), target_config=digest(config),
+                  check=digest(check) if check is not None else None)
+    expected = digest(encode(report))
+    report.update(approval=expected, applied=approval is not None)
+    if approval is None:
+        return report
+    if approval != expected:
+        raise ValueError("approval does not match this transition")
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        if snapshot(db) != before:
+            raise ValueError("store changed during review, obtain a new approval")
+        if action == "upgrade":
+            db.execute("CREATE TABLE IF NOT EXISTS mica_previous "
+                       "(id INTEGER PRIMARY KEY CHECK(id=1), deployment BLOB, config BLOB, "
+                       "revision INTEGER, state BLOB, last_receipt INTEGER)")
+            db.execute("INSERT OR REPLACE INTO mica_previous VALUES(1,?,?,?,?,?)", before)
+        else:
+            if previous(db, before) != old:
+                raise ValueError("previous deployment changed")
+            db.execute("DELETE FROM mica_previous WHERE id=1")
+        # Advancing the revision also invalidates in-flight proposals from older hosts.
+        db.execute("UPDATE snapshot SET deployment=?,config=?,revision=? WHERE id=1",
+                   (target, config, rev + 1))
+    return report
 
 
 def main():
@@ -160,6 +253,14 @@ def main():
         else:
             cmd.add_argument("request_id")
         cmd.add_argument("sources", nargs="+", type=Path)
+    for action in ("upgrade", "rollback"):
+        cmd = sub.add_parser(action, help="preview a transition or apply a reviewed approval")
+        cmd.add_argument("store", type=Path)
+        cmd.add_argument("sources", nargs="+", type=Path)
+        cmd.add_argument("--approve", help="exact digest from the read-only preview")
+        if action == "upgrade":
+            cmd.add_argument("--config", help="defaults to the current configuration")
+            cmd.add_argument("--check", required=True, help="JSON request to validate existing state")
     history = sub.add_parser("receipt", help="read a past response from the selected store only")
     history.add_argument("store", type=Path)
     history.add_argument("request_id")
@@ -176,6 +277,15 @@ def main():
     with application(args.sources) as app:
         if args.action == "init":
             initialize(args.store, app, args.config.encode())
+        elif args.action in ("upgrade", "rollback"):
+            options = {}
+            if args.action == "upgrade":
+                options["check"] = args.check.encode()
+                if args.config is not None:
+                    options["config"] = args.config.encode()
+            with closing(connect(args.store, readonly=args.approve is None)) as db:
+                report = change(db, app, args.approve, **options)
+            print(json.dumps(report))
         else:
             raw = sys.stdin.buffer.read(INPUT_LIMIT + 1)
             with closing(connect(args.store)) as db:
