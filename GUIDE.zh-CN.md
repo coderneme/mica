@@ -878,6 +878,8 @@ DATA
 
 JavaScript 宿主可直接采用核准后的排名。若要核对增量，用 [`micaInt`](#跨语言交付大整数) 分别转换两期合计，再算 `micaInt(item.sum) - micaInt(item.thresholds.sum)`。[交接测试](tests/acceptance.py)中每笔都是安全整数，合计却超出了安全范围。两组实际分别增加 2 和 3，若将合计转成 `Number` 再相减，会得到 4 和 2，选错第一名。
 
+假设每个订单在两期各需两张回执。`jsonl.require_unique(.order:int,.receipt:int)` 和 `jsonl.require_range(.receipt,1,3)` 让同一订单两期共用三个编号。需要四张回执时，Mica 会在读取账本前报错。如果编号每期重新分配，标识应包含期间列。带 `complete` 的区间仍要求每个编号在整份输入中只出现一次。
+
 * **计数来源**　`.prior_count` 取同一键在对照期的 `.count`。合读明细时用 `group_by` 或 `count_by`。传入[独立报告](#按完整键对照上期报告)时，用 `same_metric($prior)` 或 `per_group($prior)`，报告须保留次数。多个指标可以共用同一份报告。只有合计、只附带门槛列、只有比值分母或同时使用不同对照来源时，无法确定上期次数。
 * **计数口径**　`indicator` 的次数包含未命中的观测，适合核对两期的超时占比。合读明细或使用已保存的报告时，`count_if` 只统计各期符合该条件的行，可能为零。不能把条件计数与独立报告中的普通次数混用。两期的明细共用 500,000 行上限，分开的报告各自计数。缺组、越界或无效的增长率基准仍会停止交付，样本门槛不会掩盖错误。
 * **核准**　`at_least` 包含等号，`above` 严格超过。上期次数下界为非负整数，可用参数。核对计划和报告中的 `min_prior_count`、上榜项的 `prior_count` 及本期 `count`。合读时，`prior_matched` 是上期所有匹配行数。Rust 在 `ReportSpec.min_prior_count` 中核对下界，未要求时填 `None`。样本量相同也不保证对象相同。

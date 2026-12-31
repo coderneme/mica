@@ -6,7 +6,8 @@ use super::*;
 // instead shares the object identity across two distinct periods.
 #[derive(Clone, Copy)]
 enum ValueScope<'a> {
-    Group(Option<&'a CountIf>, &'a [Selected]),
+    Group(Option<&'a CountIf>),
+    Both(&'a str, Option<&'a CountIf>),
     Pair(&'a str),
 }
 
@@ -620,12 +621,28 @@ impl Columns {
         minimum: GroupBound<i64>,
         hit: Option<&CountIf>,
     ) -> Result<()> {
+        self.check_capacity(measure, minimum, ValueScope::Group(hit))
+    }
+
+    fn check_capacity(
+        &self,
+        measure: &str,
+        minimum: GroupBound<i64>,
+        scope: ValueScope<'_>,
+    ) -> Result<()> {
         if minimum.matches(1) {
             return Ok(());
         }
+        // A pair ID can recur in the other period. Only input-wide
+        // identities and complete intervals constrain the combined sample.
+        let paired = if matches!(scope, ValueScope::Group(_)) {
+            self.filters.pair_identity()
+        } else {
+            &[]
+        };
         for (op, identity) in [
             ("jsonl.require_unique", self.filters.identity()),
-            ("jsonl.require_pairs", self.filters.pair_identity()),
+            ("jsonl.require_pairs", paired),
         ] {
             if identity.is_empty() {
                 continue;
@@ -636,8 +653,8 @@ impl Columns {
             for (i, column) in identity.iter().enumerate() {
                 // Given the preceding columns, an alias contributes no
                 // further choices to the composite identity.
-                let scope = ValueScope::Group(hit, &identity[..i]);
-                possible = possible.saturating_mul(self.value_limit(&column.field, scope));
+                let choices = self.value_limit(&column.field, scope, &identity[..i]);
+                possible = possible.saturating_mul(choices);
                 if minimum.matches(possible) {
                     break;
                 }
@@ -652,7 +669,7 @@ impl Columns {
             }
         }
         for range in self.filters.required_ranges().iter().filter(|r| r.complete) {
-            let possible = self.value_limit(&range.field, ValueScope::Group(hit, &[]));
+            let possible = self.value_limit(&range.field, scope, &[]);
             ensure!(
                 minimum.matches(possible),
                 "{measure} cannot exceed {possible} per group: jsonl.require_range with complete allows each .{} only once",
@@ -665,9 +682,9 @@ impl Columns {
     // Both periods share one scan limit. This is a feasibility check on
     // the rule, independent of how many samples the actual input contains.
     pub(super) fn check_sample_sizes(&self) -> Result<()> {
-        if self.prior().is_none() {
+        let Some((period, _)) = self.prior() else {
             return Ok(()); // A separate report has its own input budget.
-        }
+        };
         // Even without a minimum on .prior_count each period must have
         // a matching row. Its conditional count may still be zero.
         let prior = self
@@ -742,6 +759,16 @@ impl Columns {
             "current count upper bound conflicts with the required prior count"
         );
         let (past, now) = (previous.max(1), current.max(1));
+        if !self.compares_union() && self.aggregate.partial_count().is_none() {
+            // The same group must have observations in both periods. With
+            // zero required hits, the one necessary row can be a miss.
+            let hits = conditional.filter(|_| previous > 0 && current > 0);
+            self.check_capacity(
+                "prior and current samples together",
+                GroupBound::AtLeast(past + now),
+                ValueScope::Both(period, hits),
+            )?;
+        }
         let required = if self.filters.pair_identity().is_empty() {
             past + now
         } else {
@@ -790,17 +817,17 @@ impl Columns {
     // Follow exact equalities in either direction. Only matched pairs
     // share row predicates. Input ranges hold even before filtering.
     fn fixed_in_pair(&self, name: &str, period: &str) -> bool {
-        self.value_limit(name, ValueScope::Pair(period)) == 1
+        self.value_limit(name, ValueScope::Pair(period), self.filters.pair_identity()) == 1
     }
 
-    fn value_limit(&self, name: &str, scope: ValueScope<'_>) -> i64 {
-        let (period, hit, known) = match scope {
-            ValueScope::Pair(period) => (Some(period), None, self.filters.pair_identity()),
-            ValueScope::Group(hit, known) => (None, hit, known),
+    fn value_limit(&self, name: &str, scope: ValueScope<'_>, known: &[Selected]) -> i64 {
+        let (period, hit, matched) = match scope {
+            ValueScope::Pair(period) => (Some(period), None, !self.filters.pair_before_filter()),
+            ValueScope::Group(hit) => (None, hit, true),
+            ValueScope::Both(period, hit) => (Some(period), hit, true),
         };
         let (group, _) = self.aggregate.fields();
         let row = &self.filters.row;
-        let matched = period.is_none() || !self.filters.pair_before_filter();
         let ranges = self.filters.required_ranges();
         let fixed = |field: &str| {
             group.kind(field).is_some()
@@ -813,7 +840,7 @@ impl Columns {
         };
         // The current and prior predicates select different period values.
         if period == Some(name) {
-            return i64::MAX;
+            return 2;
         }
         let comparison = match hit {
             Some(CountIf::CompareInt(c)) if c.op == ColumnOp::Equals => Some(c),
@@ -822,6 +849,7 @@ impl Columns {
         // Only follow exact aliases. Keep the common single-column case
         // allocation free, even when its value is range constrained.
         let mut seen = Vec::new();
+        let mut choices = i64::MAX;
         let (mut low, mut high) = (i64::MIN, i64::MAX);
         let mut field = name;
         let mut i = 0;
@@ -837,7 +865,9 @@ impl Columns {
                 } else {
                     return;
                 };
-                if other != name && Some(other) != period && !seen.contains(&other) {
+                if Some(other) == period {
+                    choices = 2;
+                } else if other != name && !seen.contains(&other) {
                     seen.push(other);
                 }
             };
@@ -872,7 +902,7 @@ impl Columns {
         if low > high {
             return i64::MAX;
         }
-        high.saturating_sub(low).saturating_add(1)
+        choices.min(high.saturating_sub(low).saturating_add(1))
     }
 
     // A pair has the same identity and full group key on both sides.

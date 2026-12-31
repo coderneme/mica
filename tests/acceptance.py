@@ -2790,6 +2790,20 @@ await llm.analyze()"""
         self.assertIn(".prior_count cannot exceed 1 per group", error["error"])
         with self.assertRaisesRegex(ValueError, r"\.prior_count cannot exceed 1 per group"):
             m.tool("check", script=impossible, args=[approved], pin=True, requests=jobs)
+        # A single numbering scheme across both periods cannot supply
+        # two samples each from a pool of three IDs.
+        shared = """jsonl.require_unique(.order:int,.receipt:int)
+jsonl.require_range(.receipt,1,3)
+jsonl.equals(.period,"b")
+jsonl.group_by(.order:int,.units,.sum,1)
+jsonl.above(.sum,same_metric(.period == "a"))
+jsonl.at_least(.prior_count,$samples)
+jsonl.at_least(.count,$samples)
+await llm.analyze()"""
+        error = self.cli("check", "--pin", "-e", shared, "--arg", approved, code=1)
+        self.assertIn("together cannot exceed 3", error["error"])
+        with self.assertRaisesRegex(ValueError, "together cannot exceed 3"):
+            m.tool("check", script=shared, args=[approved], pin=True, requests=jobs)
         # Distinct receipts for one order can support a real increase.
         valid = impossible.replace("jsonl.equals(.receipt,.order)\n", "").split("\nawait")[0]
         ledger = encode([dict(period=p, order=7, receipt=i, units=n)

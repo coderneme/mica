@@ -4373,6 +4373,36 @@ fn prior_count_checks_population_and_budget() -> Result<()> {
     let both = Template::compile(&typed.replace("$current", "$n"))?;
     both.bind(&["n=249999"])?;
     assert!(both.bind(&["n=250000"]).is_err());
+
+    // Both periods can separately reach two receipts, but the same
+    // three numbers cannot serve four globally unique observations.
+    let samples = format!("{rule}{compare}\njsonl.above(.count,1)");
+    let range = "jsonl.require_range(.id,1,$last)";
+    let shared = format!("jsonl.require_unique(.id:int,.k:text)\n{range}\n{samples}");
+    let ids = Template::compile(&shared)?;
+    ids.bind(&["last=4"])?;
+    let err = ids.bind(&["last=3"]).err().unwrap();
+    assert!(err.to_string().contains("together cannot exceed 3"));
+    ids.bind(&["last=4"])?;
+    let complete = format!("jsonl.require_range(.id,1,3,\"complete\")\n{samples}");
+    let err = Program::compile(&complete).err().unwrap();
+    assert!(err.to_string().contains("together cannot exceed 3"));
+
+    // Period-local numbering, including an alias, allows IDs to restart.
+    let reset = shared.replace(".k:text", ".k:text,.p:int");
+    let rows = br#"{"p":1,"k":"a","id":1,"v":4}
+{"p":1,"k":"a","id":2,"v":6}
+{"p":2,"k":"a","id":1,"v":9}
+{"p":2,"k":"a","id":2,"v":11}"#;
+    let reset = Template::compile(&reset)?.bind(&["last=2"])?;
+    assert_eq!(reset.counts(rows.as_slice())?.groups, 1);
+    let alias = shared.replace(".k:text", ".k:text,.cycle:int").replace(
+        "jsonl.equals(.p,2)",
+        "jsonl.equals(.cycle,.p)\njsonl.equals(.p,2)",
+    );
+    Template::compile(&alias)?.bind(&["last=2"])?;
+    let paired = shared.replace("require_unique", "require_pairs");
+    Template::compile(&paired)?.bind(&["last=2"])?;
     Ok(())
 }
 
