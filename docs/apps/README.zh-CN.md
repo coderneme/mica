@@ -190,6 +190,57 @@ printf '{"action":{"op":"cancel","id":"a"},"ticket":1,"contract":"%s"}' "$contra
 
 **恢复备份要使用新路径。** 备份可能带回相同的库标识，并在相同版本再次发出旧序号。恢复到原路径可能让迟到的取消请求重新生效。只选一个权威库，核对缺失的回执和待处理的写入，再用新请求号逐笔复核预约。搬移库后新决定需要新摘要。匹配的历史回执仍按原字节返回。
 
+### 备份里查不到回执时
+
+**缺少回执时，原请求的结果仍然未知。** 原库可能已经接受预约，也可能已经拒绝。用原请求号和原字节核对可信原库或单独保留的回执。原来指定了版本条件，还要核对答复中的 `if_revision`。不要用 `submit` 试探是否执行过。
+
+在新终端运行下面的合成示例。首次预约前复制已经关闭且无人使用的临时库。保留原库供核对，在副本上模拟恢复。
+
+```sh
+dir=examples/transactions/tickets
+host=examples/transactions/host.py
+set -- "$dir/checked/main.mica" "$dir/calendar.mica" examples/apps/booking/rules.mica
+demo=$(mktemp -d)
+source_db="$demo/original.sqlite"
+restored="$demo/restored.sqlite"
+python3 "$host" init "$source_db" --context --config '{"gap":5}' "$@"
+cp "$source_db" "$restored"
+request='{"action":{"op":"book","id":"a","room":"A","start":0,"end":15}}'
+printf '%s' "$request" | python3 "$host" submit "$source_db" r1 --context "$@"
+printf '%s' "$request" | python3 "$host" receipt "$source_db" r1
+```
+
+原库两次返回相同结果。下面的只读查询在较早的副本上非零退出，标准输出为空。
+
+```sh
+printf '%s' "$request" | python3 "$host" receipt "$restored" r1
+```
+
+恢复库接收新请求之前，先用[核验入口](../../examples/transactions/tickets/checked/main.mica)预览切换。保留计划采用的间隔，指定非空的 `recovery_id`。每次恢复都选这段历史从未用过的标识，在备份之外留存记录。下面的值仅供本例使用。
+
+```sh
+probe='{"action":{"op":"verify","id":"all"}}'
+policy='{"gap":5,"recovery_id":"restore-1"}'
+python3 "$host" upgrade "$restored" "$@" --context --config "$policy" --check "$probe"
+```
+
+核对所选文件、前后部署、配置和状态。将核准过的摘要赋给 `recovery_approval`。
+
+```sh
+python3 "$host" upgrade "$restored" "$@" --context --config "$policy" --check "$probe" --approve "$recovery_approval"
+```
+
+下面的负例只在隔离副本上发送旧预约。预期报 `missing reviewed contract`，不改状态，也不新增回执。
+
+```sh
+printf '%s' "$request" | python3 "$host" submit "$restored" r1 --context "$@"
+```
+
+- `recovery_id` 非空时，预约和取消都必须带上当前 `contract`。省略或留空会沿用原预约规则。还有未核清的请求时，替换配置要保留这个标识。再次恢复时要换新标识。
+- 已存在的匹配回执仍原样重放。此规则无法补回丢失的历史。先核清原决定，再授权新写入。新决定用新请求号执行 `get`，核对答复后，把返回的 `contract` 放入另一个新请求号的输入。不要给旧重试自动补上新摘要。新查询会留下回执，结束立即回退的机会。
+
+运行 `python3 tests/apps/e2e.py BookingTickets` 可复核这些情形和[应用内测试](../../examples/transactions/tickets/checked/tests.mica)。
+
 ## 保留预约并更换规则
 
 接上面的例子，第 3 版只剩预约 `b`。两笔相邻预约即使都能查到，也可能违反新的 20 分钟间隔。[带核对的入口](../../examples/transactions/checked/main.mica)在一次 Mica 执行中，用候选规则的 `apply` 逐笔重放所有有效预约。出现无效记录、重复 ID 或冲突就停止，保留原规则和数据。

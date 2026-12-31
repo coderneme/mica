@@ -190,6 +190,57 @@ The host assigns a random 16-byte identifier in `mica_store` when it first enabl
 
 **Restore a backup at a fresh path.** A backup can contain the same instance ID and reuse an earlier ticket number at the same revision. Returning it to the original path can make a delayed cancellation valid again. Select one authoritative file, reconcile missing receipts and outstanding writes, and review the restored bookings with fresh lookup IDs. Moving a store changes the contract for new decisions. A matching historical receipt still returns its original bytes.
 
+### When the backup has no receipt
+
+**A missing receipt leaves the outcome unknown.** The original store may have accepted or refused the booking. Check the trusted original or a separately retained receipt with the exact request ID and bytes. Check any original `if_revision` on the reply as well. Never use `submit` to find out whether a write happened.
+
+Try this in a fresh shell. The synthetic example copies a closed, idle database before the first booking. Keep the original as evidence and simulate recovery on the copy.
+
+```sh
+dir=examples/transactions/tickets
+host=examples/transactions/host.py
+set -- "$dir/checked/main.mica" "$dir/calendar.mica" examples/apps/booking/rules.mica
+demo=$(mktemp -d)
+source_db="$demo/original.sqlite"
+restored="$demo/restored.sqlite"
+python3 "$host" init "$source_db" --context --config '{"gap":5}' "$@"
+cp "$source_db" "$restored"
+request='{"action":{"op":"book","id":"a","room":"A","start":0,"end":15}}'
+printf '%s' "$request" | python3 "$host" submit "$source_db" r1 --context "$@"
+printf '%s' "$request" | python3 "$host" receipt "$source_db" r1
+```
+
+The original returns the same answer twice. The following read on the older copy exits nonzero with empty stdout.
+
+```sh
+printf '%s' "$request" | python3 "$host" receipt "$restored" r1
+```
+
+Before accepting traffic on a restored store, preview the [checked application](../../examples/transactions/tickets/checked/main.mica) with a new, nonempty `recovery_id`. Keep the intended gap. Use an identifier you have never used for this history and record it outside the backup. The value below is for this example only.
+
+```sh
+probe='{"action":{"op":"verify","id":"all"}}'
+policy='{"gap":5,"recovery_id":"restore-1"}'
+python3 "$host" upgrade "$restored" "$@" --context --config "$policy" --check "$probe"
+```
+
+Review the selected file, both deployments, configuration and state. Set `recovery_approval` to the reviewed digest.
+
+```sh
+python3 "$host" upgrade "$restored" "$@" --context --config "$policy" --check "$probe" --approve "$recovery_approval"
+```
+
+This negative test sends the old booking to the isolated copy. Expect `missing reviewed contract`, no state change and no new receipt.
+
+```sh
+printf '%s' "$request" | python3 "$host" submit "$restored" r1 --context "$@"
+```
+
+- A nonempty `recovery_id` requires the current contract for both bookings and cancellations. Empty or omitted keeps the original booking policy. When replacing configuration, keep the identifier until the outstanding requests are reconciled. Use a fresh one on each restore.
+- Existing matching receipts still replay. The policy cannot reconstruct missing history. Reconcile the original decisions before authorizing any new writes. For a new decision use a fresh `get` ID, review the answer and include the returned `contract` in the request with a new ID. Never attach a fresh contract to a retry. A new lookup records a receipt and closes immediate rollback.
+
+Run `python3 tests/apps/e2e.py BookingTickets` to exercise these cases and the [application tests](../../examples/transactions/tickets/checked/tests.mica).
+
 ## Change a policy without losing bookings
 
 Continue from the example above, with only `b` active at revision 3. A lookup can say two adjacent bookings are present even when a new 20-minute gap would forbid them. The [checked entry](../../examples/transactions/checked/main.mica) replays every active booking through the proposed `apply` function in one Mica run. If a booking becomes invalid, duplicated or conflicting, the old rules and data stay in effect.

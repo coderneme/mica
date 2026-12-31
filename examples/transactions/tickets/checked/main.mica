@@ -3,8 +3,9 @@ import calendar;
 import rules;
 
 record Intent { action: Op, ticket: int = 0, contract: text = "" }
+record CheckedPolicy { gap: int = 0, recovery_id: text = "" }
 record Message {
-    state: [Calendar], config: Policy, request: Intent, contract: text, reviewing: bool
+    state: [Calendar], config: CheckedPolicy, request: Intent, contract: text, reviewing: bool
 }
 record Outcome { state: [Calendar], result: [Reply], review: text = "" }
 
@@ -32,9 +33,15 @@ fn main(input: Message) -> Outcome {
         if request != Intent { action: Op { op: "verify", id: "all" } } { fail "verify all"; }
         return Outcome { state: verify(input.state, input.config.gap), review: "compatible", result: [] };
     }
-    if request.action.op == "cancel" && request.contract == "" { fail "missing reviewed contract"; }
+    // A backup can lack the original booking decision, including a refusal.
+    let op: text = request.action.op;
+    let needs_review: bool = op == "cancel" || (op == "book" && input.config.recovery_id != "");
+    if needs_review && request.contract == "" {
+        fail "missing reviewed contract";
+    }
     if request.contract != "" && request.contract != input.contract { fail "review the store and policy"; }
     let action: Request = Request { action: request.action, ticket: request.ticket };
-    let answer: Commit = applyRequest(Input { state: input.state, config: input.config, request: action });
+    let policy: Policy = Policy { gap: input.config.gap };
+    let answer: Commit = applyRequest(Input { state: input.state, config: policy, request: action });
     return Outcome { state: answer.state, result: [answer.result] };
 }

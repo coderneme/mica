@@ -591,9 +591,9 @@ class BookingTickets(StoreCase):
         self.call("upgrade", "--check", '{"op":"verify","id":"all"}', error=True)
         self.assertEqual(self.store.read_bytes(), before)
 
-    def change_gap(self, gap):
+    def change_gap(self, gap, **policy):
         check = '{"action":{"op":"verify","id":"all"}}'
-        args = ("upgrade", "--context", "--check", check, "--config", json.dumps({"gap": gap}))
+        args = ("upgrade", "--context", "--check", check, "--config", json.dumps(dict(gap=gap, **policy)))
         preview = json.loads(self.call(*args))
         self.assertEqual(json.loads(self.call(*args, "--approve", preview["approval"])),
                          dict(preview, applied=True))
@@ -703,6 +703,70 @@ class BookingTickets(StoreCase):
         accepted = host.encode(dict(self.cancel, contract=json.loads(other)["contract"]))
         reply = self.call("submit", "fresh", "--context", data=accepted)
         self.assertEqual(json.loads(reply)["result"]["room"], "B")
+
+    def test_recovery_cannot_turn_a_lost_conflict_into_a_booking(self):
+        self.sources = self.checked
+        self.change_gap(0)
+        lookup = host.encode({"action": {"op": "get", "id": "second"}})
+        old = self.call("submit", "look", "--context", data=lookup)
+        backup = self.folder / "restored.sqlite"
+        shutil.copyfile(self.store, backup)
+        blocker = dict(self.other, id="occupied")
+        self.call("submit", "block", "--context", data=host.encode({"action": blocker}))
+        raw = host.encode({"action": self.other})
+        args = ("submit", "lost", "--context", "--if-revision", "3")
+        conflict = self.call(*args, data=raw)
+        self.assertEqual(json.loads(conflict)["result"]["event"], "conflict")
+        self.assertEqual(self.call("receipt", "lost", data=raw), conflict)
+
+        self.store = backup
+        self.change_gap(0, recovery_id="restore-1")
+        self.assertEqual(self.saved()[0], 3)
+        before = self.store.read_bytes()
+        self.assertIn("no committed receipt", self.call("receipt", "lost", data=raw, error=True))
+        self.assertIn("missing reviewed contract", self.call(*args, data=raw, error=True))
+        self.assertEqual(self.call("submit", "look", "--context", data=lookup), old)
+        stale = host.encode({"action": self.other, "contract": json.loads(old)["contract"]})
+        self.assertIn("store and policy", self.call("submit", "stale", "--context", data=stale, error=True))
+        self.assertEqual(self.store.read_bytes(), before)
+
+        fresh = json.loads(self.call("submit", "fresh", "--context", data=lookup))
+        self.assertEqual(fresh["result"]["event"], "missing")
+        request = host.encode({"action": self.other, "contract": fresh["contract"]})
+        reply = self.call("submit", "new", "--context", data=request)
+        self.assertEqual(json.loads(reply)["result"]["event"], "booked")
+        self.assertEqual(self.call("submit", "new", "--context", data=request), reply)
+        self.assertEqual(self.saved()[0], 4)
+
+    def test_a_new_recovery_id_expires_the_previous_contract_at_the_same_path(self):
+        self.sources = self.checked
+        self.change_gap(5, recovery_id="restore-1")
+        lookup = host.encode({"action": {"op": "get", "id": "second"}})
+        seen = json.loads(self.call("submit", "look", "--context", data=lookup))
+        backup = self.folder / "backup.sqlite"
+        shutil.copyfile(self.store, backup)
+        intent = host.encode({"action": self.other, "contract": seen["contract"]})
+        prior = self.call("submit", "late", "--context", data=intent)
+        self.assertEqual(json.loads(prior)["result"]["event"], "booked")
+        self.store.rename(self.folder / "original.sqlite")
+        backup.rename(self.store)
+        self.change_gap(5, recovery_id="restore-2")
+        before = self.store.read_bytes()
+        self.assertIn("store and policy", self.call("submit", "late", "--context", data=intent, error=True))
+        self.assertEqual(self.store.read_bytes(), before)
+        now = json.loads(self.call("submit", "fresh", "--context", data=lookup))
+        self.assertNotEqual(now["contract"], seen["contract"])
+        self.assertEqual(now["result"]["event"], "missing")
+
+    def test_checked_policy_impact_and_mica_tests(self):
+        modules = [*self.checked, self.checked[0].with_name("tests.mica")]
+        with host.application(modules, context=True) as (entry, _):
+            output = subprocess.check_output([CLI, "app", "impact", entry, "CheckedPolicy"])
+            impact = json.loads(output)
+            self.assertFalse(impact["incomplete"] or impact["truncated"])
+            passed = host.invoke(entry, "test")["passed"]
+            self.assertCountEqual(passed, ["require_review_after_restore", "keep_gap_and_ticket_checks"])
+            self.assertCountEqual(impact["tests"], passed)
 
     def test_context_distinguishes_a_text_reply_from_a_review(self):
         entry = self.folder / "main.mica"

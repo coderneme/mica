@@ -90,7 +90,7 @@ python3 tests/apps/compat.py
 
 [两次独立请求](results/independent.json) 对同一房间和时段都返回 booked。普通批量程序每次从空状态开始，继续保留这个行为。现在可以选择[本地事务宿主](README.zh-CN.md#跨进程共用一个预约簿)。[新入口](../../examples/transactions/main.mica)复用同一套预约规则和状态函数。原来的两次应用变更、合并版清单和 Rust 工具链没有改动。
 
-运行 `python3 tests/apps/e2e.py` 可复核 10 组应用检查、14 组事务检查、8 组预约序号和核验检查、16 组部署切换与迁移检查。交错测试在选定步骤启动另一个独立进程，等其提交后继续。使用实际 Mica 结果和两个独立数据库连接。
+运行 `python3 tests/apps/e2e.py` 可复核 10 组应用检查、14 组事务检查、11 组预约序号和核验检查、16 组部署切换与迁移检查。交错测试在选定步骤启动另一个独立进程，等其提交后继续。使用实际 Mica 结果和两个独立数据库连接。
 
 | 场景 | 核对结果 |
 | --- | --- |
@@ -103,7 +103,7 @@ python3 tests/apps/compat.py
 
 另用没有 CLI 和应用源码的独立目录运行只读 `receipt` 查询。取消后能按原请求号和字节读回预约时的答复，未知号或不同字节被拒绝，数据库内容逐字节不变。跨构建复核中，`submit` 仍拒绝不同部署，`receipt` 返回原结果。这一步只读回历史决定。
 
-The [local host](README.md#one-booking-across-processes) keeps state and a byte-exact receipt in one SQLite transaction. The 48 end-to-end groups include 14 transaction and receipt checks, 8 booking ticket and review checks and 16 deployment and migration checks. Controlled interleavings cover stale writes and retries. Load, interruption during a write, remote services and delivery to third parties remain untested.
+The [local host](README.md#one-booking-across-processes) keeps state and a byte-exact receipt in one SQLite transaction. The 51 end-to-end groups include 14 transaction and receipt checks, 11 booking ticket and review checks and 16 deployment and migration checks. Controlled interleavings cover stale writes and retries. Load, interruption during a write, remote services and delivery to third parties remain untested.
 
 ## 保留状态的部署切换 / State-preserving upgrades
 
@@ -158,6 +158,18 @@ The [checked ticket entry](README.md#review-tickets-under-a-new-policy) requires
 相同的 18 对合成流程中，新上下文每个库多占 4 KiB，回执长度相同。从首次预约到验毕，三类配对中位分别为 −0.04、+0.05、+1.17 ms。计入 Python 启动和建库分别为 +0.70、+0.42、+0.63 ms。样本不足以外推。用旧备份重新发号的反例仍能在原路径误取消，在[新路径恢复](README.zh-CN.md#搬移或恢复带序号的预约簿)时旧取消被拒绝。
 
 The checked entry refused a cancellation in another store, in a moved copy and in a new database at a reused path. A backup can reproduce both the stored identity and prior ticket numbers. [Use a fresh recovery path](README.md#move-or-restore-a-ticket-store) and reconcile outstanding requests before resuming writes.
+
+## 缺失回执 / Missing receipts
+
+原库中 B 房间已有人预约，第二笔请求得到 `conflict`。恢复到两笔预约之前的副本后，同一请求会得到 `booked`。原请求与恢复库恰好都在第 3 版，版本条件也能通过。只读查询能指出回执缺失，不能推断原决定。
+
+[恢复时指定新标识](README.zh-CN.md#备份里查不到回执时)后，旧请求没有当前摘要就会在预约前停止。只有核验入口的 Mica 应用和相应测试需要改变。宿主、引擎和数据库结构沿用原版。用 `05b88a3` 的原程序建库，在旧请求求值后切换，未提交的旧提案不能跨过切换。已提交的回执仍可重放。核准回退、重新启用和使用新摘要预约均通过。
+
+独立复核 72 组成功、冲突、缺失回执和字节变化的组合。12 组重放，42 组请求不匹配，6 组版本不符，4 组摘要过期，2 组缺少必要摘要，6 组正常新建。Mica 的分组统计与逐项复算一致。
+
+同一个 Python 进程核对 8 对缺失回执，只读查询中位 0.11 ms，提交后被应用拒绝中位 7.57 ms。另测 6 对工作流，每组 6 笔独立获准的新预约，所有房间不同。若决定只依赖相同部署和规则，复用一次查询返回的摘要可少 5 次查询，从首次查询到核对最终状态的配对中位节省 44.11 ms。依赖当前状态的决定仍须单独核对。没有计入人工确认和恢复历史的时间。
+
+The [recovery example](README.md#when-the-backup-has-no-receipt) demonstrates a lost decision with a closed synthetic store. A fresh recovery ID changes the configuration digest and requires a matching contract for bookings. It cannot establish which decisions are missing or guarantee delivery to another system. Keep the original receipts and reconcile before resuming writes.
 
 ## 显式状态迁移 / Explicit state migration
 

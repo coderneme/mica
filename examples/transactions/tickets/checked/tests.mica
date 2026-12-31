@@ -1,0 +1,35 @@
+import main;
+import calendar;
+import rules;
+
+fn submit(state: [Calendar], policy: CheckedPolicy, request: Intent) -> Outcome {
+    return main(Message { state: state, config: policy, request: request,
+                          contract: "current", reviewing: false });
+}
+
+test require_review_after_restore {
+    let book: Op = Op { op: "book", id: "a", room: "A", start: 0, end: 15 };
+    let policy: CheckedPolicy = CheckedPolicy { recovery_id: "restore-1" };
+    let unbound: Intent = Intent { action: book };
+    let old: Intent = Intent { action: book, contract: "prior" };
+    let current: Intent = Intent { action: book, contract: "current" };
+    let original: Outcome = submit([], CheckedPolicy {}, unbound);
+    return original.result == [Reply { event: "booked", ticket: 1, room: "A", start: 0, end: 15 }]
+        && recover(submit([], policy, unbound).review, "stopped") == "stopped"
+        && recover(submit([], policy, old).review, "stopped") == "stopped"
+        && submit([], policy, current) == original;
+}
+
+test keep_gap_and_ticket_checks {
+    let policy: CheckedPolicy = CheckedPolicy { gap: 5, recovery_id: "restore-2" };
+    let a: Op = Op { op: "book", id: "a", room: "A", start: 0, end: 15 };
+    let b: Op = Op { op: "book", id: "b", room: "A", start: 19, end: 30 };
+    let first: Outcome = submit([], policy, Intent { action: a, contract: "current" });
+    let conflict: Outcome = submit(first.state, policy, Intent { action: b, contract: "current" });
+    let lookup: Intent = Intent { action: Op { op: "get", id: "a" } };
+    let wrong: Intent = Intent { action: Op { op: "cancel", id: "a" }, ticket: 2, contract: "current" };
+    return conflict.state == first.state && conflict.result == [Reply { event: "conflict" }]
+        && submit(first.state, policy, lookup).result
+            == [Reply { event: "present", ticket: 1, room: "A", start: 0, end: 15 }]
+        && recover(submit(first.state, policy, wrong).review, "stopped") == "stopped";
+}
