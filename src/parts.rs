@@ -77,11 +77,15 @@ pub fn run_inputs(
         // Only identical bytes under this one fixed rule share a scan.
         let next = unique.len();
         let index = *unique.entry(raw).or_insert(next);
-        ready.push((item.id.as_str(), raw, index));
+        ready.push(index);
     }
-    let mut items = crate::scripts::Reports::new(None, unique.len())?;
+    let mut items = crate::scripts::Reports::new(None, unique.len(), inputs.len())?;
     let mut summaries = Vec::with_capacity(unique.len());
-    for (id, raw, index) in ready {
+    drop(ids);
+    drop(unique);
+    for (plan::Named(item), index) in inputs.iter().zip(ready) {
+        let id = &item.id;
+        let raw = item.jsonl.as_bytes();
         if let Some(range) = summaries.get(index) {
             items.repeat(id, range)?;
         } else {

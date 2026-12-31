@@ -281,12 +281,13 @@ fn reports(
             .template(&job.script, &mut templates)
             .and_then(|template| job.checked(template, integers, false))
             .with_context(|| format!("script {}", job.id))?;
-        ready.push((job.id.as_str(), raw, local));
+        ready.push((raw, local));
     }
     let scripts_compiled = templates.len();
     drop(templates);
-    let mut items = Reports::new(Some(scripts_compiled), ready.len())?;
-    for (id, raw, local) in ready {
+    let mut items = Reports::new(Some(scripts_compiled), ready.len(), ready.len())?;
+    for (plan::Named(job), (raw, local)) in jobs.iter().zip(ready) {
+        let id = &job.id;
         let plan::Local::Report(plan) = &*local else {
             anyhow::bail!("--scripts needs a synchronous report");
         };
@@ -305,8 +306,10 @@ pub(crate) struct Reports {
 }
 
 impl Reports {
-    pub(crate) fn new(compiled: Option<usize>, scans: usize) -> Result<Self> {
-        let mut bytes = Vec::with_capacity(256);
+    pub(crate) fn new(compiled: Option<usize>, scans: usize, count: usize) -> Result<Self> {
+        // Even inputs sharing a scan each get an entry in the reply.
+        // Estimate one small report per validated ID, up to MAX_PARTS.
+        let mut bytes = Vec::with_capacity(256 * count.next_power_of_two());
         bytes.push(b'{');
         if let Some(n) = compiled {
             write!(bytes, "\"scripts_compiled\":{n},")?;

@@ -1237,10 +1237,12 @@ fn batch_receipts_bind_program_array_and_reply() -> Result<()> {
     assert_eq!(output, fixed.run_inputs(&inputs[..], None, Numbers)?);
     let report: Value = serde_json::from_slice(&output)?;
     assert_eq!(report["input_scans"], 1);
-    assert_eq!(
-        report["items"][0]["summary"]["top"][0]["sum"],
-        9007199254740993_i64
-    );
+    let items = report["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["id"], "latest");
+    assert_eq!(items[1]["id"], "again");
+    assert_eq!(items[0]["summary"], items[1]["summary"]);
+    assert_eq!(items[0]["summary"]["top"][0]["sum"], 9007199254740993_i64);
     assert!(verify_batch_receipt(&bytes, &array, None).is_err());
     assert!(verify_batch_receipt(&bytes, &array, Some("")).is_err());
     assert!(verify_batch_receipt(&output, &array, Some(&pin)).is_err());
@@ -1271,10 +1273,12 @@ fn batch_receipts_bind_program_array_and_reply() -> Result<()> {
     let wire = serde_json::to_vec(&scripts)?;
     let digest = InputSha256::of(&wire);
     let envelope = run_scripts_with_receipt(&wire[..], &digest, Numbers)?;
-    assert_eq!(
-        verify_batch_receipt(&envelope, &digest, None)?,
-        run_scripts(&wire[..], None, Numbers)?
-    );
+    let recovered = verify_batch_receipt(&envelope, &digest, None)?;
+    assert_eq!(recovered, run_scripts(&wire[..], None, Numbers)?);
+    // The script array scans twice and delivers the same ordered items.
+    let separate: Value = serde_json::from_slice(&recovered)?;
+    assert_eq!(separate["input_scans"], 2);
+    assert_eq!(separate["items"], report["items"]);
     assert!(verify_batch_receipt(&envelope, &digest, Some(&pin)).is_err());
     assert!(run_scripts_with_receipt(&wire[..], &digest, QuoteWide).is_err());
     // Escaping the nested report can outgrow its original capacity.
