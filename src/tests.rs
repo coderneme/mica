@@ -4633,6 +4633,83 @@ jsonl.report("quote_wide")"#;
     assert!(format!("{error:#}").contains("reference require_row 1"));
     bind(&serde_json::from_slice(&valid)?)?;
 
+    // Swapping just the counts can hide an increase in the mean.
+    // A test and a release cannot share the group's only record.
+    let stages = r#"jsonl.require_row(.tool == "build",.stage == "test")
+jsonl.require_row(.tool == "build",.stage == "release")"#;
+    let data = br#"{"tool":"build","stage":"test","units":50}
+{"tool":"build","stage":"release","units":50}
+{"tool":"lint","stage":"other","units":300}"#;
+    let history = |rules: &str, group: &str, rows: &[u8]| -> Result<Value> {
+        let producer =
+            Program::compile(&format!("{rules}\n{group}\njsonl.report(\"quote_wide\")"))?;
+        Ok(serde_json::from_slice(&producer.run(rows)?)?)
+    };
+    let means = "jsonl.group_by(.tool,.units,.mean,all)";
+    let original = history(stages, means, data)?;
+    let mut changed = original.clone();
+    assert_eq!(changed["top"][1]["key"], "build");
+    changed["top"][0]["count"] = json!(2);
+    changed["top"][1]["count"] = json!(1);
+    for mode in ["per_group", "same_metric"] {
+        let template = Template::compile(&format!("{means}\njsonl.above(.mean,{mode}($old))"))?;
+        let bind = |r: &Value| template.bind(&[&format!("old={r}")]);
+        let err = bind(&changed).err().expect("two stages in one row");
+        assert!(format!("{err:#}").contains("distinct .stage"));
+        let current = b"{\"tool\":\"build\",\"units\":75}\n{\"tool\":\"lint\",\"units\":10}";
+        assert_eq!(bind(&original)?.counts(current.as_slice())?.groups, 1);
+        // Another requirement can share the one record with the test.
+        let shared = stages.replace(".stage == \"release\"", ".units == 100");
+        let rows = br#"{"tool":"build","stage":"test","units":100}
+{"tool":"lint","stage":"other","units":0}
+{"tool":"lint","stage":"other","units":300}"#;
+        bind(&history(&shared, means, rows)?)?;
+    }
+
+    // A test or release can belong to either singleton. Do not assign
+    // both to the first group that passes the individual checks.
+    let either = stages.replace(".tool == \"build\",", "");
+    let rows = br#"{"tool":"build","stage":"test","units":50}
+{"tool":"lint","stage":"release","units":50}"#;
+    let old = history(&either, means, rows)?;
+    Template::compile(&format!("{means}\njsonl.above(.mean,same_metric($old))"))?
+        .bind(&[&format!("old={old}")])?;
+
+    // A hidden stage and a non-hit can both be absent from the count.
+    for (rules, aggregate) in [
+        (format!("{stages}\njsonl.equals(.stage,\"test\")"), means),
+        (
+            stages.to_string(),
+            "jsonl.group_by(.tool,.units,.sum,all,count_if(.stage == \"test\"))",
+        ),
+    ] {
+        let old = history(&rules, aggregate, data)?;
+        Template::compile(&format!("{aggregate}\njsonl.above(.sum,per_group($old))"))?
+            .bind(&[&format!("old={old}")])?;
+    }
+
+    // Three distinct build numbers cannot fit in two rows. Keep them
+    // exact even though the first two round to the same binary64 value.
+    let builds = r#"jsonl.require_row(.target == "js",.build == 9007199254740992)
+jsonl.require_row(.target == "js",.build == 9007199254740993)
+jsonl.require_row(.target == "js",.build == 9007199254740994)"#;
+    let rows = br#"{"target":"js","build":9007199254740992}
+{"target":"js","build":9007199254740993}
+{"target":"js","build":9007199254740994}
+{"target":"css","build":1}
+{"target":"css","build":2}"#;
+    let counts = "jsonl.count_by(.target,all)";
+    let mut prior = history(builds, counts, rows)?;
+    let query = Template::compile(&format!("{counts}\njsonl.above(.count,same_metric($old))"))?;
+    query.bind(&[&format!("old={prior}")])?;
+    prior["top"][0]["key"] = json!("css");
+    prior["top"][1]["key"] = json!("js");
+    let err = query
+        .bind(&[&format!("old={prior}")])
+        .err()
+        .expect("three required builds");
+    assert!(format!("{err:#}").contains("distinct .build"));
+
     // Reserve one known contribution, allowing the other to cancel it.
     let source = r#"jsonl.require_row(.fee == 1)
 jsonl.require_range(.fee,-1,1)

@@ -3081,6 +3081,31 @@ return report(run, review, reply)"""
         self.assertEqual([r["key"] for r in job["summary"]["top"]], ["build"])
         self.assertTrue(m.tool("resolve", id="cost", request=job["request"], answer="review build")["committed"])
 
+        # The totals and ranking still agree, but a build in two stages
+        # cannot have a count of one. Otherwise 75 no longer exceeds 50.
+        stage_means = "jsonl.group_by(.tool,.units,.mean,all)"
+        history = baseline('jsonl.require_row(.tool == "build",.stage == "test")\n'
+                           'jsonl.require_row(.tool == "build",.stage == "release")\n' + stage_means,
+                           b'{"tool":"build","stage":"test","units":50}\n'
+                           b'{"tool":"build","stage":"release","units":50}\n'
+                           b'{"tool":"lint","stage":"other","units":300}')
+        lint, build = history["top"]
+        self.assertEqual((lint["key"], build["key"]), ("lint", "build"))
+        wrong = dict(history, top=[dict(lint, count=2), dict(build, count=1)])
+        rule = stage_means + "\njsonl.above(.mean,same_metric($prior))\nawait llm.analyze()"
+        pin = self.cli("check", "-e", rule, "--pin", "--arg", arg(history))
+        why = "reference require_row 2 needs 2 rows for distinct .stage"
+        self.assertIn(why, self.cli("check", "-e", rule, "--arg", arg(wrong), code=1)["error"])
+        with self.assertRaisesRegex(ValueError, why):
+            m.tool("check", script=rule, args=[arg(wrong)], pin=True)
+        self.assertEqual(m.tool("check", script=rule, args=[arg(history)], pin=True), pin)
+        (self.inputs / "stages.jsonl").write_bytes(
+            b'{"tool":"build","units":75}\n{"tool":"lint","units":10}')
+        job = m.tool("submit", id="stages", input="stages.jsonl", program_sha256=pin["program_sha256"])
+        self.assertEqual(job["state"], "waiting")
+        self.assertEqual([r["key"] for r in job["summary"]["top"]], ["build"])
+        self.assertTrue(m.tool("resolve", id="stages", request=job["request"], answer="review build")["committed"])
+
         # The prior ceiling rules out any late calls, even though duration
         # is neither the key nor a subtotal. A false hit would hide today's
         # only late call and let the job complete without review.

@@ -561,12 +561,66 @@ struct RowTerms {
 // the possible contribution of one row vary between groups.
 #[derive(Default)]
 struct RowChecks {
-    text: Vec<(usize, String)>,
+    text: Vec<Condition<String>>,
     fields: Vec<Condition<IntegerBounds>>,
     initial: Vec<(IntegerBounds, Option<usize>)>,
     edges: Vec<(usize, ColumnOp, usize)>,
     amount: Option<usize>,
     fixed_hit: Option<bool>,
+}
+
+struct RequiredRow {
+    index: usize,
+    checks: RowChecks,
+    // Position and population of the only possible group seen so far.
+    only: Option<(usize, NonZeroU32)>,
+}
+
+// One record can satisfy any number of declarations. Different exact
+// values of the same field, however, need separate records. Charge them
+// to a group only after ruling out every other group.
+#[cold]
+fn check_required(rows: &[RequiredRow]) -> Result<()> {
+    #[derive(PartialEq)]
+    enum Exact<'a> {
+        Text(&'a str),
+        Int(i64),
+    }
+    let mut seen = Vec::new();
+    for row in rows {
+        let index = row.index;
+        let Some((group, size)) = row.only else {
+            bail!("reference require_row {index} cannot match any reported group");
+        };
+        let checks = &row.checks;
+        let mut note = |field, value| -> Result<()> {
+            let mut needed = 1;
+            for &(other, name, ref seen_value) in &seen {
+                if group == other && field == name {
+                    if &value == seen_value {
+                        return Ok(());
+                    }
+                    needed += 1;
+                }
+            }
+            ensure!(
+                needed <= size.get(),
+                "reference require_row {index} needs {needed} rows for distinct .{field} values in one group, found {size}"
+            );
+            seen.push((group, field, value));
+            Ok(())
+        };
+        for c in &checks.text {
+            note(c.field.as_str(), Exact::Text(&c.value))?;
+        }
+        // A later group may have overwritten the scratch bounds.
+        for (c, (b, _)) in checks.fields.iter().zip(&checks.initial) {
+            if b.min == b.max {
+                note(c.field.as_str(), Exact::Int(b.min))?;
+            }
+        }
+    }
+    Ok(())
 }
 
 const BAD_KEY: &str = "reference key contradicts a row filter or input range";
@@ -659,11 +713,15 @@ impl RowChecks {
 
     fn group_bounds(
         &mut self,
+        group: &GroupColumns,
         key: &ReferenceKey<'_>,
         mut amount: IntegerBounds,
     ) -> Result<Option<IntegerBounds>> {
-        for (i, text) in &self.text {
-            if key.text(*i)? != text {
+        for c in &self.text {
+            let Some(i) = group.position(&c.field) else {
+                continue;
+            };
+            if key.text(i)? != c.value {
                 return Ok(None);
             }
         }
@@ -888,14 +946,10 @@ impl Report<'_> {
             }
         }
         let test = self.indicator.as_ref().or(self.count_if.as_ref());
-        for c in terms.row.equals {
-            if let Some(CountIf::Equals(t)) = test {
-                if t.field == c.field {
-                    checks.fixed_hit = Some(t.value == c.value);
-                }
-            }
-            if let Some(i) = group.position(&c.field) {
-                checks.text.push((i, c.value));
+        checks.text = terms.row.equals;
+        if let Some(CountIf::Equals(t)) = test {
+            if let Some(v) = coverage::value(&checks.text, &t.field) {
+                checks.fixed_hit = Some(t.value == *v);
             }
         }
         for (i, c) in checks.fields.iter().enumerate() {
@@ -923,22 +977,27 @@ impl Report<'_> {
 
     // A discarded row may satisfy a declaration unless the declaration
     // itself implies every historical filter. Check each one independently.
-    fn required(&self, group: &GroupColumns, terms: &RowTerms) -> Result<Vec<(usize, RowChecks)>> {
+    fn required(&self, group: &GroupColumns, terms: &RowTerms) -> Result<Vec<RequiredRow>> {
         let mut pending = Vec::new();
-        if let Some(rows) = &self.require_rows {
-            ensure!(
-                self.rows != 0 && !rows.is_empty(),
-                "reference require_rows needs input rows and conditions"
-            );
-            for (i, raw) in rows.iter().enumerate() {
-                let Named(row) = serde_json::from_str::<Named<Predicates>>(raw.get())?;
-                ensure!(!row.is_empty(), "empty reference require_row {}", i + 1);
-                let mut required = self.row_checks(group, &row, None, None)?;
-                required.limits = terms.limits.clone();
-                required.links = terms.links.clone();
-                if let Some(checks) = self.compile_checks(group, required, Some(&terms.row)) {
-                    pending.push((i + 1, checks));
-                }
+        let Some(rows) = &self.require_rows else {
+            return Ok(pending);
+        };
+        ensure!(
+            self.rows != 0 && !rows.is_empty(),
+            "reference require_rows needs input rows and conditions"
+        );
+        for (i, raw) in rows.iter().enumerate() {
+            let Named(row) = serde_json::from_str::<Named<Predicates>>(raw.get())?;
+            ensure!(!row.is_empty(), "empty reference require_row {}", i + 1);
+            let mut required = self.row_checks(group, &row, None, None)?;
+            required.limits = terms.limits.clone();
+            required.links = terms.links.clone();
+            if let Some(checks) = self.compile_checks(group, required, Some(&terms.row)) {
+                pending.push(RequiredRow {
+                    index: i + 1,
+                    checks,
+                    only: None,
+                });
             }
         }
         Ok(pending)
@@ -968,6 +1027,7 @@ impl Report<'_> {
         let original = cols.original_metric();
         let group = original.map_or(cols.aggregate.fields().0, |m| &m.group_by);
         let mut pending = self.required(group, &terms)?;
+        let required = pending.len() as u32;
         let complete = std::mem::take(&mut terms.complete);
         let mut checks = self
             .compile_checks(group, terms, None)
@@ -1107,7 +1167,7 @@ impl Report<'_> {
                 let n = key.integer(i)?;
                 known = IntegerBounds { min: n, max: n };
             }
-            let bounds = checks.group_bounds(&key, known)?.context(BAD_KEY)?;
+            let bounds = checks.group_bounds(group, &key, known)?.context(BAD_KEY)?;
             let restricted = bounds.min != i64::MIN || bounds.max != i64::MAX;
             let hit = match test {
                 Some(t) => {
@@ -1136,7 +1196,8 @@ impl Report<'_> {
                 );
             }
             // If every row hits, the conditional count is the exact group size.
-            if let Some(n) = count.filter(|_| !conditional || hit == Some(true)) {
+            let population = count.filter(|_| !conditional || hit == Some(true));
+            if let Some(n) = population {
                 ensure!(n > 0, "an ordinary group count must be positive");
                 minimum_rows += i128::from(n);
                 maximum_rows += i128::from(n);
@@ -1167,26 +1228,36 @@ impl Report<'_> {
                 maximum_rows += max;
             }
             if !pending.is_empty() {
-                let size = count
-                    .filter(|_| !conditional || hit == Some(true))
-                    .or(group_size);
+                let size = population.or(group_size);
                 let amount = possible_amount(bounds, size, sum.filter(|_| !indicator), max);
                 let hits = if indicator {
                     sum.map(|s| s as u32)
                 } else {
                     count
                 };
-                pending.retain_mut(|(_, row)| {
-                    let Ok(Some(limits)) = row.group_bounds(&key, amount) else {
+                pending.retain_mut(|row| {
+                    let Ok(Some(limits)) = row.checks.group_bounds(group, &key, amount) else {
                         return true;
                     };
-                    let Some(test) = test else { return false };
-                    match test.outcome(group, &key, row, self.value.as_deref(), limits) {
-                        Ok(Some(true)) => hits == Some(0),
-                        Ok(Some(false)) => size.is_some() && hits == size,
-                        Ok(None) => false,
-                        Err(_) => true,
+                    if let Some(test) = test {
+                        match test.outcome(group, &key, &row.checks, self.value.as_deref(), limits)
+                        {
+                            Ok(Some(true)) if hits == Some(0) => return true,
+                            Ok(Some(false)) if size.is_some() && hits == size => return true,
+                            Err(_) => return true,
+                            _ => {}
+                        }
                     }
+                    // A second possible group, unknown population or ample
+                    // room means this declaration cannot force an overflow.
+                    if row.only.is_some() {
+                        return false;
+                    }
+                    let Some(n) = size.filter(|&n| n < required) else {
+                        return false;
+                    };
+                    row.only = Some((values.len(), n.try_into().expect("positive group size")));
+                    true
                 });
             }
             // A historical observation can be at the domain maximum.
@@ -1225,8 +1296,8 @@ impl Report<'_> {
         } else if has_sum {
             ensure!((minimum_rows..=maximum_rows).contains(&matched), BAD_SUM);
         }
-        if let Some((index, _)) = pending.first() {
-            bail!("reference require_row {index} cannot match any reported group");
+        if !pending.is_empty() {
+            check_required(&pending)?;
         }
         // A visible identity permits only one matching row per group,
         // even when another key column splits equal identities across groups.
