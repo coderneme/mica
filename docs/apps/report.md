@@ -16,6 +16,21 @@ The application work started at `f57a14c` and was integrated with `34c08ad`. Its
 
 The integrated CLI replayed both policies on one build. Each implementation passed 14 baseline and 23 final cases. Replay checks the source manifest, application files, test names, case IDs, failure codes and binary stability within the run. Different machines can produce different binary digests. Historical timings below describe the development branch.
 
+## 分散耗时最长的升级检查 / Distribute long upgrade checks
+
+在 `ce220d4` 的 100 项应用验收中，串行测得最慢的三项都分到了第一个进程。用 Mica 排名，按同一批耗时复算，把这三项分别排到三个进程的开头。其余项目仍按发现顺序轮流分配。三项的选择是静态的，项目变化后要重新测量。串行入口和每个用例内的操作顺序保持原样。
+
+At `ce220d4` all three longest checks in a serial run landed on the first worker. Mica ranked the 100 durations. The parallel runner now starts each worker with one of these upgrade cases and distributes the rest in discovery order. The selection is fixed and may need revisiting as tests change. Serial execution and the steps inside each case are unchanged.
+
+| 配对 / Pair | 原整轮 / Before | 新整轮 / After | 原并行段 / Before parallel | 新并行段 / After parallel | CPU 增量 / Added CPU | 单进程峰值增量 / Peak per process |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 先原后新 / Old first | 26.64 s | 23.14 s | 19.50 s | 16.10 s | +0.64 s | +304 KiB |
+| 先新后原 / New first | 25.90 s | 23.24 s | 18.76 s | 16.04 s | +0.74 s | +48 KiB |
+
+同一程序和已构建目录，整轮计时涵盖日常检查、并行应用验收和双实现策略回放。并行段包含在整轮内。两轮组间用时差从 5.55 和 5.57 秒降至 0.73 和 0.63 秒。在临时副本中加入错误额度断言，整组仍失败且 100 项都有记录。只有两对，不能外推其他环境或 Agent 成本。
+
+The same executable and warm build directory were used throughout. Each round timed daily checks, parallel application checks and policy replay for both implementations. The parallel segment is included in the round. The gap between fastest and slowest workers fell from 5.55 and 5.57 seconds to 0.73 and 0.63. A false quota assertion in a temporary copy failed the run with all 100 cases accounted for. Two pairs do not establish performance elsewhere or predict agent cost.
+
 ## 给旧状态换结构 / Convert a stored layout
 
 两份旧状态在直接升级时均因 `E_INPUT` 被拒绝。普通预约没有日历编号，已使用额度则是整数。增加可选的独立 Mica 转换后，[预约示例](README.zh-CN.md#给已有预约编号)按原顺序编号，可在新请求提交前恢复原列表。五组可控顺序的 22 项核对包括转换后、提交前的另一笔预约、只增加查询回执和另一份核准先行提交。三次过期提交均未覆盖先提交的决定。

@@ -2706,6 +2706,14 @@ def parallel():
     names = [test.id().removeprefix("__main__.") for group in suite for test in group]
     if not names or len(names) != len(set(names)):
         raise SystemExit("expected a nonempty list of distinct application tests")
+    # The three longest upgrade checks landed on the same worker. Start one
+    # per worker, then distribute all other cases in discovery order.
+    long_cases = {
+        Upgrades.test_approval_binds_store_and_actual_rule_module.__qualname__,
+        Upgrades.test_policy_guard_outlives_other_rooms_but_follows_the_original_receipt.__qualname__,
+        Upgrades.test_state_change_requires_independent_bytes_in_both_directions.__qualname__,
+    }
+    names.sort(key=lambda name: name not in long_cases)
     with ExitStack() as stack:
         children = []
         for i in range(min(3, len(names))):
