@@ -4710,6 +4710,57 @@ jsonl.require_row(.target == "js",.build == 9007199254740994)"#;
         .expect("three required builds");
     assert!(format!("{err:#}").contains("distinct .build"));
 
+    // Each amount fits on its own. Together they use two of three
+    // records, leaving the bounded third amount to supply the rest.
+    let amounts = r#"jsonl.require_range(.units,0,100)
+jsonl.require_row(.tool == "build",.units == 60)
+jsonl.require_row(.tool == "build",.units == 80)
+jsonl.require_row(.stage == "test",.units == 60)"#;
+    let records = br#"{"tool":"build","stage":"test","units":60}
+{"tool":"build","stage":"release","units":80}
+{"tool":"build","stage":"release","units":20}"#;
+    let mut report = history(amounts, means, records)?;
+    let compare = Template::compile(&format!("{means}\njsonl.above(.mean,same_metric($old))"))?;
+    let check = |r: &Value| compare.bind(&[&format!("old={r}")]);
+    for sum in [139, 140, 160, 240, 241] {
+        report["top"][0]["sum"] = json!(sum);
+        if (140..=240).contains(&sum) {
+            check(&report)?;
+        } else {
+            let err = check(&report).err().expect("impossible remaining amount");
+            assert!(format!("{err:#}").contains("required .units values in group sum"));
+        }
+    }
+
+    // A required value can belong to a different group or to a hidden
+    // record. Neither one has to contribute to the first group's sum.
+    let either = amounts.replace(".tool == \"build\",", "");
+    let split = br#"{"tool":"build","stage":"test","units":60}
+{"tool":"build","stage":"test","units":60}
+{"tool":"lint","stage":"release","units":80}
+{"tool":"lint","stage":"release","units":80}"#;
+    check(&history(&either, means, split)?)?;
+    let filter = "jsonl.equals(.stage,\"test\")";
+    let filtered = history(&format!("{amounts}\n{filter}"), means, records)?;
+    Template::compile(&format!(
+        "{filter}\n{means}\njsonl.above(.mean,same_metric($old))"
+    ))?
+    .bind(&[&format!("old={filtered}")])?;
+
+    // The required subtotal exceeds i64. A negative third observation
+    // brings it back into range, right at the lowest possible total.
+    let large = r#"jsonl.require_row(.units == 9223372036854775807)
+jsonl.require_row(.units == 9223372036854775806)"#;
+    let rows = br#"{"tool":"a","units":9223372036854775807}
+{"tool":"a","units":9223372036854775806}
+{"tool":"a","units":-9223372036854775808}"#;
+    let mut prior = history(large, means, rows)?;
+    assert_eq!(prior["top"][0]["sum"], "9223372036854775805");
+    check(&prior)?;
+    prior["top"][0]["sum"] = json!("9223372036854775804");
+    let err = check(&prior).err().expect("third amount below i64::MIN");
+    assert!(format!("{err:#}").contains("required .units values in group sum"));
+
     // Reserve one known contribution, allowing the other to cancel it.
     let source = r#"jsonl.require_row(.fee == 1)
 jsonl.require_range(.fee,-1,1)

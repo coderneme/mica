@@ -574,6 +574,13 @@ struct RequiredRow {
     checks: RowChecks,
     // Position and population of the only possible group seen so far.
     only: Option<(usize, NonZeroU32)>,
+    contribution: Option<Contribution>,
+}
+
+struct Contribution {
+    amount: i64,
+    total: i64,
+    bounds: IntegerBounds,
 }
 
 // One record can satisfy any number of declarations. Different exact
@@ -593,30 +600,53 @@ fn check_required(rows: &[RequiredRow]) -> Result<()> {
             bail!("reference require_row {index} cannot match any reported group");
         };
         let checks = &row.checks;
-        let mut note = |field, value| -> Result<()> {
+        let mut note = |field, value, part: Option<&Contribution>| -> Result<()> {
             let mut needed = 1;
+            let mut previous = 0i128;
             for &(other, name, ref seen_value) in &seen {
                 if group == other && field == name {
                     if &value == seen_value {
                         return Ok(());
                     }
                     needed += 1;
+                    if let Exact::Int(n) = seen_value {
+                        previous += i128::from(*n);
+                    }
                 }
             }
             ensure!(
                 needed <= size.get(),
                 "reference require_row {index} needs {needed} rows for distinct .{field} values in one group, found {size}"
             );
+            if let Some(part) = part {
+                // Reserve each distinct amount once. Any remaining rows,
+                // including repeats, still have to supply the difference.
+                let left = i128::from(size.get() - needed);
+                let rest = i128::from(part.total) - previous - i128::from(part.amount);
+                let possible =
+                    left * i128::from(part.bounds.min)..=left * i128::from(part.bounds.max);
+                ensure!(
+                    possible.contains(&rest),
+                    "reference require_row {index} cannot fit all required .{field} values in group sum {}",
+                    part.total
+                );
+            }
             seen.push((group, field, value));
             Ok(())
         };
         for c in &checks.text {
-            note(c.field.as_str(), Exact::Text(&c.value))?;
+            note(c.field.as_str(), Exact::Text(&c.value), None)?;
         }
         // A later group may have overwritten the scratch bounds.
-        for (c, (b, _)) in checks.fields.iter().zip(&checks.initial) {
-            if b.min == b.max {
-                note(c.field.as_str(), Exact::Int(b.min))?;
+        for (i, (c, (b, _))) in checks.fields.iter().zip(&checks.initial).enumerate() {
+            if let Some(part) = row
+                .contribution
+                .as_ref()
+                .filter(|_| checks.amount == Some(i))
+            {
+                note(c.field.as_str(), Exact::Int(part.amount), Some(part))?;
+            } else if b.min == b.max {
+                note(c.field.as_str(), Exact::Int(b.min), None)?;
             }
         }
     }
@@ -997,6 +1027,7 @@ impl Report<'_> {
                     index: i + 1,
                     checks,
                     only: None,
+                    contribution: None,
                 });
             }
         }
@@ -1248,14 +1279,26 @@ impl Report<'_> {
                             _ => {}
                         }
                     }
-                    // A second possible group, unknown population or ample
-                    // room means this declaration cannot force an overflow.
+                    // Only a single possible group with a known population
+                    // can force several contributions to fit together.
                     if row.only.is_some() {
                         return false;
                     }
-                    let Some(n) = size.filter(|&n| n < required) else {
+                    let Some(n) = size else {
                         return false;
                     };
+                    // Save a forced amount before the next key overwrites
+                    // the scratch bounds. An indicator sum counts hits.
+                    if required > 1 && limits.min == limits.max && row.checks.amount.is_some() {
+                        row.contribution = sum.filter(|_| !indicator).map(|total| Contribution {
+                            amount: limits.min,
+                            total,
+                            bounds,
+                        });
+                    }
+                    if n >= required && row.contribution.is_none() {
+                        return false;
+                    }
                     row.only = Some((values.len(), n.try_into().expect("positive group size")));
                     true
                 });

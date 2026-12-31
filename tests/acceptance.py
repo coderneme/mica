@@ -3106,6 +3106,27 @@ return report(run, review, reply)"""
         self.assertEqual([r["key"] for r in job["summary"]["top"]], ["build"])
         self.assertTrue(m.tool("resolve", id="stages", request=job["request"], answer="review build")["committed"])
 
+        # Both groups still have two rows. Swapping the totals would
+        # raise the build baseline from 70 to 80 and hide today's 75.
+        amounts = baseline('jsonl.require_range(.units,0,100)\n'
+                           'jsonl.require_row(.tool == "build",.units == 60)\n'
+                           'jsonl.require_row(.tool == "build",.units == 80)\n' + stage_means,
+                           b'{"tool":"build","units":60}\n{"tool":"build","units":80}\n'
+                           b'{"tool":"lint","units":70}\n{"tool":"lint","units":90}')
+        higher, lower = amounts["top"]
+        self.assertEqual((higher["sum"], lower["sum"]), (160, 140))
+        swapped = dict(amounts, top=[dict(higher, key="build"), dict(lower, key="lint")])
+        why = "reference require_row 2 cannot fit all required .units values in group sum 160"
+        self.assertIn(why, self.cli("check", "-e", rule, "--arg", arg(swapped), code=1)["error"])
+        with self.assertRaisesRegex(ValueError, why):
+            m.tool("check", script=rule, args=[arg(swapped)], pin=True)
+        pin = self.cli("check", "-e", rule, "--pin", "--arg", arg(amounts))
+        self.assertEqual(m.tool("check", script=rule, pin=True, args=[arg(amounts)]), pin)
+        job = m.tool("submit", id="amounts", input="stages.jsonl", program_sha256=pin["program_sha256"])
+        self.assertEqual(job["state"], "waiting")
+        self.assertEqual([r["key"] for r in job["summary"]["top"]], ["build"])
+        self.assertTrue(m.tool("resolve", id="amounts", request=job["request"], answer="review build")["committed"])
+
         # The prior ceiling rules out any late calls, even though duration
         # is neither the key nor a subtotal. A false hit would hide today's
         # only late call and let the job complete without review.
