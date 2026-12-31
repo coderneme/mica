@@ -2,6 +2,24 @@ use super::*;
 use std::collections::BTreeSet;
 
 impl Project {
+    // Describe one level of a checked type. Keep nested types by name and
+    // leave default values and transaction conventions out of the report.
+    pub fn entry_type(&self, ty: &str) -> Value {
+        let Some(record) = self.defs.get(ty) else {
+            return json!({"type": ty});
+        };
+        let mut info = json!({"type": ty, "required": {}, "defaulted": {}});
+        for field in &record.fields {
+            let group = if field.default.is_some() {
+                "defaulted"
+            } else {
+                "required"
+            };
+            info[group][&field.name] = json!(field.ty);
+        }
+        info
+    }
+
     pub fn inspect(&self, name: &str, expand: bool, uncertain: bool) -> Result<Value> {
         let symbol = self.defs.get(name).ok_or_else(|| {
             Pos::start("main.mica").error("E_NAME", format!("unknown symbol {name}"))

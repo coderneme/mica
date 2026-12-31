@@ -101,10 +101,12 @@ def application(paths, *, context=False):
         yield entry, identity
 
 
-def invoke(entry, mode, data=b"", reuse_field=None, *, suite=None):
+def invoke(entry, mode, data=b"", reuse_field=None, *, suite=None, expand=False):
     import subprocess
 
     options = [] if reuse_field is None else ["--reuse-field", reuse_field]
+    if expand:
+        options.append("--expand")
     if suite is not None:
         options.extend(["--suite", suite])
     grant = [] if mode == "test" else ["--allow", "stdin"]
@@ -139,15 +141,47 @@ def json_input(value, name, limit):
     return raw
 
 
+def reply_fields(context):
+    if context:
+        return {"state": "list", "result": "list", "review": "text"}
+    return {"state": "list", "result": None}
+
+
+def check_entry(entry, context):
+    """Check only the fields fixed by the host. The application owns their contents."""
+    report = invoke(entry, "check", reuse_field="state", expand=True)
+    request = {"state": "list", "config": None, "request": None}
+    if context:
+        request.update(contract="text", reviewing="bool")
+    mode = "with --context" if context else "without --context"
+    for side, expected in (("input", request), ("output", reply_fields(context))):
+        record = report[side]
+        fields = record["required"] | record["defaulted"]
+        name = record["type"]
+        for key, kind in expected.items():
+            if key not in fields:
+                raise ValueError(f"{side} {name} needs {key} {mode}")
+            actual = fields[key]
+            if actual.startswith("["):
+                actual = "list"
+            if kind and actual != kind:
+                raise ValueError(f"{side} {name}.{key} must be {kind} {mode}")
+        # Omitted inputs can take defaults. Outputs always include every field.
+        extra = (record["required"] if side == "input" else fields).keys() - expected.keys()
+        if extra:
+            raise ValueError(f"unexpected {side} {name}.{min(extra)} {mode}")
+
+
 def initialize(path, app, config, *, check=None):
     entry, identity = app
     config = json_input(config, "configuration", 65536)
     if check is not None:
         check = json_input(check, "check", INPUT_LIMIT)
-    invoke(entry, "check", b"", "state")
+    context = uses_context(identity)
+    check_entry(entry, context)
     if check is not None:
         # Use the upgrade review protocol before issuing a contract or reserving a file.
-        contract = "" if uses_context(identity) else None
+        contract = "" if context else None
         if evaluate(entry, b"[]", config, check, contract, True) != (b"[]", "compatible"):
             raise ValueError("initial review must return compatible and preserve the empty state")
     # Reserve a fresh path. Missing stores are never initialized on submit.
@@ -160,7 +194,7 @@ def initialize(path, app, config, *, check=None):
         db.execute("CREATE TABLE receipts (id TEXT PRIMARY KEY NOT NULL, "
                    "request BLOB NOT NULL, response BLOB NOT NULL)")
         db.execute("INSERT INTO snapshot VALUES(1,?,?,0,?)", (identity, config, b"[]"))
-        if uses_context(identity):
+        if context:
             identify_store(db)
 
 
@@ -275,8 +309,8 @@ def evaluate(entry, state, config, raw, contract=None, reviewing=False):
     if len(data) > INPUT_LIMIT:
         raise ValueError("combined input exceeds app budget")
     value = invoke(entry, "run", data, "state")
-    fields = {"state", "result"} if contract is None else {"state", "result", "review"}
-    if not isinstance(value, dict) or set(value) != fields or not isinstance(value["state"], list):
+    fields = reply_fields(contract is not None)
+    if not isinstance(value, dict) or value.keys() != fields.keys() or not isinstance(value["state"], list):
         raise ValueError("expected a state list and a result")
     result = value["result"]
     if contract is None:

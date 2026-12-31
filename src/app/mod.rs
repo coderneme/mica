@@ -79,7 +79,7 @@ pub(crate) struct Args {
     /// Check that this output field can be read as the same field of the next input.
     #[arg(long, value_name = "FIELD")]
     reuse_field: Option<String>,
-    /// Include the selected symbol body in context.
+    /// Include entry types in check or the selected symbol body in context.
     #[arg(long)]
     expand: bool,
     #[arg(long, default_value_t = 65536)]
@@ -143,8 +143,11 @@ impl Args {
             return Err(start.error("E_NAME", "--reuse-field requires check, run or profile"));
         }
         let inspect = matches!(self.action, Mode::Impact | Mode::Context);
-        if inspect != self.symbol.is_some() || (self.expand && !inspect) {
+        if inspect != self.symbol.is_some() {
             return Err(start.error("E_NAME", "specify a symbol only for context or impact"));
+        }
+        if self.expand && !inspect && self.action != Mode::Check {
+            return Err(start.error("E_NAME", "--expand requires check, context or impact"));
         }
         // An explicit list replaces sibling lookup. A transitive import must
         // never silently pick up another copy from either source directory.
@@ -366,13 +369,19 @@ impl Args {
         }
         let reuse = self.reuse_check(&project, integers)?;
         if self.action == Mode::Check {
-            return Ok(json!({
+            let main = &project.defs["main"];
+            let mut report = json!({
                 "checked": true,
                 "source_bytes": project.bytes,
-                "entry": project.defs["main"].signature,
+                "entry": main.signature,
                 "needs": project.needs.keys().collect::<Vec<_>>(),
                 "modules": project.imports.keys().collect::<Vec<_>>(),
-            }));
+            });
+            if self.expand {
+                report["input"] = project.entry_type(&main.fields[0].ty);
+                report["output"] = project.entry_type(&main.result);
+            }
+            return Ok(report);
         }
         self.execute(&project, reuse, integers).map_err(|mut e| {
             e.phase = "runtime";

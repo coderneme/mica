@@ -56,7 +56,13 @@ class Applications(unittest.TestCase):
 
     def test_check_does_not_execute(self):
         self.entry.write_text('needs stdin;\nfn main(n: int) -> int { fail "expected"; }')
-        self.assertTrue(self.ok("check", data=b"not JSON")["checked"])
+        plain = self.ok("check", data=b"not JSON")
+        self.assertTrue(plain["checked"])
+        self.assertNotIn("input", plain)
+        self.assertEqual(self.ok("check", "--expand", data=b"not JSON"),
+                         dict(plain, input={"type": "int"}, output={"type": "int"}))
+        self.refused("E_CAP", "static", "check", "--expand", grant=False)
+        self.refused("E_NAME", "static", "run", "--expand")
         self.refused("E_REJECT", "runtime", "run")
         for expr, code in [('n + "1"', "E_TYPE"), ("absent(n)", "E_NAME")]:
             self.entry.write_text(SMALL.replace("twice(n)", expr))
@@ -592,6 +598,11 @@ fn main(p: Page) -> Page { return p; }
         self.refused("E_TYPE", "static", "check", "--reuse-field", "missing")
         self.refused("E_CAP", "static", "run", *opts, grant=False)
         self.refused("E_NAME", "static", "test", *opts)
+        page = {"type": "Page", "required": {"cursor": "int"}, "defaulted": {}}
+        info = self.ok("check", "--expand", *opts)
+        self.assertEqual((info["input"], info["output"]), (page, page))
+        self.refused("E_LIMIT", "runtime", "check", "--expand", *opts,
+                     "--output-bytes", str(len(self.invoke("check", *opts).stdout)))
         raw = b'{"cursor":9007199254740993}'
         self.assertEqual(self.ok("run", *opts, data=raw), {"cursor": 2**53 + 1})
         self.assertEqual(self.ok("run", "--quote-wide-ints", data=raw), {"cursor": "9007199254740993"})
@@ -750,10 +761,10 @@ class DeploymentChecks(StoreCase):
         check = bytearray(b'{"action":{"op":"verify","id":"all"}}')
         original = host.invoke
 
-        def reuse(*args):
+        def reuse(*args, **options):
             config[:] = b'{"gap":-1}'
             check[:] = b'{}'
-            return original(*args)
+            return original(*args, **options)
 
         with host.application(paths, context=True) as app, patch.object(host, "invoke", reuse):
             host.initialize(self.store, app, config, check=check)
@@ -775,6 +786,20 @@ fn main(input: Request) -> Answer {
             with self.assertRaisesRegex(ValueError, "empty state"):
                 host.initialize(target, app, b"7", check=b"true")
         self.assertFalse(target.exists())
+
+        # No probe is needed to reject a shape the host can never exchange.
+        source = main.read_text()
+        for old, new, field in [
+            ("request: bool", "action: bool", "request"),
+            ("request: bool", "request: bool, user: text", "user"),
+            ("state: [int], config", "state: int, config", "state"),
+            ("result: text", 'result: text, tag: text = ""', "tag"),
+        ]:
+            main.write_text(source.replace(old, new))
+            with host.application([main]) as app:
+                with self.assertRaisesRegex(ValueError, field + ".*without --context"):
+                    host.initialize(target, app, b"7")
+            self.assertFalse(target.exists())
 
     def test_reviewed_initialization(self):
         rule = self.folder / "rules.mica"
@@ -849,6 +874,15 @@ fn main(input: Request) -> Answer {
         context = json.loads(self.command("check", "--context", *self.sources))
         self.assertTrue(context["context"])
         self.command("run", *self.sources, "--deployment", context["deployment"], error="E_TRANSACTION")
+        self.assertIn("--context", self.call("init", "--context", "--deployment",
+                                             context["deployment"], error=True))
+        self.assertFalse(self.store.exists())
+
+        folder = ROOT / "examples/transactions/tickets"
+        self.sources = [folder / "checked/main.mica", folder / "calendar.mica", self.sources[1]]
+        self.assertIn("--context", self.call("init", error=True))
+        self.assertFalse(self.store.exists())
+        context = json.loads(self.command("check", "--context", *self.sources))
         self.call("init", "--context", "--deployment", context["deployment"])
         self.assertEqual(self.saved(), (0, [], []))
 
@@ -987,8 +1021,8 @@ class Transactions(StoreCase):
         initial = bytearray(b'{"gap":15}')
         original = host.invoke
 
-        def reuse(*args):
-            value = original(*args)
+        def reuse(*args, **options):
+            value = original(*args, **options)
             initial[:] = b'{"gap":0}'
             return value
 
@@ -1115,7 +1149,7 @@ fn main(input: Input) -> Commit {
         entry.write_text("""needs stdin;
 record Order { id: int, units: int = 1 }
 record Saved { id: int }
-record Input { state: [Order], config: int, request: int }
+record Input { state: [Order], config: int, request: int, contract: text = "local" }
 record Commit { state: [Saved], result: int }
 fn main(input: Input) -> Commit {
     let units: int = 0;
@@ -1619,6 +1653,21 @@ fn main(x: Input) -> Decision {
 """)
         self.store = self.folder / "text.sqlite"
         self.sources = [entry]
+        source = entry.read_text()
+        for old, new, field in [
+            ("contract: text", "contract: int", "contract"),
+            ("reviewing: bool", "reviewing: text", "reviewing"),
+            ("result: [text]", "result: text", "result"),
+            ('review: text = ""', "review: bool", "review"),
+        ]:
+            # Keep each variant well typed even with a different output record.
+            header = source.split("fn main")[0].replace(old, new)
+            entry.write_text(header + 'fn main(x: Input) -> Decision { fail "never run"; }')
+            problem = self.call("init", "--context", error=True)
+            self.assertIn(field, problem)
+            self.assertIn("with --context", problem)
+            self.assertFalse(self.store.exists())
+        entry.write_text(source)
         self.call("init", "--context")
         reply = self.call("submit", "text", "--context", data=b"1")
         self.assertEqual(json.loads(reply)["result"], "compatible")

@@ -16,6 +16,16 @@ The application work started at `f57a14c` and was integrated with `34c08ad`. Its
 
 The integrated CLI replayed both policies on one build. Each implementation passed 14 baseline and 23 final cases. Replay checks the source manifest, application files, test names, case IDs, failure codes and binary stability within the run. Different machines can produce different binary digests. Historical timings below describe the development branch.
 
+## 建库前核对事务模式 / Check the transaction mode before creation
+
+把预约、带序号预约和额度入口各按两种模式建库，分别提供或省略核验请求。原先六次模式错误中，三次在核验时停止，三次在建库后首次提交时才失败。现在六次都在创建文件前停止。六次正确选择均能提交、重新打开并取回原回执。另用 32 组声明对照旧版实际执行，10 组可用，22 组不匹配。旧库切换时，原预览失效，重新核准、回退后原回执仍一致。
+
+Across three applications, two modes and two review choices, all six mismatches now stop before file creation. Previously three failed during review and three on the first submission. All six matching cases retained the reply after reopening. An additional 32 entry shapes agreed with actual execution on the previous build, including ten compatible shapes. An old preview failed after the build changed. Reapproval and rollback preserved the original receipt.
+
+同一 Python 进程交替测量，从准备源码到首个答复读回或报错，每种条件 12 对。普通建库成功时配对耗时中位数增加 0.211 毫秒，带核验成功时减少 0.143 毫秒。模式错误时分别减少 5.303 和 4.307 毫秒。三份入口的普通静态报告逐字节不变，展开后各增加 187 至 268 字节。这些小样本没有证明正常请求提速。
+
+In one Python process we alternated builds from source selection to reading back the first receipt or receiving an error. With 12 pairs per condition, the median paired change for valid setups was +0.211 ms without a probe and −0.143 ms with one. For mismatches it was −5.303 ms and −4.307 ms respectively. Ordinary check output was byte-identical for the three entries. Expansion added 187–268 bytes. This small comparison shows no consistent speedup for valid setups.
+
 ## 从累计值升级到额度 / Upgrade a running total to a quota
 
 在用量 10、上限 10 时申请 1。最初用 `fail`，不产生回执。释放 1 后，同一请求重试成功。现在[额度应用](README.zh-CN.md#重试时保留额度拒绝)保存拒绝，只有新请求可以使用释放的额度。原累计程序、工具链和宿主未改。两个请求争取最后一个单位，先提交者成功，另一个重算后拒绝。独立整数对照覆盖 75 项，26 次允许、25 次业务拒绝、7 次核验兼容、17 次停止执行。

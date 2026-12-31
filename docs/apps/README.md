@@ -298,7 +298,7 @@ printf '%s' "$b" | python3 "$host" receipt "$store" r2
 
 This returns the original conflict at revision 1. An unknown ID or different bytes leave stdout empty and return an error. The answer describes that past decision only. It gives no evidence of current availability or permission to repeat an external write. New submissions still require the pinned deployment.
 
-- The store pins the CLI digest, module names and contents, and the host supplies fixed configuration at creation. Keep the files and executable immutable. Even a rebuild can change the digest. Use the reviewed switch below for compatible state. Opening a missing store for submission fails. By default, initialization checks the program and JSON syntax. Mica checks typed configuration and business rules when it evaluates a request.
+- The store pins the CLI digest, module names and contents, and the host supplies fixed configuration at creation. Keep the files and executable immutable. Even a rebuild can change the digest. Use the reviewed switch below for compatible state. Opening a missing store for submission fails. Initialization checks the program, transaction fields and JSON syntax. Mica checks typed configuration and business rules when it evaluates a request.
 - One request ID identifies exact input bytes in this store. Changing whitespace counts as different input. IDs use 1–80 ASCII letters, digits, underscores or hyphens. Preserve the bytes and ID after a lost reply. Each successful evaluation stores a receipt, including a business refusal. Invalid requests and evaluation errors commit nothing. A retry returns the original result without evaluating again. Ordinary requests advance the revision only on a change of state.
 - The host passes `{state, config, request}` to the pure program and accepts `{state, result}`. State starts as an empty list. The host evaluates outside the write transaction, then checks the receipt and revision under a SQLite write lock. By default a stale proposal is evaluated again. At most three proposals are tried, with a one-second SQLite lock timeout per wait. State and receipt commit together before stdout. A busy store or repeated changes can require another submission.
 - Use for small synthetic data. The envelope fits the normal app input limit, and the complete app result including state must fit the output limit. The store retains request and response bytes with no automatic expiry. Read integer output with an exact parser. The transaction covers this local database only. It grants no HTTP access, model calls or writes to other systems. External effects require separate authorization and deduplication.
@@ -375,6 +375,18 @@ The local host selects `state` at initialization and on each evaluation, includi
 This checks one field against the current program. Budget the entire next request, review application rules and verify migrations separately. It cannot repair a previously stored bad value.
 
 ## Review the initial configuration
+
+The host checks the selected mode on every `init`, even without a review request. To inspect the quota example without running it, use
+
+```sh
+./target/release/mica app check examples/transactions/total/quota/main.mica --allow stdin --expand
+```
+
+The report adds `input` and `output`, each with its declared `type`. For records, `required` and `defaulted` map top-level field names to types. Nested records stay named. The report omits default values and must fit the output limit.
+
+Here `input.required.contract` is `text` and `output.defaulted.review` is `text`. Use `--context` for this entry. The host then supplies `contract` and `reviewing` alongside `state`, `config` and `request`, and expects a list of results and a review string. Both modes exchange a state list. Extra input fields can take defaults. Every output field reaches the host, even one with a default.
+
+The host's `check` can identify a deployment for stateless use too. A matching digest alone does not establish transaction compatibility. On a mismatch, `init` stops before creating a file. Review the entry and mode together before approving a new digest. Keep the host and CLI together and review any switch of an existing store. Actual values still need checking.
 
 A deployment digest alone cannot tell whether a five-minute interval is valid. If the entry supports upgrade reviews, pass its review request to `init --check`. In a trusted checkout the [checked booking entry](../../examples/transactions/checked/main.mica) can validate the proposed policy before the store exists.
 
