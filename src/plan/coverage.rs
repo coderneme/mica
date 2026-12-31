@@ -99,7 +99,7 @@ impl RowRequirement {
     // Each field is on the left at most once per predicate. Follow
     // that chain to its bound, counting strict integer steps. A cycle
     // of ties has no constant and needs at most one pass per edge.
-    fn implies_value<'a>(&'a self, mut field: &'a str, op: ColumnOp, value: i64) -> bool {
+    fn implied_bounds<'a>(&'a self, mut field: &'a str) -> Option<IntegerBounds> {
         let mut gap = 0;
         let mut equal = true;
         for _ in &self.compare_int {
@@ -114,12 +114,12 @@ impl RowRequirement {
             equal &= step.op == ColumnOp::Equals;
             field = &step.other;
         }
-        // A bound that cannot be represented is never evidence for approval.
-        let Some(low) = self.floor(field).checked_add(gap) else {
-            return false;
-        };
-        op.matches(low, value)
-            && (op != ColumnOp::Equals || low == i64::MAX || (equal && self.ceiling(field) == low))
+        // A lower bound travels through every step. Only a chain of
+        // equalities carries the upper bound back to the original field.
+        Some(IntegerBounds {
+            min: self.floor(field).checked_add(gap)?,
+            max: if equal { self.ceiling(field) } else { i64::MAX },
+        })
     }
 
     fn implies_pair(&self, need: &ColumnTest) -> bool {
@@ -151,36 +151,36 @@ impl RowRequirement {
                 return Some(Uncovered::Filter("equals", &c.field));
             }
         }
+        // Use the same bound for a constant threshold and for either
+        // operand of a column comparison. Never infer a limit from a sample.
+        let bounds = |name: &str| {
+            limits
+                .iter()
+                .find(|b| b.field == name)
+                .map(|b| b.value)
+                .or_else(|| downstream.implied_bounds(name))
+        };
         for (name, op, terms) in [
             ("equals", ColumnOp::Equals, &self.equals_int),
             ("at_least", ColumnOp::AtLeast, &self.at_least),
             ("above", ColumnOp::Above, &self.above),
         ] {
             for c in terms {
-                let implied = match limits.iter().find(|b| b.field == c.field) {
-                    Some(b) => op.matches(b.value.min, c.value) && op.matches(b.value.max, c.value),
-                    None => downstream.implies_value(&c.field, op, c.value),
-                };
-                if !implied {
+                if !bounds(&c.field)
+                    .is_some_and(|b| op.matches(b.min, c.value) && op.matches(b.max, c.value))
+                {
                     return Some(Uncovered::Filter(name, &c.field));
                 }
             }
         }
-        let bounds = |name: &str| {
-            limits.iter().find(|b| b.field == name).map_or_else(
-                || IntegerBounds {
-                    min: downstream.floor(name),
-                    max: downstream.ceiling(name),
-                },
-                |b| b.value,
-            )
-        };
         self.compare_int
             .iter()
             .find(|c| {
                 !downstream.implies_pair(c)
-                    && (limits.is_empty()
-                        || c.op.outcome(bounds(&c.field), bounds(&c.other)) != Some(true))
+                    && bounds(&c.field)
+                        .zip(bounds(&c.other))
+                        .and_then(|(left, right)| c.op.outcome(left, right))
+                        != Some(true)
             })
             .map(Uncovered::Comparison)
     }

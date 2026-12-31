@@ -2230,6 +2230,39 @@ fn column_filter_coverage_and_errors() -> Result<()> {
     }
     assert_eq!(accepted, 8);
 
+    // A fixed budget and a separately bound threshold can prove a
+    // comparison. Include ties and a value beyond both fixed operands.
+    for (op, keep) in ops {
+        let upstream = sender(op)?;
+        for (filter, matches) in ops {
+            let rule = format!(
+                "jsonl.{filter}(.x,.z)\njsonl.equals(.z,$floor:int)\njsonl.equals(.y,1)\n{tail}"
+            );
+            let check = Template::compile_preserving_matches(&rule, &upstream, Numbers)?;
+            for floor in [2, 1, 0] {
+                let safe = (0..=3).all(|x| !matches(x, floor) || keep(x, 1));
+                assert_eq!(
+                    check.bind(&[&format!("floor={floor}")]).is_ok(),
+                    safe,
+                    "{op} {filter} {floor}"
+                );
+            }
+        }
+    }
+    // A lower bound on the right is not a ceiling. Equality transfers both.
+    let cap = "jsonl.above(.x,100)\njsonl.equals(.y,.z)\njsonl.equals(.z,100)";
+    assert!(covers(cap, &gt));
+    assert!(!covers(&cap.replace("equals(.y", "at_least(.y"), &gt));
+    assert!(!covers(&cap.replace("equals(.z", "at_least(.z"), &gt));
+    assert!(covers(
+        &format!("jsonl.require_row(.x > 100,.y == 100)\n{cap}"),
+        &gt
+    ));
+    assert!(!covers(
+        &format!("jsonl.require_row(.x >= 100,.y == 100)\n{cap}"),
+        &gt
+    ));
+
     // A strict step costs a whole integer even when the path never
     // returns to its start. Check against actual triples, including ties.
     for (a, ab) in ops {

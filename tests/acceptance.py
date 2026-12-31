@@ -1819,32 +1819,40 @@ await llm.analyze()"""
             client.tool("check", script=ties, from_select=upstream, pin=True)
         self.assertIn(err, str(failure.exception))
 
-        # Recheck the bound as an integer for each approval. Moving it by
-        # one can drop a supplier, even when a double cannot show the gap.
+        # A one-unit change can admit a tie, even when a double cannot
+        # distinguish the two thresholds. Check both kinds of producer.
         due = 2**53 + 1
-        src = f"""jsonl.at_least(.paid,{due})
-jsonl.select(.vendor:text,.paid:int,.due:int,.floor:int)"""
-        sender.write_text(src)
-        downstream = """jsonl.equals(.paid,.due)
+
+        def check_floor(src, downstream):
+            sender.write_text(src)
+            upstream = dict(script=src, preserve_matches=True)
+            for n in (due, due-1, due+1):
+                arg = f"minimum={n}"
+                cmd = [*cli, downstream, "--arg", arg]
+                req = dict(script=downstream, args=[arg], from_select=upstream, pin=True)
+                if n < due:
+                    err = self.cli(*cmd, "--preserve-matches", code=1)["error"]
+                    self.assertIn("may discard downstream matches", err)
+                    with self.assertRaises(ValueError) as failure:
+                        client.tool("check", **req)
+                    self.assertIn(err, str(failure.exception))
+                else:
+                    guarded = self.cli(*cmd, "--preserve-matches")
+                    self.assertEqual(guarded, dict(self.cli(*cmd), preserves_matches=True))
+                    self.assertEqual(client.tool("check", **req), guarded)
+
+        check_floor(src, f"""jsonl.above(.duration,.warning)
+jsonl.at_least(.warning,$minimum)
+jsonl.equals(.budget,{due})
+jsonl.count_by(.team,all)
+await llm.analyze()""")
+        check_floor(f"""jsonl.at_least(.paid,{due})
+jsonl.select(.vendor:text,.paid:int,.due:int,.floor:int)""",
+                    """jsonl.equals(.paid,.due)
 jsonl.at_least(.due,.floor)
 jsonl.at_least(.floor,$minimum)
 jsonl.sum_by(.vendor,.paid,all)
-jsonl.report("quote_wide")"""
-        upstream = dict(script=src, preserve_matches=True)
-        for n in (due, due-1, due+1):
-            arg = f"minimum={n}"
-            cmd = [*cli, downstream, "--arg", arg]
-            req = dict(script=downstream, args=[arg], from_select=upstream, pin=True)
-            if n < due:
-                err = self.cli(*cmd, "--preserve-matches", code=1)["error"]
-                self.assertIn("may discard downstream matches", err)
-                with self.assertRaises(ValueError) as failure:
-                    client.tool("check", **req)
-                self.assertIn(err, str(failure.exception))
-            else:
-                guarded = self.cli(*cmd, "--preserve-matches")
-                self.assertEqual(guarded, dict(self.cli(*cmd), preserves_matches=True))
-                self.assertEqual(client.tool("check", **req), guarded)
+jsonl.report("quote_wide")""")
 
         cases = [
             ("usage", "units", "tool", 1,
