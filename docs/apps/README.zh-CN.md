@@ -120,6 +120,12 @@ set -- --module "$dir/calendar.mica" --module examples/apps/booking/rules.mica
 
 `impact` 只跟踪一个入口导入的文件。修改共享规则后，请逐一核对使用它的入口。例如，把 `conflicts` 中一侧的 `< gap` 改成 `<= gap`，可能只在先订晚场时误拒恰好合规的预约。[批量预约](../../examples/apps/booking/tests.mica)、[预约序号](../../examples/transactions/tickets/tests.mica)和[升级核验](../../examples/transactions/tickets/checked/tests.mica)的测试都覆盖了两种顺序。还要用[宿主检查](../../tests/apps/e2e.py)核对跨请求状态和回执。
 
+### 修改后核对事务示例
+
+运行 `python3 tests/apps/e2e.py --parallel` 完成 100 组宿主验收，去掉 `--parallel` 可串行运行。验收现在也运行按笔分配测试。六份选定的事务测试覆盖普通预约、带升级核验的预约、两种带编号的预约、整数额度和分配账本。
+
+在这些入口的 `tests.mica` 中增加用例，无需再到 Python 登记。验收会从所选源码独立读取测试声明，核对实际通过名单。原有必测项和依赖关系仍需保留，更名需要复核。与指定符号无关的测试即使没出现在 `app impact` 里也会执行。新增目录不会自动进入验收。
+
 ## 升级前验证新请求
 
 已有预约可以全部通过核验，新请求仍可能被错误放行。[原入口的测试](../../examples/transactions/tests.mica)验证拒绝、取消与重新预约。把它交给候选程序，连同[候选程序自己的测试](../../examples/transactions/checked/tests.mica)一起核对相隔五分钟的同一对预约。要求五分钟时允许，改为六分钟时冲突，颠倒预约顺序也一样。

@@ -120,6 +120,12 @@ These commands work on the selected sources without opening a store. Keep the fi
 
 `impact` follows imports from one entry. For a shared rule, check every entry that uses it. For example, changing `< gap` to `<= gap` on one side of `conflicts` can reject a valid booking only when the later slot was booked first. The [batch](../../examples/apps/booking/tests.mica), [ticket](../../examples/transactions/tickets/tests.mica) and [review](../../examples/transactions/tickets/checked/tests.mica) tests now cover both orders. Use the [host checks](../../tests/apps/e2e.py) to verify state and receipts across requests.
 
+### Check the transaction examples after editing
+
+Run `python3 tests/apps/e2e.py --parallel` for all 100 host cases, or omit `--parallel` for a serial run. These cases now also run the allocation tests. The six reviewed transaction suites cover booking with and without an upgrade check, both ticket variants, the integer quota and the allocation ledger.
+
+Add a test to a selected `tests.mica` without registering it in Python. The checks compare the tests that ran with the declarations in the selected source files. They keep the original required names and dependencies, so renaming a required case needs review. A test unrelated to an inspected symbol still runs, even if `app impact` leaves it out. Adding a new directory does not enroll it.
+
 ## Test the candidate before upgrading
 
 A policy can accept every saved booking and still mishandle the next one. The [original tests](../../examples/transactions/tests.mica) exercise a rejection, cancellation and retry. Run them alongside the [candidate's tests](../../examples/transactions/checked/tests.mica) with the same bookings five minutes apart. They should fit a five-minute policy and conflict under six minutes, in either order.

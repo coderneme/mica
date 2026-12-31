@@ -16,6 +16,20 @@ The application work started at `f57a14c` and was integrated with `34c08ad`. Its
 
 The integrated CLI replayed both policies on one build. Each implementation passed 14 baseline and 23 final cases. Replay checks the source manifest, application files, test names, case IDs, failure codes and binary stability within the run. Different machines can produce different binary digests. Historical timings below describe the development branch.
 
+## 修改事务测试后核对实际执行名单 / Check which transaction tests ran
+
+在分配账本的 `tests.mica` 中加入 `test quota_answer_not_verified { return 4 + 4 == 7; }`。在 `bb9811a` 上，单独运行会报 `E_TEST`，100 组宿主验收却全部通过。另一方面，给带编号的预约新增合法测试还要同步修改 Python 名单。现在[同一条命令](README.zh-CN.md#修改后核对事务示例)会拒绝前者，接受后者。核对范围为六份选定的事务测试文件，目前共 20 项。保留原有必测项和指定依赖，名单核对无法证明同名断言的内容没有变弱。
+
+At `bb9811a` a false assertion in the allocation ledger failed on its own and went unnoticed by all 100 host cases. A valid addition to the checked ticket suite required a separate Python edit. The [host checks](README.md#check-the-transaction-examples-after-editing) now compare declarations with actual results for six selected transaction suites, currently 20 tests. They preserve required names and selected dependencies. Reusing a name for a weaker assertion can still evade a name check.
+
+在临时副本中核对 23 组变体。六份文件各试一次新增失败断言、同数量换掉原用例、重复声明。另三组合法新增、一组同时修改六份文件和一组整轮漏检复现均符合预期。首版曾因其他测试先失败而误判升级诊断，改用固定小样例核对位置，同时保留真实测试集对错误候选的拒绝检查。
+
+All 23 temporary variants behaved as expected. Each suite was checked for a false assertion, a renamed required test and a duplicate. Three valid additions and two full runs covered additions across all six files and the original missed failure. An early draft assumed one test always failed first. A fixed example now checks the diagnostic location while the evolving suites still exercise the bad candidates.
+
+日常检查、并行宿主验收和策略回放交替各跑两对，旧流程另跑分配账本。新流程用时变化为 −219 和 +304 毫秒，CPU 时间增加 167 和 486 毫秒，最高单进程峰值分别减少 304 和 2048 KiB。样本不足以判断提速。
+
+Two alternating pairs timed daily checks, parallel host checks and policy replay. The old workflow also ran the ledger separately. Elapsed time changed by −219 and +304 ms, CPU time by +167 and +486 ms, and peak single-process memory by −304 and −2048 KiB. These observations do not establish a speedup.
+
 ## 原记录随替换一起提交 / Replace a record in one transaction
 
 额度上限 8，A 已占 4，想调到 5。预约 A 想改到另一个时段。每例核对四种情况，包括无人竞争、目标已占、两次请求间被占和被占后再核对版本。拆成先释放再申请，八组里六组失去原记录。改用[一条请求](README.zh-CN.md#一次请求改期或调额)，两组成功，六组保留原记录。交错时让另一请求在首次求值和提交之间生效。带版本条件时停止，不带时按新状态重算。

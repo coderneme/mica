@@ -3,6 +3,7 @@ from contextlib import closing, contextmanager, ExitStack
 from hashlib import sha256
 import json
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -21,6 +22,27 @@ SMALL = """needs stdin;
 fn twice(x: int) -> int { return x + x; }
 fn main(n: int) -> int { return twice(n); }
 """
+
+
+def declared_tests(*paths):
+    """Read test headers independently from the selected example sources."""
+    names = set()
+    for path in paths:
+        # A JSON string or a line comment can itself contain a test header.
+        code = re.sub(r'//[^\n]*|"(?:\\.|[^"\\])*"', " ", path.read_bytes().decode())
+        for name in re.findall(r"\btest\s+([A-Za-z_]\w*)\s*\{", code, re.ASCII):
+            if name in names:
+                raise AssertionError(f"duplicate test {name} in {path}")
+            names.add(name)
+    return names
+
+
+def check_impact(case, impact, declared, required):
+    # Keep the historical dependencies. A new independent test still has to run.
+    case.assertFalse(impact["incomplete"] or impact["truncated"])
+    case.assertCountEqual(impact["tests"], declared.intersection(impact["affected"]))
+    for name in required:
+        case.assertIn(name, impact["tests"])
 
 
 class Applications(unittest.TestCase):
@@ -229,17 +251,27 @@ fn main(x: Request) -> int { return x.order.amount + identity(x.order).amount; }
     def test_external_suite_adds_to_local_tests_and_impact(self):
         folder = ROOT / "examples/transactions"
         self.entry = folder / "checked/main.mica"
-        imports = ["--module", APPS / "booking/rules.mica", "--module", APPS / "booking/state.mica"]
-        flags = [*imports, "--suite", folder / "tests.mica"]
+        modules = [APPS / "booking/rules.mica", APPS / "booking/state.mica"]
+        imports = [arg for path in modules for arg in ("--module", path)]
+        suite = folder / "tests.mica"
+        flags = [*imports, "--suite", suite]
         local = self.ok("test", *imports, grant=False)
-        self.assertEqual(local["passed"], ["reject_until_cancelled", "review_and_admit_at_the_boundary"])
+        files = [self.entry, self.entry.with_name("tests.mica"), *modules]
+        declared = declared_tests(*files)
+        self.assertCountEqual(local["passed"], declared)
         whole = self.ok("test", *flags, grant=False)
-        self.assertEqual(whole["suite_passed"], 1)
-        self.assertCountEqual(whole["passed"], [*local["passed"], "release_and_retry"])
-        self.assertEqual(self.ok("impact", "conflicts", *flags, grant=False)["tests"], whole["passed"])
+        external = declared_tests(suite)
+        self.assertFalse(declared & external)
+        expected = declared | external
+        self.assertIn("release_and_retry", external)
+        self.assertEqual(whole["suite_passed"], len(external))
+        self.assertCountEqual(whole["passed"], expected)
+        impact = self.ok("impact", "conflicts", *flags, grant=False)
+        check_impact(self, impact, expected, ["reject_until_cancelled", "review_and_admit_at_the_boundary",
+                                              "release_and_retry"])
         context = self.ok("context", "release_and_retry", *flags, grant=False)
         self.assertEqual(context["location"]["file"], "@suite.mica")
-        size = self.ok("check", *imports)["source_bytes"] + (folder / "tests.mica").stat().st_size
+        size = self.ok("check", *imports)["source_bytes"] + suite.stat().st_size
         self.assertEqual(self.ok("check", *flags, "--source-bytes", str(size))["source_bytes"], size)
         self.refused("E_LIMIT", "static", "check", *flags, "--source-bytes", str(size - 1))
         self.ok("test", *flags, "--steps", str(whole["steps"]), grant=False)
@@ -639,6 +671,15 @@ class StoreCase(unittest.TestCase):
                         APPS / "booking/rules.mica", APPS / "booking/state.mica"]
         self.first, self.second = [row["input"]["ops"][0] for row in json.loads(
             (ROOT / "docs/apps/results/independent.json").read_bytes())]
+
+    def check_policy_tests(self, sources, symbol, required):
+        files = [*sources, sources[0].with_name("tests.mica")]
+        with self.subTest(entry=sources[0], symbol=symbol), host.application(files) as (entry, _):
+            passed = host.invoke(entry, "test")["passed"]
+            expected = declared_tests(*files)
+            self.assertCountEqual(passed, expected)
+            report = subprocess.check_output([CLI, "app", "impact", entry, symbol])
+            check_impact(self, json.loads(report), expected, required)
 
     def prepare_store(self):
         # Build each empty fixture through the same host and real Mica check.
@@ -1085,17 +1126,26 @@ class Transactions(StoreCase):
 
     def test_denied_quota_request_stays_denied_after_a_release(self):
         total = ROOT / "examples/transactions/total/main.mica"
+        self.check_policy_tests([total.parent / "allocations/main.mica"], "Limits", [
+            "a_second_release_cannot_spend_another_job", "a_new_allocation_needs_its_own_ticket",
+            "reject_unreviewed_or_partial_release", "review_the_entire_ledger", "never_wrap_a_total_or_ticket",
+            "review_takes_after_restoring_a_snapshot", "resize_keeps_the_original_on_denial",
+        ])
         self.sources = [total]
         self.call("init")
         first = self.request("start", 10, 10, 1)
         entry = total.parent / "quota/main.mica"
+        self.check_policy_tests([entry], "Limits", [
+            "keep_denied_state_and_allow_a_fresh_request", "check_both_ends_before_adding",
+            "preserve_only_compatible_totals",
+        ])
         self.sources = [entry]
         change = ("upgrade", "--context", "--check", "0", "--suite", entry.with_name("tests.mica"))
         before = self.store.read_bytes()
         self.assertIn("outside quota", self.call(*change, "--config", '{"limit":9}', error=True))
         command = (*change, "--config", '{"limit":10}')
         preview = json.loads(self.call(*command))
-        self.assertEqual(preview["suite_passed"], 3)
+        self.assertEqual(preview["suite_passed"], len(declared_tests(entry.with_name("tests.mica"))))
         self.assertEqual(self.store.read_bytes(), before)
         self.call(*command, "--approve", preview["approval"])
         self.assertEqual(self.call("submit", "start", "--context", data=b"10"), first)
@@ -1413,11 +1463,9 @@ class BookingTickets(StoreCase):
                      dict(self.expected, event="present", ticket=2), 3)
 
     def test_plain_lookup_cannot_authorize_a_policy_change(self):
-        with host.application([*self.sources, self.sources[0].with_name("tests.mica")]) as app:
-            tests = host.invoke(app[0], "test")
-            self.assertCountEqual(tests["passed"], ["empty_calendar_keeps_last_ticket",
-                                                    "only_successful_bookings_issue_tickets",
-                                                    "last_exact_ticket"])
+        self.check_policy_tests(self.sources, "Policy", [
+            "empty_calendar_keeps_last_ticket", "only_successful_bookings_issue_tickets", "last_exact_ticket",
+        ])
         before = self.store.read_bytes()
         lookup = host.encode({"action": {"op": "get", "id": "first"}})
         # A successful lookup cannot authorize a deployment change.
@@ -1664,15 +1712,10 @@ class BookingTickets(StoreCase):
         self.assertEqual(now["result"]["event"], "missing")
 
     def test_checked_policy_impact_and_mica_tests(self):
-        modules = [*self.checked, self.checked[0].with_name("tests.mica")]
-        with host.application(modules, context=True) as (entry, _):
-            output = subprocess.check_output([CLI, "app", "impact", entry, "CheckedPolicy"])
-            impact = json.loads(output)
-            self.assertFalse(impact["incomplete"] or impact["truncated"])
-            passed = host.invoke(entry, "test")["passed"]
-            self.assertCountEqual(passed, ["require_review_after_restore", "keep_gap_and_ticket_checks",
-                                           "review_gap_after_cancellation", "move_keeps_the_original_on_conflict"])
-            self.assertCountEqual(impact["tests"], passed)
+        self.check_policy_tests(self.checked, "CheckedPolicy", [
+            "require_review_after_restore", "keep_gap_and_ticket_checks", "review_gap_after_cancellation",
+            "move_keeps_the_original_on_conflict",
+        ])
 
     def test_context_distinguishes_a_text_reply_from_a_review(self):
         entry = self.folder / "main.mica"
@@ -1740,24 +1783,43 @@ class Upgrades(StoreCase):
         self.assertTrue(result["applied"])
         return result["revision"]
 
+    def gap_probe(self):
+        # Check the same two diagnostics even if another test fails first in the live suite.
+        suite = self.folder / "gap.mica"
+        suite.write_text("""import main;
+import rules;
+test check_gap {
+    let a: Op = Op { op: "book", id: "a", room: "A", start: 0, end: 15 };
+    let b: Op = Op { op: "book", id: "b", room: "A", start: 20, end: 30 };
+    let check: Op = Op { op: "verify", id: "all" };
+    let saved: Commit = main(Input { state: [a, b], config: Policy { gap: 5 }, request: check });
+    let denied: Commit = main(Input { state: [a], config: Policy { gap: 6 }, request: b });
+    return saved.result == "compatible"
+        && denied == Commit { state: [a], result: "conflict" };
+}
+""")
+        return suite
+
     def test_upgrade_conflict_identifies_the_suite_or_the_reviewed_snapshot(self):
         self.request("first", self.first, "booked", 1)
         rules = self.folder / "rules.mica"
         rules.write_text(self.target[1].read_text().replace("b.start - a.end < gap", "b.start - a.end <= gap"))
-        suite = self.target[0].with_name("tests.mica")
+        suite = self.gap_probe()
 
-        def conflict():
+        def conflict(selected):
             self.sources = [self.target[0], rules, self.target[2]]
             before = self.store.read_bytes()
-            error = self.call(*self.proposal[:-1], '{"gap":5}', "--suite", suite, full_error=True)
+            error = self.call(*self.proposal[:-1], '{"gap":5}', "--suite", selected, full_error=True)
             self.assertEqual(self.store.read_bytes(), before)
             self.assertNotIn("approval", error)
             return error
 
-        synthetic = conflict()
+        actual = self.target[0].with_name("tests.mica")
+        self.assertEqual(conflict(actual).get("suite_sha256"), sha256(actual.read_bytes()).hexdigest())
+        synthetic = conflict(suite)
         self.sources = self.old
         self.request("late", dict(self.second, start=20, end=30), "booked", 2)
-        live = conflict()
+        live = conflict(suite)
         self.assertEqual(synthetic["message"], live["message"])
         self.assertEqual(json.loads(live["message"])["details"], {"prior": 1, "current": 2})
         self.assertEqual(live["review"]["revision"], 2)
@@ -1779,17 +1841,25 @@ class Upgrades(StoreCase):
         self.preview(*self.proposal)
         error = self.call(*args, full_error=True)
         self.assertNotIn("approval", error)
-        self.assertIn("reject_until_cancelled", error["message"])
-        condition = json.loads(error["message"])["condition"]
-        self.assertEqual(condition["file"], "@suite.mica")
-        self.assertIn("denied ==", suite.read_text().splitlines()[condition["line"] - 1])
         self.assertEqual(error["suite_sha256"], sha256(suite.read_bytes()).hexdigest())
+        self.assertEqual(self.store.read_bytes(), before)
+
+        probe = self.gap_probe()
+        focused = self.call(*self.proposal, "--suite", probe, full_error=True)
+        self.assertNotIn("approval", focused)
+        self.assertEqual(focused["suite_sha256"], sha256(probe.read_bytes()).hexdigest())
+        problem = json.loads(focused["message"])
+        self.assertEqual(problem["code"], "E_TEST")
+        self.assertIn("check_gap", problem["message"])
+        condition = problem["condition"]
+        self.assertEqual(condition["file"], "@suite.mica")
+        self.assertIn("denied ==", probe.read_text().splitlines()[condition["line"] - 1])
         self.assertEqual(self.store.read_bytes(), before)
 
         self.sources = self.target
         proposal = json.loads(self.call(*args))
         self.assertEqual(proposal["suite_sha256"], sha256(suite.read_bytes()).hexdigest())
-        self.assertEqual(proposal["suite_passed"], 2)
+        self.assertEqual(proposal["suite_passed"], len(declared_tests(suite)))
         self.assertEqual(self.store.read_bytes(), before)
         key = proposal["approval"]
         self.assertEqual(json.loads(self.call(*args, "--approve", key)), dict(proposal, applied=True))
