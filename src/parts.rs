@@ -36,6 +36,78 @@ pub(crate) struct InlineInput {
 }
 
 impl InlineInput {
+    // Share the named-object decoder with the session's other requests.
+    #[inline]
+    pub(crate) fn frame(line: &[u8]) -> serde_json::Result<Self> {
+        let parse = |s: &[u8]| serde_json::from_slice::<plan::Named<Self>>(s).map(|v| v.0);
+        if line.len() >= 8192 {
+            let mut fields = [0; 512];
+            if let Some((envelope, data)) = Self::split_frame(line, &mut fields) {
+                if let Ok(mut item) = parse(envelope) {
+                    item.jsonl = data;
+                    return Ok(item);
+                }
+            }
+        }
+        parse(line)
+    }
+
+    // Decode a long JSONL string directly into its destination. Keep the
+    // frame intact for the general decoder and its original error offsets.
+    fn split_frame<'a>(line: &[u8], fields: &'a mut [u8]) -> Option<(&'a [u8], String)> {
+        const KEY: &[u8] = br#""jsonl""#;
+        // The ID and optional input pin are short. Only try the shortcut
+        // when the rest of the request fits in a small fixed buffer.
+        let head = line.get(..fields.len())?;
+        let pos = head.windows(KEY.len()).position(|s| s == KEY)?;
+        if !matches!(head[..pos].trim_ascii_end().last(), Some(b'{' | b',')) {
+            return None;
+        }
+        let value = head[pos + KEY.len()..]
+            .trim_ascii_start()
+            .strip_prefix(b":")?
+            .trim_ascii_start()
+            .strip_prefix(b"\"")?;
+        let start = head.len() - value.len();
+        let mut data = Vec::with_capacity(line.len() - start);
+        let mut rest = line[start..].iter().copied();
+        loop {
+            let byte = match rest.next()? {
+                b'"' => break,
+                b'\\' => match rest.next()? {
+                    c @ (b'"' | b'\\' | b'/') => c,
+                    b'n' => b'\n',
+                    b't' => b'\t',
+                    b'r' => b'\r',
+                    b'b' => 8,
+                    b'f' => 12,
+                    b'u' => {
+                        let mut scalar = 0;
+                        for _ in 0..4 {
+                            scalar = scalar * 16 + char::from(rest.next()?).to_digit(16)?;
+                        }
+                        // Let the full decoder handle UTF-16 surrogate pairs.
+                        let ch = char::from_u32(scalar)?;
+                        data.extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes());
+                        continue;
+                    }
+                    _ => return None,
+                },
+                0..=31 => return None,
+                c => c,
+            };
+            data.push(byte);
+        }
+        let end = line.len() - rest.len() - 1;
+        // Keep both quotes, replacing just the body of the JSONL string.
+        // The original schema still rejects unknown or duplicate fields.
+        let size = start + line.len() - end;
+        let envelope = fields.get_mut(..size)?;
+        envelope[..start].copy_from_slice(&line[..start]);
+        envelope[start..].copy_from_slice(&line[end..]);
+        Some((envelope, String::from_utf8(data).ok()?))
+    }
+
     pub(crate) fn checked_bytes(&self) -> Result<&[u8]> {
         let raw = self.jsonl.as_bytes();
         if let Some(digest) = &self.input_sha256 {

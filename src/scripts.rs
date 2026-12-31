@@ -694,9 +694,7 @@ pub fn session<G>(
         ensure!(n as u64 <= parts::INLINE_LIMIT, "session line over 256 KiB");
         ensure!(line.ends_with(b"\n"), "incomplete session line");
         let frame = match fixed {
-            Some((plan, _)) => {
-                Frame::Fixed(plan, serde_json::from_slice::<plan::Named<_>>(&line)?.0)
-            }
+            Some((plan, _)) => Frame::Fixed(plan, parts::InlineInput::frame(&line)?),
             None => Frame::Script(serde_json::from_slice::<plan::Named<_>>(&line)?.0),
         };
         let id = match &frame {
@@ -878,6 +876,36 @@ mod tests {
                 json!({"id":"good","program_sha256":digest,"input_sha256":input_sha256,
                 "summary_text":expected,"output_sha256":InputSha256::of(&bytes).to_string()})
             );
+        }
+
+        // Compare long fixed requests with the full decoder, including
+        // escapes it handles itself and errors after the large field.
+        let body = "a".repeat(8192);
+        let prefix = format!(r#"{{ "jsonl" : "{body}"#);
+        let decode = |line: &[u8], original| {
+            let input = if original {
+                serde_json::from_slice::<plan::Named<parts::InlineInput>>(line).map(|v| v.0)
+            } else {
+                parts::InlineInput::frame(line)
+            };
+            input
+                .map(|v| (v.id.clone(), v.checked_bytes().unwrap().to_vec()))
+                .map_err(|e| e.to_string())
+        };
+        for (tail, valid) in [
+            (r#"构建\"\\\/\t\r\n", "id":"x"}"#, true),
+            (r#"\u5317\u00e9\u0000\b\f", "id":"u"}"#, true),
+            (r#"\uD83D\uDE80\b\f", "id":"y"}"#, true),
+            (r#"\u+123", "id":"z"}"#, false),
+            (r#"\uD800", "id":"x"}"#, false),
+            (r#"", "id":"x", "jso\u006el":""}"#, false),
+            (r#"", "id":"x", "input_sha256":null}"#, false),
+            (r#"", "id":"x"}x"#, false),
+        ] {
+            let line = format!("{prefix}{tail}\n");
+            let expected = decode(line.as_bytes(), true);
+            assert_eq!(expected.is_ok(), valid);
+            assert_eq!(decode(line.as_bytes(), false), expected);
         }
 
         // Short frames can share a read buffer with the start of a long
