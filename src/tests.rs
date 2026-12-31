@@ -4566,6 +4566,53 @@ jsonl.sum_by(.k,.fee,all)"#;
             json!(300),
         )?;
     }
+    // Batch 8 cannot be billed on day 7. The first group is too
+    // early, so its temporary upper bound must not survive into day 8.
+    let usage = r#"jsonl.require_row(.batch == 8,.units == 100)
+jsonl.require_range(.batch,1,.day)
+jsonl.at_least(.day,7)
+jsonl.sum_by(.day:int,.units,all)"#;
+    let data = r#"{"day":7,"batch":7,"units":300}
+{"day":8,"batch":8,"units":100}
+{"day":1,"batch":1,"units":0}"#;
+    let prior = Program::compile(&format!("{usage}\njsonl.report(\"quote_wide\")"))?;
+    let mut previous: Value = serde_json::from_slice(&prior.run(data.as_bytes())?)?;
+    let query =
+        Template::compile("jsonl.sum_by(.day:int,.units,all)\njsonl.above(.sum,per_group($old))")?;
+    let bind = |report: &Value| query.bind(&[&format!("old={report}")]);
+    let original = bind(&previous)?;
+    let current = br#"{"day":8,"units":200}
+{"day":7,"units":80}"#;
+    let result: Value = serde_json::from_slice(&original.run(current.as_slice())?)?;
+    assert_eq!(
+        result["top"],
+        json!([{"key":8,"sum":200,"thresholds":{"sum":100}}])
+    );
+    previous["top"][0]["key"] = json!(8);
+    previous["top"][1]["key"] = json!(7);
+    let err = bind(&previous).err().expect("batch on an earlier day");
+    assert!(format!("{err:#}").contains("reference require_row 1"));
+    // Without the day restriction the swap is feasible.
+    previous.as_object_mut().unwrap().remove("require_ranges");
+    bind(&previous)?;
+
+    // Both limits are per row. Propagate through a field missing
+    // from the report, without using today's value or grouping rules.
+    check(
+        "jsonl.require_range(.units,0,.allowed)\njsonl.require_range(.allowed,0,.budget)\njsonl.sum_by(.budget:int,.units,all)",
+        r#"{"budget":50,"allowed":45,"units":40}"#,
+        "sum",
+        json!(51),
+    )?;
+    check(
+        r#"jsonl.require_row(.ext == "js",.limit == 40)
+jsonl.require_range(.bytes,0,.limit)
+jsonl.max_by(.ext,.bytes,all)"#,
+        r#"{"ext":"js","limit":40,"bytes":40}"#,
+        "max",
+        json!(90),
+    )?;
+
     // The same report parameter can now contain a different ceiling.
     // At equality the required row can stay outside the ranking.
     let source = r#"jsonl.require_row(.v == 100)

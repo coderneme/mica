@@ -3055,6 +3055,12 @@ return report(run, review, reply)"""
                              "jsonl.above(.bill,0)\n" + group,
                              b'{"tool":"build","units":100,"bill":100}\n'
                              b'{"tool":"test","units":300,"bill":300}\n'
+                             b'{"tool":"other","units":0,"bill":0}'),
+                    baseline('jsonl.require_row(.tool == "build",.bill == 100)\n'
+                             "jsonl.require_range(.units,0,.bill)\n"
+                             "jsonl.above(.bill,0)\n" + group,
+                             b'{"tool":"build","units":100,"bill":100}\n'
+                             b'{"tool":"test","units":300,"bill":300}\n'
                              b'{"tool":"other","units":0,"bill":0}')]:
             first, second = old["top"]
             swapped = dict(old, top=[dict(first, key=second["key"]), dict(second, key=first["key"])])
