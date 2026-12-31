@@ -51,3 +51,22 @@ test review_gap_after_cancellation {
     return main(good) == Outcome { state: [saved], result: [], review: "compatible" }
         && recover(main(bad).review, "rejected") == "rejected";
 }
+
+test move_keeps_the_original_on_conflict {
+    let policy: CheckedPolicy = CheckedPolicy { gap: 5 };
+    let a: Op = Op { op: "book", id: "a", room: "A", start: 0, end: 15 };
+    let b: Op = Op { op: "book", id: "b", room: "A", start: 30, end: 45 };
+    let first: Outcome = submit([], policy, Intent { action: a });
+    let both: Outcome = submit(first.state, policy, Intent { action: b });
+    let near: Op = Op { op: "move", id: "a", room: "A", start: 10, end: 26 };
+    let exact: Op = Op { op: "move", id: "a", room: "A", start: 10, end: 25 };
+    let denied: Outcome = submit(both.state, policy, Intent { action: near, ticket: 1, contract: "current" });
+    let next: Intent = Intent { action: exact, ticket: 1, contract: "current" };
+    let moved: Outcome = submit(denied.state, policy, next);
+    let check: Intent = Intent { action: Op { op: "verify", id: "all" } };
+    return denied == Outcome { state: both.state, result: [Reply { event: "conflict" }] }
+        && moved.result == [Reply { event: "moved", ticket: 3, room: "A", start: 10, end: 25 }]
+        && recover(submit(moved.state, policy, next).review, "stale") == "stale"
+        && recover(submit(both.state, policy, Intent { action: exact, ticket: 1 }).review, "stop") == "stop"
+        && main(Message { state: moved.state, config: policy, request: check, contract: "", reviewing: true }).review == "compatible";
+}

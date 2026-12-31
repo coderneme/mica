@@ -38,6 +38,20 @@ fn verify(state: [Calendar], gap: int) -> [Calendar] {
     return state;
 }
 
+// Both steps are pure. Only the final outcome crosses the transaction boundary.
+fn move(input: Message, policy: Policy) -> Outcome {
+    let target: Op = input.request.action;
+    let cancel: Request = Request { action: Op { op: "cancel", id: target.id }, ticket: input.request.ticket };
+    let removed: Commit = applyRequest(Input { state: input.state, config: policy, request: cancel });
+    let entry: Op = Op { op: "book", id: target.id, room: target.room, start: target.start, end: target.end };
+    let next: Commit = applyRequest(Input { state: removed.state, config: policy, request: Request { action: entry } });
+    if next.result.event != "booked" {
+        return Outcome { state: input.state, result: [next.result] };
+    }
+    let slot: Slot = Slot { ticket: next.result.ticket, booking: entry };
+    return Outcome { state: next.state, result: [describe("moved", slot)] };
+}
+
 fn main(input: Message) -> Outcome {
     let request: Intent = input.request;
     if input.reviewing {
@@ -46,13 +60,14 @@ fn main(input: Message) -> Outcome {
     }
     // A backup can lack the original booking decision, including a refusal.
     let op: text = request.action.op;
-    let needs_review: bool = op == "cancel" || (op == "book" && input.config.recovery_id != "");
+    let needs_review: bool = op == "cancel" || op == "move" || (op == "book" && input.config.recovery_id != "");
     if needs_review && request.contract == "" {
         fail "missing reviewed contract";
     }
     if request.contract != "" && request.contract != input.contract { fail "review the store and policy"; }
-    let action: Request = Request { action: request.action, ticket: request.ticket };
     let policy: Policy = Policy { gap: input.config.gap };
+    if op == "move" { return move(input, policy); }
+    let action: Request = Request { action: request.action, ticket: request.ticket };
     let answer: Commit = applyRequest(Input { state: input.state, config: policy, request: action });
     return Outcome { state: answer.state, result: [answer.result] };
 }

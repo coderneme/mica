@@ -1671,7 +1671,7 @@ class BookingTickets(StoreCase):
             self.assertFalse(impact["incomplete"] or impact["truncated"])
             passed = host.invoke(entry, "test")["passed"]
             self.assertCountEqual(passed, ["require_review_after_restore", "keep_gap_and_ticket_checks",
-                                           "review_gap_after_cancellation"])
+                                           "review_gap_after_cancellation", "move_keeps_the_original_on_conflict"])
             self.assertCountEqual(impact["tests"], passed)
 
     def test_context_distinguishes_a_text_reply_from_a_review(self):

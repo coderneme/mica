@@ -398,7 +398,7 @@ printf '%s' 1  | python3 "$host" submit "$ledger" fresh "$@"
 
 需要区分额度归属时，使用[分配账本](../../examples/transactions/total/allocations/main.mica)。上限为 8，A 和 B 各占 4。第二次归还 A 时，B 的 4 必须保留。连续两个 `-4` 无法说明归还的是哪一笔。调用方已管理归属时，仍可使用原整数示例。
 
-运行[六项测试](../../examples/transactions/total/allocations/tests.mica)，再用新库验证。调用方先确认 A 已获分配，再取出回执中的分配编号和对应库与规则的 `contract`。
+运行[七项测试](../../examples/transactions/total/allocations/tests.mica)，再用新库验证。调用方先确认 A 已获分配，再取出回执中的分配编号和对应库与规则的 `contract`。
 
 ```sh
 (
@@ -449,7 +449,7 @@ python3 "$host" upgrade "${restored:?}" "$@" --check '{"op":"verify"}' \
     --set-config recovery_id '"copy-1"' --suite "$folder/tests.mica"
 ```
 
-核对库、当前状态、部署、配置和六项测试结果。决定切换时，把已核准的摘要赋给 `approval`，沿用刚才的参数。
+核对库、当前状态、部署、配置和七项测试结果。决定切换时，把已核准的摘要赋给 `approval`，沿用刚才的参数。
 
 ```sh
 python3 "$host" upgrade "${restored:?}" "$@" --check '{"op":"verify"}' \
@@ -465,6 +465,77 @@ printf '%s' '{"op":"get","job":"A"}' | python3 "$host" observe "${restored:?}" "
 ```
 
 做新决定前核对任务、总用量和当前 `contract`，写入时用新请求号。不要给旧重试补上新摘要。这项保护无法重建丢失的回执。
+
+## 一次请求改期或调额
+
+改期发生冲突时，用户要保留原时段。先取消再申请，中间可能被别人占用。第二步即使核对了版本，也不能撤销第一步。
+
+从核对过的分配回执或观察结果中取得当前 `contract` 和编号。两款应用都在 Mica 内完成判断，只向宿主交付一份候选状态和一个决定。
+
+* [额度账本](../../examples/transactions/total/allocations/main.mica)的 `resize` 接收这个任务调整后的**总用量**，必须是正整数。额度不足时保留原分配。任务或编号不匹配时返回 `stale`。
+* [带核验的预约簿](../../examples/transactions/tickets/checked/main.mica)的 `move` 为同一 ID 指定完整的新房间和时段。它会核对与其他预约的最短间隔。冲突或目标无效时保留原预约。旧预约编号失效时报错，不写回执。
+
+在仓库根目录运行，两个场景各用一个临时库。最后一次都用原请求号和原字节重试先前遭拒的操作。
+
+```sh
+python3 - <<'PY'
+from contextlib import closing
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from examples.transactions import host
+import json
+
+root = Path("examples/transactions")
+tickets = root / "tickets"
+
+def change(files, policy, probe, start, other, proposals):
+    with TemporaryDirectory() as tmp, host.application(files, context=True) as app:
+        store = Path(tmp) / "demo.sqlite"
+        host.initialize(store, app, host.encode(policy), check=host.encode(probe))
+        with closing(host.connect(store)) as db:
+            def submit(key, data):
+                return json.loads(host.submit(db, app, key, host.encode(data)))
+            first = submit("start", start)
+            second = submit("other", other)
+            for reply in (first, second):
+                if reply["result"]["event"] not in ("booked", "allocated"):
+                    raise ValueError(reply)
+            for key, data in proposals:
+                request = dict(data, ticket=first["result"]["ticket"], contract=first["contract"])
+                reply = submit(key, request)
+                print(key, reply["result"]["event"], reply["revision"])
+
+change(
+    [root / "total/allocations/main.mica"], {"limit": 8}, {"op": "verify"},
+    dict(op="take", job="A", units=4),
+    dict(op="take", job="B", units=4),
+    [
+        ("grow", dict(op="resize", job="A", units=5)),
+        ("shrink", dict(op="resize", job="A", units=3)),
+        ("grow", dict(op="resize", job="A", units=5)),
+    ],
+)
+
+def slot(op, name, start):
+    return dict(action=dict(op=op, id=name, room="R", start=start, end=start + 15))
+
+change(
+    [tickets / "checked/main.mica", tickets / "calendar.mica", root.parent / "apps/booking/rules.mica"],
+    {"gap": 5}, {"action": {"op": "verify", "id": "all"}},
+    slot("book", "A", 0),
+    slot("book", "B", 30),
+    [
+        ("near", slot("move", "A", 11)),
+        ("exact", slot("move", "A", 10)),
+        ("near", slot("move", "A", 11)),
+    ],
+)
+PY
+```
+
+额度依次返回 `grow denied 2`、`shrink resized 3`、`grow denied 2`。预约依次返回 `near conflict 2`、`exact moved 3`、`near conflict 2`。最后一次取回的都是历史答复。两个库都停在第 3 版。
+
+替换成功后会签发新编号，即使内容相同也会换号。请保存新编号。只有要做新决定时才换请求号。已有库需要重新审阅并核准程序切换。每款应用的事务只覆盖一个库，不能同时提交另一个库或外部写入。
 
 ## 写入前检查下一次要读取的字段
 

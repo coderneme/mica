@@ -86,3 +86,16 @@ test review_takes_after_restoring_a_snapshot {
         && main(Input { state: [], config: policy, request: get, contract: "copy", reviewing: false }) == apply([], get)
         && main(Input { state: [], config: policy, request: current, contract: "copy", reviewing: false }) == apply([], request);
 }
+
+test resize_keeps_the_original_on_denial {
+    let start: Commit = apply(apply([], take("A", 4)).state, take("B", 4));
+    let more: Request = Request { op: "resize", job: "A", ticket: 1, contract: "here", units: 5 };
+    let denied: Commit = apply(start.state, more);
+    let lower: Request = Request { op: "resize", job: "A", ticket: 1, contract: "here", units: 3 };
+    let changed: Commit = apply(denied.state, lower);
+    return denied == Commit { state: start.state, result: [Reply { event: "denied", total: 8 }] }
+        && changed.result == [Reply { event: "resized", total: 7, ticket: 3, units: 3 }]
+        && apply(changed.state, release("A", 1)) == Commit { state: changed.state, result: [Reply { event: "stale", total: 7 }] }
+        && apply(changed.state, release("A", 3)).result == [Reply { event: "released", total: 4, ticket: 3, units: 3 }]
+        && apply(changed.state, take("C", 1)).result == [Reply { event: "allocated", total: 8, ticket: 4, units: 1 }];
+}

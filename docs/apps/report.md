@@ -16,6 +16,20 @@ The application work started at `f57a14c` and was integrated with `34c08ad`. Its
 
 The integrated CLI replayed both policies on one build. Each implementation passed 14 baseline and 23 final cases. Replay checks the source manifest, application files, test names, case IDs, failure codes and binary stability within the run. Different machines can produce different binary digests. Historical timings below describe the development branch.
 
+## 原记录随替换一起提交 / Replace a record in one transaction
+
+额度上限 8，A 已占 4，想调到 5。预约 A 想改到另一个时段。每例核对四种情况，包括无人竞争、目标已占、两次请求间被占和被占后再核对版本。拆成先释放再申请，八组里六组失去原记录。改用[一条请求](README.zh-CN.md#一次请求改期或调额)，两组成功，六组保留原记录。交错时让另一请求在首次求值和提交之间生效。带版本条件时停止，不带时按新状态重算。
+
+A job using 4 wants 5 under a limit of 8. A booking needs a different slot. Each example covered a free target, an occupied target, a competing request and the same competition with a revision guard. Splitting release and acquisition lost the original in six of eight cases. With [one request](README.md#replace-a-booking-or-allocation-in-one-request), two changes succeeded and six kept the original. The competitor committed between evaluation and commit. A stale revision stopped the request. Without that condition the host evaluated the new state.
+
+业务与新增应用测试都在四份 `.mica` 文件中。Python 回归只调整了应发现的预约测试名单，事务宿主、编译器和运行时未改。另有 12 项跨版本核对、21 项边界检查。已满号的预约簿仍可报告冲突，只有确实需要新编号时才因编号上限停止。原有额度的 82 项对照结果相同。
+
+Business logic and application tests changed in four `.mica` files. The Python test inventory gained one expected booking test. The transaction host, compiler and runtime stayed fixed. Checks covered 12 upgrade cases and 21 boundaries. At the ticket limit a conflicting move still returns a conflict. Only a valid replacement needs a fresh ticket. All 82 prior allocation checks kept their outcomes.
+
+只比较能得到相同最终业务状态的成功路径。一个 Python 进程预先选定程序，从查看原记录到按版本提交并重开连接核对每份写入回执，每例六对交替。一次调额和改期的配对中位分别节省 6.34、6.40 毫秒。各少一份写入回执，版本只增加一次。未测人工审阅、部署和模型成本。
+
+Timing compared successful paths with byte-identical final business state. A resident Python process staged the application in advance. Each of six alternating pairs per example included observation, revision-guarded submission and reopening the store to verify every write receipt. Median paired savings were 6.34 ms for resizing and 6.40 ms for moving. Each replacement wrote one fewer receipt and advanced the revision once. Human review, deployment and model costs were unmeasured.
+
 ## 查看后仍可回退 / Observe before deciding to roll back
 
 预约和额度两例都在升级后保留了旧回执。只读旧回执拿不到当前合同，提交查询又会关闭立即回退。新增[只读观察](README.zh-CN.md#查看当前状态并保留回退机会)复用应用本身的规则。在两例中查看当前结果后，用查看前的同一份核准成功回退。另行提交产生回执时，回退仍然停止。

@@ -398,7 +398,7 @@ Read `result.accepted` and `result.total` together. The first request returns `f
 
 Use the [allocation ledger](../../examples/transactions/total/allocations/main.mica) when capacity belongs to a job. With a limit of 8 and two jobs using 4 each, a second release of A must leave B's 4 untouched. Two integer adjustments of `-4` cannot tell us which job to release. Keep the integer example for callers that already track ownership.
 
-Run the [six tests](../../examples/transactions/total/allocations/tests.mica) and try a fresh store. The first reply supplies the ticket and the store and policy contract for A. The caller checks the decision before using either value.
+Run the [seven tests](../../examples/transactions/total/allocations/tests.mica) and try a fresh store. The first reply supplies the ticket and the store and policy contract for A. The caller checks the decision before using either value.
 
 ```sh
 (
@@ -449,7 +449,7 @@ python3 "$host" upgrade "${restored:?}" "$@" --check '{"op":"verify"}' \
     --set-config recovery_id '"copy-1"' --suite "$folder/tests.mica"
 ```
 
-Check the store, current state, deployment, configuration and six passing tests. To accept this transition, save the reviewed digest in `approval` and keep the same arguments.
+Check the store, current state, deployment, configuration and seven passing tests. To accept this transition, save the reviewed digest in `approval` and keep the same arguments.
 
 ```sh
 python3 "$host" upgrade "${restored:?}" "$@" --check '{"op":"verify"}' \
@@ -465,6 +465,77 @@ printf '%s' '{"op":"get","job":"A"}' | python3 "$host" observe "${restored:?}" "
 ```
 
 Review the job, total and current `contract` before a new decision. Use a new request ID for the write. Never attach a new contract to an old retry. This guard cannot reconstruct lost receipts.
+
+## Replace a booking or allocation in one request
+
+If a new booking conflicts, the caller should keep the old slot. A cancellation followed by another request leaves a gap during which someone else can take the resource. A revision check on the second request cannot undo the first one.
+
+Use the current `contract` and ticket from a reviewed grant or observation. Each example evaluates the change in Mica and hands the host one proposed state and one decision.
+
+* In the [allocation ledger](../../examples/transactions/total/allocations/main.mica), `resize` takes the desired **total** units for this job. Use a positive amount. A denial leaves the original grant intact. A mismatched job or ticket returns `stale`.
+* In the [checked ticket calendar](../../examples/transactions/tickets/checked/main.mica), `move` takes the full destination room and interval for the same ID. It checks the minimum gap against the other bookings. A conflict or invalid destination keeps the original. A stale booking ticket fails without a receipt.
+
+Run this from the repository root on two temporary stores. Each final request repeats the earlier rejection with its original ID and bytes.
+
+```sh
+python3 - <<'PY'
+from contextlib import closing
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from examples.transactions import host
+import json
+
+root = Path("examples/transactions")
+tickets = root / "tickets"
+
+def change(files, policy, probe, start, other, proposals):
+    with TemporaryDirectory() as tmp, host.application(files, context=True) as app:
+        store = Path(tmp) / "demo.sqlite"
+        host.initialize(store, app, host.encode(policy), check=host.encode(probe))
+        with closing(host.connect(store)) as db:
+            def submit(key, data):
+                return json.loads(host.submit(db, app, key, host.encode(data)))
+            first = submit("start", start)
+            second = submit("other", other)
+            for reply in (first, second):
+                if reply["result"]["event"] not in ("booked", "allocated"):
+                    raise ValueError(reply)
+            for key, data in proposals:
+                request = dict(data, ticket=first["result"]["ticket"], contract=first["contract"])
+                reply = submit(key, request)
+                print(key, reply["result"]["event"], reply["revision"])
+
+change(
+    [root / "total/allocations/main.mica"], {"limit": 8}, {"op": "verify"},
+    dict(op="take", job="A", units=4),
+    dict(op="take", job="B", units=4),
+    [
+        ("grow", dict(op="resize", job="A", units=5)),
+        ("shrink", dict(op="resize", job="A", units=3)),
+        ("grow", dict(op="resize", job="A", units=5)),
+    ],
+)
+
+def slot(op, name, start):
+    return dict(action=dict(op=op, id=name, room="R", start=start, end=start + 15))
+
+change(
+    [tickets / "checked/main.mica", tickets / "calendar.mica", root.parent / "apps/booking/rules.mica"],
+    {"gap": 5}, {"action": {"op": "verify", "id": "all"}},
+    slot("book", "A", 0),
+    slot("book", "B", 30),
+    [
+        ("near", slot("move", "A", 11)),
+        ("exact", slot("move", "A", 10)),
+        ("near", slot("move", "A", 11)),
+    ],
+)
+PY
+```
+
+Expect `grow denied 2`, `shrink resized 3`, then `grow denied 2` again. For bookings, expect `near conflict 2`, `exact moved 3`, then `near conflict 2` again. The last reply in each sequence is historical. Both stores remain at revision 3.
+
+A successful replacement issues a fresh ticket even for identical terms. Keep the new ticket. Use a new request ID only for a new decision. For existing stores, review the changed deployment before switching. The two examples each operate within one store. They do not coordinate separate stores or external writes.
 
 ## Check a field before saving it
 
