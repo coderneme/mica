@@ -50,6 +50,20 @@ fn script_session_switches_match_clap() {
 
 #[test]
 fn plain_invocations_match_clap() {
+    use clap::{CommandFactory, FromArgMatches};
+
+    // Reuse only the command definition. Each case still gets fresh
+    // matches, and the serial run uses the normal one-shot parser.
+    let serial = std::env::var_os("MICA_TEST_SERIAL").as_deref() == Some(OsStr::new("1"));
+    let mut command = Cli::command();
+    let mut parse = |argv: &[OsString]| {
+        if serial {
+            return Cli::try_parse_from(argv);
+        }
+        let mut matches = command.try_get_matches_from_mut(argv)?;
+        Cli::from_arg_matches_mut(&mut matches)
+    };
+
     let path = OsString::from_vec(vec![b'x', 0xff]);
     let digest = "AB".repeat(32);
     let batch = |tail: &[&str]| {
@@ -60,15 +74,9 @@ fn plain_invocations_match_clap() {
             .collect::<Vec<_>>()
     };
     for mut argv in [batch(&[&digest]), batch(&[&digest, "--receipts"])] {
-        assert_eq!(
-            Cli::plain(&argv).unwrap(),
-            Cli::try_parse_from(&argv).unwrap()
-        );
+        assert_eq!(Cli::plain(&argv).unwrap(), parse(&argv).unwrap());
         argv.push("--quote-wide-ints".into());
-        assert_eq!(
-            Cli::plain(&argv).unwrap(),
-            Cli::try_parse_from(&argv).unwrap()
-        );
+        assert_eq!(Cli::plain(&argv).unwrap(), parse(&argv).unwrap());
     }
     for argv in [
         batch(&[]),
@@ -81,7 +89,7 @@ fn plain_invocations_match_clap() {
         batch(&[&digest, "--input-sha256", &digest]),
     ] {
         assert!(Cli::plain(&argv).is_none());
-        assert!(Cli::try_parse_from(&argv).is_err());
+        assert!(parse(&argv).is_err());
     }
     // The exercise checker pins both the fixed rule and its input
     // array. Sessions approve each frame separately, never the stream.
@@ -122,10 +130,7 @@ fn plain_invocations_match_clap() {
         ]),
         run(&["--session", "--scripts", "--allow-select", "--summary-text"]),
     ] {
-        assert_eq!(
-            Cli::plain(&args).unwrap(),
-            Cli::try_parse_from(&args).unwrap()
-        );
+        assert_eq!(Cli::plain(&args).unwrap(), parse(&args).unwrap());
     }
     for args in [
         run(&[
@@ -148,7 +153,7 @@ fn plain_invocations_match_clap() {
         run(&["file", "--input-sha256", "xyz"]),
     ] {
         assert!(Cli::plain(&args).is_none(), "{args:?}");
-        assert!(Cli::try_parse_from(&args).is_err(), "{args:?}");
+        assert!(parse(&args).is_err(), "{args:?}");
     }
     // A mutually exclusive input must not cancel an explicit requirement.
     for tail in [
@@ -187,7 +192,7 @@ fn plain_invocations_match_clap() {
             .map(OsString::from)
             .collect::<Vec<_>>();
         assert!(Cli::plain(&args).is_none(), "{tail}");
-        assert!(Cli::try_parse_from(&args).is_err(), "{tail}");
+        assert!(parse(&args).is_err(), "{tail}");
     }
     for tail in [
         "serve",
@@ -203,11 +208,7 @@ fn plain_invocations_match_clap() {
             .chain(tail.split_ascii_whitespace())
             .map(OsString::from)
             .collect::<Vec<_>>();
-        assert_eq!(
-            Cli::plain(&args).unwrap(),
-            Cli::try_parse_from(&args).unwrap(),
-            "{tail}"
-        );
+        assert_eq!(Cli::plain(&args).unwrap(), parse(&args).unwrap(), "{tail}");
     }
     // Independently supplied bindings must remain attached to their stage.
     // Compare full parsed values, including both choices of integer format.
@@ -308,10 +309,7 @@ fn plain_invocations_match_clap() {
         ]),
     ] {
         for _ in 0..2 {
-            assert_eq!(
-                Cli::plain(&args).unwrap(),
-                Cli::try_parse_from(&args).unwrap()
-            );
+            assert_eq!(Cli::plain(&args).unwrap(), parse(&args).unwrap());
             args.push("--quote-wide-ints".into());
         }
     }
@@ -336,7 +334,7 @@ fn plain_invocations_match_clap() {
         pair(&["--pin", "--from-partials", "sum", "--arg", "x=1"]),
     ] {
         assert!(Cli::plain(&args).is_none(), "{args:?}");
-        assert!(Cli::try_parse_from(&args).is_err(), "{args:?}");
+        assert!(parse(&args).is_err(), "{args:?}");
     }
     // The full checker explains a missing upstream policy. A complete
     // merge with a policy must still take the request and TTL options.
@@ -360,11 +358,11 @@ fn plain_invocations_match_clap() {
         ]),
     ] {
         assert!(Cli::plain(&argv).is_none());
-        assert!(Cli::try_parse_from(argv).is_ok());
+        assert!(parse(&argv).is_ok());
     }
     let guarded = ["mica", "show", "one", "--request", "pinned"].map(OsString::from);
     assert!(Cli::plain(&guarded).is_none());
-    assert!(Cli::try_parse_from(&guarded).is_ok());
+    assert!(parse(&guarded).is_ok());
     for name in ["check", "run"] {
         for prefix in [vec!["mica", name], vec!["mica", "--home", "私有", name]] {
             let args = |tail: &[&str]| {
@@ -403,7 +401,7 @@ fn plain_invocations_match_clap() {
                 args(&["one", "--arg", "x=1", "--arg", "x=2"]),
             ] {
                 let plain = Cli::plain(&argv).unwrap();
-                assert_eq!(plain, Cli::try_parse_from(&argv).unwrap());
+                assert_eq!(plain, parse(&argv).unwrap());
                 // Global flags before and after the command must agree,
                 // including when a projection or a pin is requested.
                 for at in [prefix.len() - 1, prefix.len(), argv.len()] {
@@ -411,19 +409,16 @@ fn plain_invocations_match_clap() {
                     wide.insert(at, "--quote-wide-ints".into());
                     let parsed = Cli::plain(&wide).unwrap();
                     assert!(parsed.quote_wide_ints);
-                    assert_eq!(parsed, Cli::try_parse_from(&wide).unwrap());
+                    assert_eq!(parsed, parse(&wide).unwrap());
                 }
             }
 
             for argv in [args(&[flag, "--scripts"]), args(&["--scripts", flag])] {
                 if name == "check" {
-                    assert_eq!(
-                        Cli::plain(&argv).unwrap(),
-                        Cli::try_parse_from(&argv).unwrap()
-                    );
+                    assert_eq!(Cli::plain(&argv).unwrap(), parse(&argv).unwrap());
                 } else {
                     assert!(Cli::plain(&argv).is_none());
-                    assert!(Cli::try_parse_from(&argv).is_err());
+                    assert!(parse(&argv).is_err());
                 }
             }
             let mut bad_code = args(&["-e"]);
