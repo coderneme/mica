@@ -155,13 +155,21 @@ pub fn checked_arguments<'a, S: AsRef<str>>(
 fn parse_arguments<'a>(
     values: &'a [impl AsRef<str>],
     load: Option<Loader<'a>>,
+    candidate: Option<&mut Arguments<'a>>,
+) -> Result<Arguments<'a>> {
+    // Borrow both CLI strings and MCP string slices without copying values.
+    parse_pairs(&mut values.iter().map(AsRef::as_ref), load, candidate)
+}
+
+fn parse_pairs<'a>(
+    pairs: &mut dyn Iterator<Item = &'a str>,
+    load: Option<Loader<'a>>,
     mut candidate: Option<&mut Arguments<'a>>,
 ) -> Result<Arguments<'a>> {
     let mut args = BTreeMap::new();
     let mut bytes = 0;
     let mut bound_bytes = 0;
-    for value in values {
-        let pair = value.as_ref();
+    for pair in pairs {
         bytes += pair.len();
         ensure!(bytes <= LIMIT, "arguments exceed {LIMIT} bytes");
         let (key, text) = pair.split_once('=').context("expected name=value")?;

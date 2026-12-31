@@ -4666,6 +4666,36 @@ jsonl.require_row(.tool == "build",.stage == "release")"#;
         bind(&history(&shared, means, rows)?)?;
     }
 
+    // Conditional counts give a hit budget even when the group sizes
+    // are unknown. The first declaration can share the test charge.
+    let charges = r#"jsonl.require_row(.tool == "build",.stage == "test")
+jsonl.require_row(.tool == "build",.stage == "test",.units > 0)
+jsonl.require_row(.tool == "build",.stage == "release",.units > 0)"#;
+    let conditional = "jsonl.group_by(.tool,.units,.sum,all,count_if(.units > 0))";
+    let previous = history(charges, conditional, data)?;
+    let mut swapped = previous.clone();
+    assert_eq!(previous["top"][1]["key"], "build");
+    swapped["top"][0]["count"] = json!(2);
+    swapped["top"][1]["count"] = json!(1);
+    let checked = Template::compile(&format!(
+        "{conditional}\njsonl.above(.count,same_metric($prior))"
+    ))?;
+    let bind = |r: &Value| checked.bind(&[&format!("prior={r}")]);
+    bind(&previous)?;
+    let error = bind(&swapped).err().expect("two charges in one hit");
+    assert!(format!("{error:#}").contains("require_row 3 needs 2 hits for distinct .stage"));
+    bind(&previous)?;
+
+    // A release that may be a refund does not spend another hit.
+    let refunded = charges.replace(
+        r#".stage == "release",.units > 0"#,
+        r#".stage == "release""#,
+    );
+    let rows = br#"{"tool":"build","stage":"test","units":50}
+{"tool":"build","stage":"release","units":-10}
+{"tool":"lint","stage":"other","units":300}"#;
+    bind(&history(&refunded, conditional, rows)?)?;
+
     // A test or release can belong to either singleton. Do not assign
     // both to the first group that passes the individual checks.
     let either = stages.replace(".tool == \"build\",", "");

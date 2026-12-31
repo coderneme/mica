@@ -572,8 +572,14 @@ struct RowChecks {
 struct RequiredRow {
     index: usize,
     checks: RowChecks,
-    // Position and population of the only possible group seen so far.
-    only: Option<(usize, NonZeroU32)>,
+    only: Option<OnlyGroup>,
+}
+
+struct OnlyGroup {
+    index: usize,
+    size: Option<u32>,
+    // A conditional count can be known even when group size is not.
+    outcome: Option<(bool, u32)>,
     contribution: Option<Contribution>,
 }
 
@@ -596,57 +602,68 @@ fn check_required(rows: &[RequiredRow]) -> Result<()> {
     let mut seen = Vec::new();
     for row in rows {
         let index = row.index;
-        let Some((group, size)) = row.only else {
+        let Some(group) = &row.only else {
             bail!("reference require_row {index} cannot match any reported group");
         };
         let checks = &row.checks;
-        let mut note = |field, value, part: Option<&Contribution>| -> Result<()> {
-            let mut needed = 1;
-            let mut previous = 0i128;
-            for &(other, name, ref seen_value) in &seen {
-                if group == other && field == name {
-                    if &value == seen_value {
-                        return Ok(());
-                    }
-                    needed += 1;
-                    if let Exact::Int(n) = seen_value {
-                        previous += i128::from(*n);
+        // Deduplicate independently for the whole group, hits and misses.
+        // The same value may have been seen with an unknown outcome.
+        let all = group.size.map(|n| (None, n));
+        let subset = group.outcome.map(|(hit, n)| (Some(hit), n));
+        for (hit, size) in all.into_iter().chain(subset) {
+            let mut note = |field, value, part: Option<&Contribution>| -> Result<()> {
+                let mut needed = 1;
+                let mut previous = 0i128;
+                for &(other, side, name, ref seen_value) in &seen {
+                    if group.index == other && hit == side && field == name {
+                        if &value == seen_value {
+                            return Ok(());
+                        }
+                        needed += 1;
+                        if let Exact::Int(n) = seen_value {
+                            previous += i128::from(*n);
+                        }
                     }
                 }
-            }
-            ensure!(
-                needed <= size.get(),
-                "reference require_row {index} needs {needed} rows for distinct .{field} values in one group, found {size}"
-            );
-            if let Some(part) = part {
-                // Reserve each distinct amount once. Any remaining rows,
-                // including repeats, still have to supply the difference.
-                let left = i128::from(size.get() - needed);
-                let rest = i128::from(part.total) - previous - i128::from(part.amount);
-                let possible =
-                    left * i128::from(part.bounds.min)..=left * i128::from(part.bounds.max);
+                let kind = match hit {
+                    Some(true) => "hits",
+                    Some(false) => "misses",
+                    None => "rows",
+                };
                 ensure!(
-                    possible.contains(&rest),
-                    "reference require_row {index} cannot fit all required .{field} values in group sum {}",
-                    part.total
+                    needed <= size,
+                    "reference require_row {index} needs {needed} {kind} for distinct .{field} values in one group, found {size}"
                 );
+                if let Some(part) = part.filter(|_| hit.is_none()) {
+                    // Only the whole group has a known sum. Reserve each
+                    // distinct amount once, leaving the rest for other rows.
+                    let left = i128::from(size - needed);
+                    let rest = i128::from(part.total) - previous - i128::from(part.amount);
+                    let possible =
+                        left * i128::from(part.bounds.min)..=left * i128::from(part.bounds.max);
+                    ensure!(
+                        possible.contains(&rest),
+                        "reference require_row {index} cannot fit all required .{field} values in group sum {}",
+                        part.total
+                    );
+                }
+                seen.push((group.index, hit, field, value));
+                Ok(())
+            };
+            for c in &checks.text {
+                note(c.field.as_str(), Exact::Text(&c.value), None)?;
             }
-            seen.push((group, field, value));
-            Ok(())
-        };
-        for c in &checks.text {
-            note(c.field.as_str(), Exact::Text(&c.value), None)?;
-        }
-        // A later group may have overwritten the scratch bounds.
-        for (i, (c, (b, _))) in checks.fields.iter().zip(&checks.initial).enumerate() {
-            if let Some(part) = row
-                .contribution
-                .as_ref()
-                .filter(|_| checks.amount == Some(i))
-            {
-                note(c.field.as_str(), Exact::Int(part.amount), Some(part))?;
-            } else if b.min == b.max {
-                note(c.field.as_str(), Exact::Int(b.min), None)?;
+            // A later group may have overwritten the scratch bounds.
+            for (i, (c, (b, _))) in checks.fields.iter().zip(&checks.initial).enumerate() {
+                if let Some(part) = group
+                    .contribution
+                    .as_ref()
+                    .filter(|_| checks.amount == Some(i))
+                {
+                    note(c.field.as_str(), Exact::Int(part.amount), Some(part))?;
+                } else if b.min == b.max {
+                    note(c.field.as_str(), Exact::Int(b.min), None)?;
+                }
             }
         }
     }
@@ -1027,7 +1044,6 @@ impl Report<'_> {
                     index: i + 1,
                     checks,
                     only: None,
-                    contribution: None,
                 });
             }
         }
@@ -1270,36 +1286,54 @@ impl Report<'_> {
                     let Ok(Some(limits)) = row.checks.group_bounds(group, &key, amount) else {
                         return true;
                     };
-                    if let Some(test) = test {
+                    // A forced hit consumes one of the reported hits. For a miss
+                    // we also need the total number of rows in this group.
+                    let outcome = if let (Some(test), Some(hits)) = (test, hits) {
                         match test.outcome(group, &key, &row.checks, self.value.as_deref(), limits)
                         {
-                            Ok(Some(true)) if hits == Some(0) => return true,
-                            Ok(Some(false)) if size.is_some() && hits == size => return true,
+                            Ok(Some(true)) => Some((true, hits)),
+                            Ok(Some(false)) => {
+                                size.and_then(|n| n.checked_sub(hits)).map(|n| (false, n))
+                            }
+                            Ok(None) => None,
                             Err(_) => return true,
-                            _ => {}
                         }
-                    }
-                    // Only a single possible group with a known population
-                    // can force several contributions to fit together.
-                    if row.only.is_some() {
-                        return false;
-                    }
-                    let Some(n) = size else {
-                        return false;
+                    } else {
+                        None
                     };
+                    if matches!(outcome, Some((_, 0))) {
+                        return true;
+                    }
+                    // No group is forced if a second key can also supply this row.
+                    if row.only.is_some() || required == 1 {
+                        return false;
+                    }
                     // Save a forced amount before the next key overwrites
                     // the scratch bounds. An indicator sum counts hits.
-                    if required > 1 && limits.min == limits.max && row.checks.amount.is_some() {
-                        row.contribution = sum.filter(|_| !indicator).map(|total| Contribution {
+                    let contribution = if size.is_some()
+                        && limits.min == limits.max
+                        && row.checks.amount.is_some()
+                    {
+                        sum.filter(|_| !indicator).map(|total| Contribution {
                             amount: limits.min,
                             total,
                             bounds,
-                        });
-                    }
-                    if n >= required && row.contribution.is_none() {
+                        })
+                    } else {
+                        None
+                    };
+                    let outcome = outcome.filter(|&(_, n)| n < required);
+                    // Keep only limits that could rule out a combination.
+                    let size = size.filter(|&n| n < required || contribution.is_some());
+                    if size.is_none() && outcome.is_none() {
                         return false;
                     }
-                    row.only = Some((values.len(), n.try_into().expect("positive group size")));
+                    row.only = Some(OnlyGroup {
+                        index: values.len(),
+                        size,
+                        outcome,
+                        contribution,
+                    });
                     true
                 });
             }

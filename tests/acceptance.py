@@ -3126,6 +3126,36 @@ return report(run, review, reply)"""
         self.assertEqual([r["key"] for r in job["summary"]["top"]], ["build"])
         self.assertTrue(m.tool("resolve", id="amounts", request=job["request"], answer="review build")["committed"])
 
+        # Two different successful stages leave room for only one
+        # failure out of three. Moving the higher share would hide a rise.
+        failures = 'jsonl.group_by(.service,indicator(.status == "failed"),.mean,all)'
+        history = baseline('jsonl.require_row(.service == "api",.stage == "test",.status == "ok")\n'
+                           'jsonl.require_row(.service == "api",.stage == "release",.status == "ok")\n'
+                           + failures,
+                           b'{"service":"api","stage":"other","status":"failed"}\n'
+                           b'{"service":"api","stage":"test","status":"ok"}\n'
+                           b'{"service":"api","stage":"release","status":"ok"}\n'
+                           b'{"service":"web","stage":"other","status":"failed"}\n'
+                           b'{"service":"web","stage":"test","status":"failed"}\n'
+                           b'{"service":"web","stage":"release","status":"ok"}')
+        web, api = history["top"]
+        self.assertEqual((web["key"], web["sum"], api["key"], api["sum"]), ("web", 2, "api", 1))
+        wrong = dict(history, top=[dict(web, key="api"), dict(api, key="web")])
+        rule = failures + "\njsonl.above(.mean,same_metric($prior))\nawait llm.analyze()"
+        why = "reference require_row 2 needs 2 misses for distinct .stage"
+        self.assertIn(why, self.cli("check", "-e", rule, "--pin", "--arg", arg(wrong), code=1)["error"])
+        with self.assertRaisesRegex(ValueError, why):
+            m.tool("check", script=rule, args=[arg(wrong)], pin=True)
+        pin = self.cli("check", "-e", rule, "--pin", "--arg", arg(history))
+        self.assertEqual(m.tool("check", script=rule, args=[arg(history)], pin=True), pin)
+        (self.inputs / "failures.jsonl").write_bytes(
+            b'{"service":"api","status":"failed"}\n{"service":"api","status":"ok"}\n'
+            b'{"service":"api","status":"failed"}\n{"service":"web","status":"ok"}')
+        job = m.tool("submit", id="failures", input="failures.jsonl", program_sha256=pin["program_sha256"])
+        self.assertEqual(job["state"], "waiting")
+        self.assertEqual([r["key"] for r in job["summary"]["top"]], ["api"])
+        self.assertTrue(m.tool("resolve", id="failures", request=job["request"], answer="review api")["committed"])
+
         # The prior ceiling rules out any late calls, even though duration
         # is neither the key nor a subtotal. A false hit would hide today's
         # only late call and let the job complete without review.
