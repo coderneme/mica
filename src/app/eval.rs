@@ -104,11 +104,14 @@ impl<'a> Machine<'a> {
             _ if check::item(t).is_some() => {
                 let elem = check::item(t).unwrap();
                 let xs: Vec<&RawValue> = serde_json::from_str(raw).map_err(bad)?;
-                Value::Array(
-                    xs.into_iter()
-                        .map(|x| self.input(p, x.get(), elem, level + 1))
-                        .collect::<Result<_>>()?,
-                )
+                let mut values = Vec::new();
+                for x in xs {
+                    let value = self
+                        .input(p, x.get(), elem, level + 1)
+                        .map_err(|e| e.at_input(values.len()))?;
+                    values.push(value);
+                }
+                Value::Array(values)
             }
             _ => {
                 let Object(mut fields) = serde_json::from_str(raw).map_err(bad)?;
@@ -116,12 +119,16 @@ impl<'a> Machine<'a> {
                 let mut result = serde_json::Map::new();
                 for f in &def.fields {
                     let v = if let Some(x) = fields.remove(&f.name) {
-                        self.input(&def.pos, x.get(), &f.ty, level + 1)?
+                        self.input(&def.pos, x.get(), &f.ty, level + 1)
+                            .map_err(|e| e.at_input(f.name.as_str()))?
                     } else if let Some(default) = &f.default {
                         self.account(&def.pos, default, 0)?;
                         default.clone()
                     } else {
-                        return Err(def.pos.error("E_INPUT", format!("missing {t}.{}", f.name)));
+                        return Err(def
+                            .pos
+                            .error("E_INPUT", format!("missing {t}.{}", f.name))
+                            .at_input(f.name.as_str()));
                     };
                     self.charge(&def.pos, 32 + f.name.len())?;
                     result.insert(f.name.clone(), v);

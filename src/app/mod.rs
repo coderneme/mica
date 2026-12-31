@@ -29,6 +29,19 @@ struct Fault {
     impact: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     details: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    input_path: Option<Vec<Value>>,
+}
+
+impl Fault {
+    // Only failed input conversions build a path. Nesting is bounded at 32.
+    #[cold]
+    fn at_input(mut self: Box<Self>, part: impl Into<Value>) -> Box<Self> {
+        if let Some(path) = &mut self.input_path {
+            path.insert(0, part.into());
+        }
+        self
+    }
 }
 
 #[derive(clap::ValueEnum, Clone, Debug, PartialEq)]

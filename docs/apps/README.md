@@ -101,6 +101,19 @@ def run_reviewed(paths, approved, request):
         return host.invoke(entry, "run", request)
 ```
 
+## Locate invalid input
+
+This example intentionally fails before evaluating the booking operations.
+
+```sh
+printf '%s\n' '{"ops":[{"op":"get","id":"a"},{"op":"book","id":"b","room":"A","start":false,"end":30}]}' |
+  ./target/release/mica app run examples/apps/booking/main.mica --allow stdin
+```
+
+Read the JSON diagnostic on stderr. `E_INPUT` includes `"input_path":["ops",1,"start"]`. Follow declared field names and zero-based array indexes to find the second operation's start time. The source file, line and column still locate Mica code. Standard output stays empty.
+
+A missing required field includes its name. An unknown or duplicate key stops the path at the containing record. An empty path identifies the root, including input that could not be parsed. Check the original request before correcting it. A path describes a location, not the intended replacement value.
+
 ## Locate a rejected record
 
 Existing statements such as `fail "conflict";` still work. When several records can cause the same error, select the integers the caller may see. For example, declare `record Pair { prior: int, current: int }` in a module and use `fail "conflict", Pair { prior: 2, current: 3 };` in a function. The code remains `E_REJECT`. The following excerpt shows the extra diagnostic field.

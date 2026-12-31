@@ -299,6 +299,41 @@ fn main(x: Request) -> int { return x.order.amount + identity(x.order).amount; }
         rules.write_text(source)
         self.assertEqual(self.ok("test")["passed"], full)
 
+    def test_input_path_uses_the_declared_field(self):
+        self.entry = APPS / "decision/main.mica"
+        for field in ("minimum", "review_limit"):
+            data = host.encode(dict({"minimum": 1, "jsonl": "", "review_limit": 1}, **{field: False}))
+            error = self.refused("E_INPUT", "runtime", "run", data=data)
+            self.assertEqual(error["input_path"], [field])
+        missing = self.refused("E_INPUT", "runtime", "run", data=b'{"jsonl":""}')
+        self.assertEqual(missing["input_path"], ["minimum"])
+        rejected = self.refused("E_REJECT", "runtime", "run", data=b'{"minimum":-1,"jsonl":""}')
+        self.assertNotIn("input_path", rejected)
+
+    def test_input_path_locates_the_operation(self):
+        self.entry = APPS / "booking/main.mica"
+        for i in (0, 1):
+            for field in ("start", "end"):
+                ops = [{"id": name, "op": "get"} for name in ("a", "b")]
+                ops[i][field] = False
+                err = self.refused("E_INPUT", "runtime", "profile", "--quote-wide-ints",
+                                   data=host.encode({"ops": ops}))
+                self.assertEqual(err["file"], "rules.mica")
+                self.assertEqual(err["input_path"], ["ops", i, field])
+        missing = self.refused("E_INPUT", "runtime", "run", data=b'{"ops":[{"op":"get"}]}')
+        self.assertEqual(missing["input_path"], ["ops", 0, "id"])
+
+    def test_input_path_stops_at_the_known_container(self):
+        self.entry = APPS / "booking/main.mica"
+        for data, path in [(b'{"ops":[{"op":"get","id":"x","unknown":2}]}', ["ops", 0]),
+                           (b'{"ops":[{"op":"get","op":"book"}]}', ["ops", 0]),
+                           (b'{"ops":[null]}', ["ops", 0]), (b'{"ops":{}}', ["ops"]),
+                           (b'{"ops":[', []), (b'\xff', [])]:
+            error = self.refused("E_INPUT", "runtime", "run", data=data)
+            self.assertEqual(error["input_path"], path)
+        limited = self.refused("E_LIMIT", "runtime", "run", "--input-bytes", "1", data=b"{}")
+        self.assertNotIn("input_path", limited)
+
     def test_original_inputs_and_bad_tail(self):
         self.entry = APPS / "decision/main.mica"
         for name, minimum, expected in [("files", 8192, "clear"), ("files-grown", 8192, "review"),

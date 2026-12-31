@@ -101,6 +101,19 @@ def run_reviewed(paths, approved, request):
         return host.invoke(entry, "run", request)
 ```
 
+## 定位无效输入
+
+以下示例会在执行预约操作前失败。
+
+```sh
+printf '%s\n' '{"ops":[{"op":"get","id":"a"},{"op":"book","id":"b","room":"A","start":false,"end":30}]}' |
+  ./target/release/mica app run examples/apps/booking/main.mica --allow stdin
+```
+
+从标准错误读取 JSON 诊断。`E_INPUT` 中的 `"input_path":["ops",1,"start"]` 指向第二笔操作的起始时间。字段名来自声明，数组下标从 0 开始。原有的文件、行和列仍指向 Mica 源码。标准输出保持为空。
+
+缺少必填字段时，路径包含该字段名。遇到未知键或重复键时，路径停在所在记录。空路径表示根输入，包括无法解析的情况。修正前仍要核对原始请求，路径无法说明用户想填的值。
+
 ## 指出需要修正的记录
 
 原来的 `fail "conflict";` 仍然可用。如果同一错误可能涉及不同记录，在 `fail` 后列出允许交给调用者的整数。例如在模块中声明 `record Pair { prior: int, current: int }`，在函数中写 `fail "conflict", Pair { prior: 2, current: 3 };`。错误码仍为 `E_REJECT`，诊断会多出一个字段。
