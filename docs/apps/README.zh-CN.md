@@ -655,6 +655,12 @@ printf '%s' '{"op":"cancel","id":"b"}' | python3 "$host" submit "$store" late --
 
 查询用新请求号。提交时带上实际核对过的 `ticket`，不要猜号或自动换成最新序号。序号只在同一库的连续历史中标识一笔预约，访问权限仍由宿主决定。不可跨库、跨备份恢复或跨规则沿用。此入口有独立状态格式，尚无升级核验。决定依赖整个库时仍应使用[版本条件](#只修改刚刚查看的版本)。运行 `python3 tests/apps/e2e.py BookingTickets` 可连同 [Mica 测试](../../examples/transactions/tickets/tests.mica)一起复核。
 
+### 用两笔有效预约核对取消
+
+同时保留甲乙两笔预约。拿甲的 ID 和乙的编号尝试取消，要求调用失败且不生成回执。再用甲自己的编号取消，核对完整答复、保留的乙和最后发出的编号。如果只试一个未发出的编号，测试就会漏掉仅凭编号删掉乙的实现。
+
+[普通入口](../../examples/transactions/tickets/tests.mica)和[核验入口](../../examples/transactions/tickets/checked/tests.mica)的测试都用了 `!recover(returned(call), false)`。先求出实参，只要正常返回，哪怕结果写着 `stale`，`returned` 都会得到真。只有 Mica 主动拒绝才取备用值。配合一次成功取消，还能发现一律拒绝的实现。升级时若用 `--suite` 选取新版测试，须重新预览核准。
+
 ## 更换规则后重新核对预约
 
 如果取消决定同时取决于预约和规则，选择[可核验的序号入口](../../examples/transactions/tickets/checked/main.mica)。两种序号入口共用[预约模块](../../examples/transactions/tickets/calendar.mica)。保留实际部署的全部原件。旧版两文件示例创建的库需要核准升级，回退仍用那两份原件。

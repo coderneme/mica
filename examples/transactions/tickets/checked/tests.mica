@@ -20,6 +20,9 @@ test require_review_after_restore {
         && submit([], policy, current) == original;
 }
 
+// A rejected call must stop before it returns any result to the host.
+fn returned(answer: Outcome) -> bool { return true; }
+
 test keep_gap_and_ticket_checks {
     let policy: CheckedPolicy = CheckedPolicy { gap: 5, recovery_id: "restore-2" };
     let a: Op = Op { op: "book", id: "a", room: "A", start: 0, end: 15 };
@@ -28,13 +31,21 @@ test keep_gap_and_ticket_checks {
     let first: Outcome = submit([], policy, Intent { action: a, contract: "current" });
     let conflict: Outcome = submit(first.state, policy, Intent { action: b, contract: "current" });
     let lookup: Intent = Intent { action: Op { op: "get", id: "a" } };
-    let wrong: Intent = Intent { action: Op { op: "cancel", id: "a" }, ticket: 2, contract: "current" };
+    let both: Outcome = submit(conflict.state, policy, Intent { action: exact, contract: "current" });
+    let cancel: Op = Op { op: "cancel", id: "a" };
+    let wrong: Intent = Intent { action: cancel, ticket: 2, contract: "current" };
+    let right: Intent = Intent { action: cancel, ticket: 1, contract: "current" };
+    let kept: Calendar = Calendar { issued: 2, live: [Slot { ticket: 2, booking: exact }] };
     return conflict.state == first.state && conflict.result == [Reply { event: "conflict" }]
-        && submit(conflict.state, policy, Intent { action: exact, contract: "current" }).result
-            == [Reply { event: "booked", ticket: 2, room: "A", start: 20, end: 30 }]
+        && both.result == [Reply { event: "booked", ticket: 2, room: "A", start: 20, end: 30 }]
         && submit(first.state, policy, lookup).result
             == [Reply { event: "present", ticket: 1, room: "A", start: 0, end: 15 }]
-        && recover(submit(first.state, policy, wrong).review, "stopped") == "stopped";
+        && !recover(returned(submit(first.state, policy, wrong)), false)
+        && !recover(returned(submit(both.state, policy, wrong)), false)
+        && !recover(returned(submit(both.state, policy, Intent { action: cancel, ticket: 1 })), false)
+        && submit(both.state, policy, right) == Outcome {
+            state: [kept], result: [Reply { event: "cancelled", ticket: 1, room: "A", start: 0, end: 15 }]
+        };
 }
 
 test review_gap_after_cancellation {

@@ -655,6 +655,12 @@ The lookup returns `present`, ticket 1, room A and minutes 0–15 at revision 1.
 
 Use a fresh lookup ID and send the ticket you actually reviewed. Never guess it or refresh it automatically. The ticket identifies one booking within an uninterrupted store history. The host still controls access. Do not carry tickets across stores, restored copies or changes of rules. This entry has its own state format and no upgrade check. Use [the revision condition](#act-on-the-revision-you-reviewed) when the decision depends on the whole store. Run `python3 tests/apps/e2e.py BookingTickets` to include the [Mica tests](../../examples/transactions/tickets/tests.mica).
 
+### Test a cancellation against two live tickets
+
+Keep bookings A and B active together. Try to cancel A using B's ticket. Require a failure before the host can save a receipt. Then cancel A with its own ticket and check the full reply and the remaining calendar, including the last issued number. A test with only an unused number would miss an implementation that selects B by ticket alone.
+
+Both [plain](../../examples/transactions/tickets/tests.mica) and [checked](../../examples/transactions/tickets/checked/tests.mica) tests use `!recover(returned(call), false)` for this distinction. `returned` evaluates its argument and yields true for any normal return, even a reply labelled `stale`. Only a Mica rejection takes the fallback. Pair this check with a successful cancellation so that rejecting every request also fails the test. A preview with the revised `--suite` needs a new approval.
+
 ## Review tickets under a new policy
 
 Use the [checked ticket entry](../../examples/transactions/tickets/checked/main.mica) when a cancellation must match both the booking and the rules you reviewed. Both ticket entries import [the same calendar](../../examples/transactions/tickets/calendar.mica). Keep the exact files of any running deployment. A store created with the earlier two-file example needs a reviewed upgrade. Keep those two files for rollback.

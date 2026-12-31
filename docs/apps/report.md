@@ -16,6 +16,12 @@ The application work started at `f57a14c` and was integrated with `34c08ad`. Its
 
 The integrated CLI replayed both policies on one build. Each implementation passed 14 baseline and 23 final cases. Replay checks the source manifest, application files, test names, case IDs, failure codes and binary stability within the run. Different machines can produce different binary digests. Historical timings below describe the development branch.
 
+## 核对预约编号归属 / Check which booking owns the ticket
+
+`39b38de` 的正常规则保留了正确的预约。在副本中把 `calendar.mica` 的取消条件缩为 `slot.ticket == ticket`，两个入口的 Mica 测试仍通过。用第一笔的 ID 配第二笔的编号，实际被取消的是第二笔。另一个只在核验入口拒绝所有取消的候选也通过了升级预览。[两笔有效预约的正反检查](README.zh-CN.md#用两笔有效预约核对取消)使三次错误放行都被拦住。原业务代码、宿主和编译器未改。
+
+Run `python3 tests/apps/e2e.py BookingTickets` after building the release CLI. Across the two entries, the [cancellation tests](README.md#test-a-cancellation-against-two-live-tickets) accept both original programs and reject candidates that use just the ID or just the ticket. They also catch a checked entry that refuses all cancellations. The checked upgrade preview rejected all three incorrect candidates when supplied with the new suite. The plain entry has no upgrade review.
+
 ## 拒绝详情保留一个单位的差额 / Preserve a one-unit excess
 
 在 `635983e`，示例宿主已能按 `--quote-wide-ints` 交付成功结果。提交和观察失败时，双精度客户端仍可能把总额和限额读成相等。[拒绝详情](README.zh-CN.md#精确读取拒绝详情中的金额)沿用成功回执的整数格式，默认交付保持原样。测试分别核对两种输出以及拒绝前后的数据库字节。
