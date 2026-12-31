@@ -709,6 +709,68 @@ pub fn stdio(home: &Path, wait: Duration, integers: JsonIntegers) -> Result<()> 
     )
 }
 
+// Decode a frame once. Building a plain Value first would silently keep
+// the last input, digest or tool name when a sender repeats a field.
+struct Frame(Value);
+
+impl<'de> Deserialize<'de> for Frame {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        de.deserialize_any(Fields).map(Self)
+    }
+}
+
+struct Fields;
+
+impl<'de> serde::de::Visitor<'de> for Fields {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("JSON with unique object fields")
+    }
+
+    fn visit_map<M: serde::de::MapAccess<'de>>(self, mut map: M) -> Result<Value, M::Error> {
+        let mut object = serde_json::Map::new();
+        while let Some((key, Frame(value))) = map.next_entry()? {
+            if object.insert(key, value).is_some() {
+                return Err(serde::de::Error::custom("duplicate object field"));
+            }
+        }
+        Ok(Value::Object(object))
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+        let mut array = Vec::new();
+        while let Some(Frame(value)) = seq.next_element()? {
+            array.push(value);
+        }
+        Ok(Value::Array(array))
+    }
+
+    fn visit_unit<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_bool<E>(self, value: bool) -> Result<Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_i64<E>(self, value: i64) -> Result<Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_u64<E>(self, value: u64) -> Result<Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_f64<E>(self, value: f64) -> Result<Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_str<E>(self, value: &str) -> Result<Value, E> {
+        Ok(value.into())
+    }
+}
+
 fn serve(mut jobs: Jobs<'_>, mut reader: impl BufRead, mut writer: impl Write) -> Result<()> {
     let mut phase = Phase::default();
     let mut preflight = Preflight::default();
@@ -724,7 +786,12 @@ fn serve(mut jobs: Jobs<'_>, mut reader: impl BufRead, mut writer: impl Write) -
         }
         ensure!((n as u64) <= MAX_FRAME, "MCP frame too large");
         let reply = match serde_json::from_slice(&line) {
-            Ok(v) => dispatch(&mut jobs, v, &mut phase, &mut preflight),
+            Ok(Frame(v)) => dispatch(&mut jobs, v, &mut phase, &mut preflight),
+            Err(e) if e.is_data() => {
+                // Even the request ID and the name of a new check may be ambiguous.
+                preflight = Preflight::default();
+                Some(error(&Value::Null, -32600, "duplicate object field"))
+            }
             Err(_) => Some(error(&Value::Null, -32700, "invalid JSON")),
         };
         if let Some(r) = reply {
@@ -812,6 +879,24 @@ mod tests {
 
     #[test]
     fn batch_bounds() -> Result<()> {
+        // Reject a repeated name at any depth. Equal names in separate
+        // objects are independent. Keep signed and unsigned integers exact.
+        for json in [
+            r#"{"id":1,"id":1}"#,
+            r#"{"params":{"arguments":{"pin":true,"pin":false}}}"#,
+            r#"{"jobs":[{"id":"a","\u0069d":"b"}]}"#,
+        ] {
+            assert!(
+                matches!(serde_json::from_slice::<Frame>(json.as_bytes()), Err(e) if e.is_data())
+            );
+        }
+        let json = br#"[{"id":-9223372036854775808},{"id":18446744073709551615},true,null,0.5]"#;
+        let Frame(value) = serde_json::from_slice(json)?;
+        assert_eq!(
+            value,
+            json!([{"id":i64::MIN},{"id":u64::MAX},true,null,0.5])
+        );
+
         // Check list shape and the length guard without submitting any jobs.
         assert!(batch_jobs(&json!([["a", "ci.jsonl"]])).is_err());
         let oversized = Value::Array(vec![Value::Null; MAX_BATCH_JOBS + 1]);

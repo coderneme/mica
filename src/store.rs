@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, value::RawValue, Value};
 use std::{
     collections::{BTreeMap, HashSet},
+    io::{self, IoSlice, Write},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -85,19 +86,6 @@ fn group_inputs(jobs: &[Job], limit: usize) -> Result<Vec<(&str, Vec<usize>)>> {
     Ok(by_input.into_iter().collect())
 }
 
-#[derive(Serialize)]
-struct Item<'a> {
-    id: &'a str,
-    input: &'a str,
-    summary: &'a RawValue,
-}
-
-#[derive(Serialize)]
-struct Report<'a> {
-    input_scans: usize,
-    items: Vec<Item<'a>>,
-}
-
 // Keep one encoded summary per input. Only indices live per manifest entry.
 // Publish a single report once every input has succeeded and the slot is free.
 pub fn run_manifest(
@@ -106,14 +94,16 @@ pub fn run_manifest(
     plan: &plan::Plan,
     jobs: &[Job],
     integers: JsonIntegers,
-) -> Result<String> {
+    mut output: impl Write,
+) -> Result<()> {
     let groups = group_inputs(jobs, 100)?;
     ensure!(
         jobs.iter().all(|job| job.request.is_none()),
         "run --manifest does not create requests"
     );
     let mut summaries = Vec::with_capacity(groups.len());
-    let mut positions = vec![0; jobs.len()];
+    // (summary index, end of encoded job label) in caller order.
+    let mut positions = vec![(0, 0); jobs.len()];
     {
         let _inputs = storage::admit(home, None)?;
         let _grant = slots::acquire(home, 1, wait)?;
@@ -135,24 +125,49 @@ pub fn run_manifest(
                     .0
             };
             for i in indices {
-                positions[i] = summaries.len();
+                positions[i].0 = summaries.len();
             }
             summaries.push(RawValue::from_string(summary)?);
         }
     }
-    let items = jobs
-        .iter()
-        .zip(positions)
-        .map(|(job, i)| Item {
-            id: &job.id,
-            input: &job.input,
-            summary: &summaries[i],
-        })
-        .collect();
-    Ok(serde_json::to_string(&Report {
-        input_scans: summaries.len(),
-        items,
-    })?)
+    // Write each checked summary by reference. Encode all job-specific
+    // fields before publishing any part of the reply.
+    let mut labels = Vec::with_capacity(
+        jobs.iter()
+            .map(|j| j.id.len() + j.input.len() + 32)
+            .sum::<usize>()
+            + 32,
+    );
+    write!(labels, "{{\"input_scans\":{},\"items\":[", summaries.len())?;
+    for (n, job) in jobs.iter().enumerate() {
+        if n != 0 {
+            labels.extend_from_slice(b"},");
+        }
+        labels.extend_from_slice(b"{\"id\":");
+        serde_json::to_writer(&mut labels, &job.id)?;
+        labels.extend_from_slice(b",\"input\":");
+        serde_json::to_writer(&mut labels, &job.input)?;
+        labels.extend_from_slice(b",\"summary\":");
+        positions[n].1 = labels.len();
+    }
+    let mut pieces = Vec::with_capacity(2 * jobs.len() + 1);
+    let mut start = 0;
+    for (i, end) in positions {
+        pieces.push(IoSlice::new(&labels[start..end]));
+        pieces.push(IoSlice::new(summaries[i].get().as_bytes()));
+        start = end;
+    }
+    pieces.push(IoSlice::new(b"}]}\n"));
+    let mut rest = &mut pieces[..];
+    while !rest.is_empty() {
+        match output.write_vectored(rest) {
+            Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero).into()),
+            Ok(n) => IoSlice::advance_slices(&mut rest, n),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(output.flush()?)
 }
 
 pub struct Store {

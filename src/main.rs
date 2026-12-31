@@ -605,7 +605,22 @@ fn file(path: &Path, limit: usize) -> Result<String> {
     bounded(f, limit)
 }
 fn read_manifest(path: &Path) -> Result<Vec<Job>> {
-    Ok(serde_json::from_str(&file(path, 256 * 1024)?)?)
+    let text = file(path, 256 * 1024)?;
+    // A positional pair could swap the job ID and input and still name
+    // a valid file. Keep the original object so duplicate fields fail.
+    let items: Vec<&serde_json::value::RawValue> = serde_json::from_str(&text)?;
+    items
+        .into_iter()
+        .enumerate()
+        .map(|(i, item)| {
+            ensure!(
+                item.get().starts_with('{'),
+                "manifest job {} must be an object",
+                i + 1
+            );
+            serde_json::from_str(item.get()).with_context(|| format!("manifest job {}", i + 1))
+        })
+        .collect()
 }
 
 fn read_parts(path: &Path, expected: Option<&InputSha256>) -> Result<PartList> {
@@ -918,9 +933,14 @@ fn execute(cli: Cli, integers: JsonIntegers) -> Result<Option<Value>> {
             storage::prepare_dir(&cli.home, "home")?;
             if let Some(path) = manifest {
                 let plan = local.into_report()?;
-                let output =
-                    store::run_manifest(&cli.home, wait, &plan, &read_manifest(&path)?, integers)?;
-                println!("{output}");
+                store::run_manifest(
+                    &cli.home,
+                    wait,
+                    &plan,
+                    &read_manifest(&path)?,
+                    integers,
+                    io::stdout(),
+                )?;
                 return Ok(None);
             }
             let output = if inputs {

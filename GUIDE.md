@@ -2157,6 +2157,8 @@ A [release cutoff](#reading-integers-forwarded-by-a-host) can also be rounded **
 
 A digest identifies a program. The host still approves its behavior, the input, job ID and any deadline separately. [Check the input bytes](#check-the-input-approved-by-the-host) when needed. Existing jobs retain their request keys. For [wide integers](#passing-large-integers-between-languages), use `--quote-wide-ints` at check and execution and inspect bounds exactly. A digest cannot repair a rounded value the host already accepted.
 
+In an MCP request, use each field name once per JSON object, including inside lists. For example, two values for `input` can point to different files. A repeated name, even with different JSON escapes, makes the whole request ambiguous. Mica returns error `-32600` with a null ID, skips the tool and clears the session’s checked program. Check again before using a pin.
+
 ### Record request IDs before submission
 
 Change two charges from 6 and 4 to 7 and 3. After a refund of 2, `build` still has three entries and a net usage of 8. The reports are identical. If you lose the submission receipt and the file changes, submitting again checks the current file. Predict the request ID at approval time to check the original job later without another scan.
@@ -2650,6 +2652,8 @@ The result is `[{"key":"build","sum":8}]`. Both `run --parts` and `submit --part
 
 ### One script, several files
 
+Each entry in `run --manifest`, `batch` or `mica_batch` must be a JSON object with unique field names. Give the job ID and filename as `{"id":"one","input":"files.jsonl"}`. Mica rejects positional arrays before scanning or saving jobs. Swapping two strings could select a different file.
+
 To return several results at once, use the same JSON list as `batch`. Here two callers want a count of the same file. Continue in the shell above.
 
 ```sh
@@ -2657,7 +2661,7 @@ printf '%s\n' '[{"id":"one","input":"files.jsonl"},{"id":"two","input":"files.js
 mica_files run examples/files.mica --manifest "$FILES_HOME/list.json"
 ```
 
-Expect `input_scans: 1` and two entries in `items`, each with its own `id`, `input` and `summary`. Mica takes one scan slot, reads each distinct filename in `inputs/` once and returns results in list order. A failed scan produces no output on stdout. IDs belong to this call only. Reusing a stored ID has no effect on that job.
+Expect `input_scans: 1` and two entries in `items`, each with its own `id`, `input` and `summary`. Mica takes one scan slot, reads each distinct filename in `inputs/` once and returns results in list order. A failed scan produces no output on stdout. Mica checks all input digests before writing any result and reuses one encoded summary per file. Wait for a successful exit and a complete JSON report before acting on any item. IDs belong to this call only. Reusing a stored ID has no effect on that job.
 
 You can start with just a home and its `inputs/` directory. The command creates lock files and checks the total size of the inputs. It reads the limit from an existing format 3, 4 or 5 database in read-only mode or uses 256 MiB when no database exists. It never creates a database. Use `batch` for scripts with `await` or when you need to reopen the results later.
 

@@ -907,6 +907,42 @@ class Acceptance(unittest.TestCase):
         self.assertFalse((root / "jobs.sqlite").exists())
         self.assertEqual([r["summary"]["top"][0]["key"] for r in expected], ["rust", "js", "rust"])
 
+        # Interleave references to the same two summaries in caller order.
+        # Verify the complete wire format, then break only the last pin.
+        from hashlib import sha256
+        pins = {name: sha256((inputs / name).read_bytes()).hexdigest()
+                for name in ("a.jsonl", "b.jsonl")}
+        many, items = [], []
+        for i in range(98):
+            index = (i + 1) % 2
+            job = dict(jobs[index], id=f"build-{i}")
+            many.append(dict(job, input_sha256=pins[job["input"]]))
+            items.append(dict(job, summary=expected[index]["summary"]))
+        path.write_text(json.dumps(many))
+        cmd = [EXE, "--home", root, "run", script, "--manifest", path]
+        wire = json.dumps(dict(input_scans=2, items=items), separators=(",", ":"))
+        self.assertEqual(sp.check_output(cmd), (wire + "\n").encode())
+        many[-1]["input_sha256"] = "0" * 64
+        path.write_text(json.dumps(many))
+        failed = sp.run(cmd, capture_output=True)
+        self.assertEqual((failed.returncode, failed.stdout), (1, b""))
+        self.assertIn("job build-97: input SHA-256 mismatch", json.loads(failed.stderr)["error"])
+
+        # Both positions can be valid filenames. The wrong order would
+        # silently attach the Rust result to the JavaScript input.
+        for ambiguous in (["a.jsonl", "b.jsonl"], ["b.jsonl", "a.jsonl"]):
+            path.write_text(json.dumps([jobs[0], ambiguous]))
+            for opts in (["run", script, "--manifest", path], ["batch", path, "--script", script]):
+                failed = sp.run([EXE, "--home", root, *opts], capture_output=True)
+                self.assertEqual((failed.returncode, failed.stdout), (1, b""))
+                self.assertIn("manifest job 2 must be an object", json.loads(failed.stderr)["error"])
+                self.assertFalse((root / "jobs.sqlite").exists())
+        path.write_text(r'[{"id":"a","input":"a.jsonl"},{"id":"b","input":"b.jsonl","\u0069nput":"a.jsonl"}]')
+        failed = sp.run(cmd, capture_output=True)
+        self.assertEqual((failed.returncode, failed.stdout), (1, b""))
+        self.assertIn("manifest job 2: duplicate field", json.loads(failed.stderr)["error"])
+        path.write_text(json.dumps(jobs))
+
         # A label in a transient report is local to this invocation.
         pending = self.cli("submit", "z", self.fixture.name)
         for name in ("a.jsonl", "b.jsonl"):
@@ -1364,7 +1400,21 @@ return report(run, review, reply)'''
                 m.tool("check", **(requested | invalid))
             with self.assertRaisesRegex(ValueError, "no matching pinned report"):
                 m.tool("submit", **job, program_sha256=key)
+        # A relay can write the same field twice, including via a JSON
+        # escape. Do not predict a request using only the last filename.
         m.tool("check", **requested)
+        params = dict(name="mica_check", arguments=dict(**requested, requests=[job]))
+        check = frame("tools/call", params, "ambiguous")
+        for repeated in (b'"input"', br'"\u0069nput"'):
+            invalid = check.replace(b'"input":', b'"input":"other.jsonl",' + repeated + b':')
+            m.p.stdin.write(invalid)
+            m.p.stdin.flush()
+            reply = json.loads(m.p.stdout.readline())
+            self.assertIsNone(reply["id"])
+            self.assertEqual(reply["error"]["code"], -32600)
+            with self.assertRaisesRegex(ValueError, "no matching pinned report"):
+                m.tool("submit", **job, program_sha256=key)
+            self.assertEqual(m.tool("check", **requested), rule)
         m.close()
         restarted = MCP(self.args)
         self.addCleanup(restarted.close)
