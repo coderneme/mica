@@ -161,6 +161,31 @@ When a test returns `false`, `E_TEST` still points to the test declaration. Look
 
 If Mica reports an error while checking or running the selected suite, the host adds `suite_sha256` to `E_TRANSACTION` (also available as `ApplicationError.suite_sha256` in Python). It identifies the file supplied for this test run. A conflict inside a test can have the same message and positions as a conflict in stored bookings. Only use positions to look up stored records when the error includes `review` and the revision and state digest still match. If neither field is present, the message alone cannot identify a snapshot.
 
+### Submit under the reviewed policy
+
+A queued booking can outlive a change from a 15-minute gap to five minutes. To allow changes in other rooms while keeping the reviewed rules, bind the request to the deployment and the exact configuration bytes.
+
+Continue with the test store above after approval. Check the committed change against the reviewed preview. Copy its `target` and `target_config` into shell variables of the same names. Keep those values with the request. Never refresh them automatically on retry.
+
+```sh
+python3 "$host" change-receipt "$store" "${approval:?}"
+```
+
+This example records a conflict and closes the immediate rollback window.
+
+```sh
+near='{"op":"book","id":"near","room":"A","start":19,"end":30}'
+set -- "$dir/checked/main.mica" examples/apps/booking/rules.mica examples/apps/booking/state.mica
+printf '%s' "$near" | python3 "$host" submit "$store" queued "$@" --if-policy "${target:?}" "${target_config:?}"
+printf '%s' "$near" | python3 "$host" receipt "$store" queued --if-policy "$target" "$target_config"
+```
+
+Both replies show `conflict` at revision 2 with the two digests in `if_policy`. A new request with a stale policy stops before evaluation and creates no receipt. On retry, keep the original ID, request bytes and all conditions. Use the active application for submission. Read-only `receipt` needs no application. Each supplied filter checks the original receipt. Older receipts without policy evidence remain readable without that filter and cannot satisfy it.
+
+A restored policy can match again. Also use `--if-revision` when intermediate state changes must invalidate the decision. Keep using the same trusted store. These digests identify rules across stores and grant no authority.
+
+Pass `if_policy=(target, target_config)` to Python’s `host.submit`, `host.replay` or `host.receipt`. The optional evidence counts toward the reply limit. Existing applications need no source or database changes.
+
 ## Run the files you reviewed
 
 Changing `a.room == b.room` to `a.room != b.room` leaves the module names, byte count and static check output unchanged. The edited rule can accept two overlapping bookings. If the source directory can change, use the [example host](../../examples/transactions/host.py) to identify a specific deployment.
@@ -349,9 +374,9 @@ The condition covers the entire store, starting at revision 0. A different room 
 
 A guarded response includes `if_revision`. Retry with the original request ID, bytes and condition. The host checks for a committed receipt first, so even an operation that advanced the revision can replay its original response. Read-only `receipt` still retrieves history using the request ID and original bytes.
 
-To verify a particular request, add `--if-revision N` to `receipt` for the **original condition** or `--unguarded` if the original submission had none. A cancellation reviewed at revision 1 can return revision 2. Use `--if-revision 1` to confirm that decision even if the store has since reached revision 3. A mismatch leaves stdout empty. Both `submit` and `receipt` reject repeated conditions, even when the numbers agree.
+To verify a particular request, add `--if-revision N` to `receipt` for the **original condition** or `--unguarded` to require that the original submission had no revision condition. A cancellation reviewed at revision 1 can return revision 2. Use `--if-revision 1` to confirm that decision even if the store has since reached revision 3. A mismatch leaves stdout empty. Both `submit` and `receipt` reject repeated conditions, even when the numbers agree.
 
-In Python use `host.replay(db, key, raw, if_revision)` on a read-only connection, passing `None` for an unguarded request. It returns the receipt bytes or `None` for an unknown ID and raises `ValueError` on mismatch. Use `host.receipt(db, key, raw)` for history regardless of condition. Neither operation establishes the current booking status.
+In Python use `host.replay(db, key, raw, if_revision)` on a read-only connection, passing `None` for a request without a revision condition. Include `if_policy` if originally supplied. It returns the receipt bytes or `None` for an unknown ID and raises `ValueError` on mismatch. Use `host.receipt(db, key, raw)` for history regardless of condition. Neither operation establishes the current booking status.
 
 ## Cancel the booking you reviewed
 

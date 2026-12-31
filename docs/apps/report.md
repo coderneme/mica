@@ -16,6 +16,12 @@ The application work started at `f57a14c` and was integrated with `34c08ad`. Its
 
 The integrated CLI replayed both policies on one build. Each implementation passed 14 baseline and 23 final cases. Replay checks the source manifest, application files, test names, case IDs, failure codes and binary stability within the run. Different machines can produce different binary digests. Historical timings below describe the development branch.
 
+## 排队时规则变化 / A policy change while queued
+
+用同一个程序分别把间隔从 15 分钟改成 5 分钟和反向调整。八次请求中有两次决定会改变。指定 `--if-policy` 后，八次都在执行前停止。另八次只改其他房间，按原规则放行五次、判定冲突三次。直接要求旧版本会拦下全部十六次。重试能取回原冲突决定。没有记录条件的回执不能事后补证。两种交付格式仍须在写入前满足字节上限。
+
+Changing the gap from 15 minutes to five or back would reverse two of eight decisions. A policy condition stopped all eight requests before execution. When only another room changed, five bookings succeeded and three conflicted under the reviewed rules. Requiring the earlier state revision stopped all sixteen. A retry returns the original conflict. The host cannot infer missing policy evidence from today's configuration. Both delivery formats must still fit the response budget before commit.
+
 ## 调用函数时复用参数 / Reuse values across calls
 
 预约规则会把整个预约簿交给辅助函数。现在传入局部变量时，函数可直接读取该值。重新赋值只替换局部绑定。`test_rebinding_one_argument_keeps_its_alias_and_the_caller` 将同一列表传两次，先排序，再给第一个参数追加元素。另一个参数和调用方仍看到原列表。执行仍需 26 步、调用深度 3。预算少一个单位仍拒绝。

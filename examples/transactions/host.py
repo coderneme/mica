@@ -179,14 +179,42 @@ def _delivery(response, quote_wide_ints):
     return rendered
 
 
-def receipt(db, key, raw, *, quote_wide_ints=False):
+# A history lookup may omit a filter. A retry must match even an absent condition.
+_ANY = object()
+
+
+def _policy(pair):
+    if pair is None:
+        return None
+    if isinstance(pair, list):
+        pair = tuple(pair)
+    if (not isinstance(pair, tuple) or len(pair) != 2
+            or not all(type(v) is str and re.fullmatch(r"[0-9a-f]{64}", v) for v in pair)):
+        raise ValueError("policy requires complete deployment and configuration digests")
+    return {"deployment": pair[0], "config": pair[1]}
+
+
+def _receipt(db, key, raw, revision, policy, quote_wide_ints):
     raw = input_bytes(raw, "request", INPUT_LIMIT)
     found = db.execute("SELECT request,response FROM receipts WHERE id=?", (key,)).fetchone()
     if found is None:
         return None
     if found[0] != raw:
         raise ValueError("request ID already used with different bytes")
+    if revision is not _ANY or policy is not _ANY:
+        saved = json.loads(found[1])
+        if revision is not _ANY and saved.get("if_revision") != revision:
+            raise ValueError("request ID already used with a different revision condition")
+        if policy is not _ANY and saved.get("if_policy") != policy:
+            raise ValueError("request ID already used with a different policy condition")
     return _delivery(found[1], quote_wide_ints)
+
+
+def receipt(db, key, raw, *, if_revision=_ANY, if_policy=None, quote_wide_ints=False):
+    if if_revision is not _ANY:
+        validate_revision(if_revision)
+    policy = _ANY if if_policy is None else _policy(if_policy)
+    return _receipt(db, key, raw, if_revision, policy, quote_wide_ints)
 
 
 def change_receipt(db, approval):
@@ -273,19 +301,17 @@ def validate_revision(if_revision):
         raise ValueError("invalid state revision")
 
 
-def replay(db, key, raw, if_revision, *, quote_wide_ints=False):
-    """Match the original condition, including None for an unguarded request."""
+def replay(db, key, raw, if_revision, *, if_policy=None, quote_wide_ints=False):
+    """A retry must repeat the complete conditions of the original request."""
     validate_revision(if_revision)
-    saved = receipt(db, key, raw)
-    if saved is not None and json.loads(saved).get("if_revision") != if_revision:
-        raise ValueError("request ID already used with a different revision condition")
-    return _delivery(saved, quote_wide_ints) if saved is not None else None
+    return _receipt(db, key, raw, if_revision, _policy(if_policy), quote_wide_ints)
 
 
-def submit(db, app, key, raw, *, if_revision=None, quote_wide_ints=False):
+def submit(db, app, key, raw, *, if_revision=None, if_policy=None, quote_wide_ints=False):
     entry, identity = app
     validate(key, raw)
     validate_revision(if_revision)
+    policy = _policy(if_policy)
     raw = json_input(raw, "request", INPUT_LIMIT)
 
     config = None
@@ -298,9 +324,13 @@ def submit(db, app, key, raw, *, if_revision=None, quote_wide_ints=False):
                 raise ValueError("store or deployment mismatch")
             _, config, revision, state = row
             # A completed request may itself have advanced the revision.
-            saved = replay(db, key, raw, if_revision, quote_wide_ints=quote_wide_ints)
+            saved = _receipt(db, key, raw, if_revision, policy, quote_wide_ints)
             if saved is not None:
                 return saved
+            # Compare the active policy only for a new request. A retry
+            # must match the original receipt even after a policy change.
+            if policy is not None and policy != {"deployment": digest(identity), "config": digest(config)}:
+                raise ValueError("deployment or configuration differs from the reviewed policy")
             if if_revision is not None and if_revision != revision:
                 raise ValueError("state revision changed, review the current state")
         contract = contract_id(db, identity, config)
@@ -312,7 +342,7 @@ def submit(db, app, key, raw, *, if_revision=None, quote_wide_ints=False):
                                  "WHERE id=1 AND deployment=? AND config=?", (identity, config))
             if current.fetchone() != (revision,):
                 continue
-            saved = replay(db, key, raw, if_revision, quote_wide_ints=quote_wide_ints)
+            saved = _receipt(db, key, raw, if_revision, policy, quote_wide_ints)
             if saved is not None:
                 return saved
             changed = updated != state
@@ -323,6 +353,8 @@ def submit(db, app, key, raw, *, if_revision=None, quote_wide_ints=False):
                 reply["contract"] = contract
             if if_revision is not None:
                 reply["if_revision"] = if_revision
+            if policy is not None:
+                reply["if_policy"] = policy
             response = encode(reply) + b"\n"
             if len(response) > RESPONSE_LIMIT:
                 raise ValueError("response exceeds host budget")
@@ -571,6 +603,10 @@ def main():
     changes = sub.add_parser("change-receipt", help="read a committed upgrade or rollback by approval")
     changes.add_argument("store", type=Path)
     changes.add_argument("approval")
+    for command in ("submit", "receipt"):
+        sub.choices[command].add_argument("--if-policy", nargs=2, action=Once,
+                                          metavar=("DEPLOYMENT", "CONFIG"),
+                                          help="require the reviewed deployment and configuration digests")
     for command in ("run", "submit", "receipt"):
         sub.choices[command].add_argument("--quote-wide-ints", action="store_true",
                                           help="deliver integers outside the safe range as decimal strings")
@@ -596,10 +632,8 @@ def main():
         raw = sys.stdin.buffer.read(INPUT_LIMIT + 1)
         validate(args.request_id, raw)
         with closing(connect(args.store, readonly=True)) as db:
-            if args.if_revision:
-                saved = replay(db, args.request_id, raw, revision, quote_wide_ints=args.quote_wide_ints)
-            else:
-                saved = receipt(db, args.request_id, raw, quote_wide_ints=args.quote_wide_ints)
+            saved = receipt(db, args.request_id, raw, if_revision=revision if args.if_revision else _ANY,
+                            if_policy=args.if_policy, quote_wide_ints=args.quote_wide_ints)
         if saved is None:
             raise ValueError("no committed receipt for this request ID")
         sys.stdout.buffer.write(saved)
@@ -644,7 +678,7 @@ def main():
             raw = sys.stdin.buffer.read(INPUT_LIMIT + 1)
             with closing(connect(args.store)) as db:
                 response = submit(db, app, args.request_id, raw, if_revision=revision,
-                                  quote_wide_ints=args.quote_wide_ints)
+                                  if_policy=args.if_policy, quote_wide_ints=args.quote_wide_ints)
             sys.stdout.buffer.write(response)
 
 

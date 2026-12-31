@@ -161,6 +161,31 @@ python3 "$host" upgrade "$store" "$@" --approve "${approval:?}"
 
 检查或执行指定测试时，如果 Mica 报错，宿主会在 `E_TRANSACTION` 中附上本次测试文件的 `suite_sha256`。Python 可读 `ApplicationError.suite_sha256`。样例冲突与库中冲突的消息和位置可能完全相同。只有错误带有 `review` 且版本、状态摘要仍匹配时，才可用这些位置查找库中记录。两项都没有时，单凭消息无法确定快照。
 
+### 按已审阅的规则提交
+
+预约排队期间，间隔可能从 15 分钟改成 5 分钟。如果其他房间的变化不影响这次决定，可以只核对部署和配置原始字节。
+
+接上例核准后的测试库。核对已提交的变更回执与已审阅的预览。将其中的 `target`、`target_config` 赋给同名终端变量，随原请求保留。重试时不要自动换成新摘要。
+
+```sh
+python3 "$host" change-receipt "$store" "${approval:?}"
+```
+
+下面会保存一条冲突回执，关闭立即回退的窗口。
+
+```sh
+near='{"op":"book","id":"near","room":"A","start":19,"end":30}'
+set -- "$dir/checked/main.mica" examples/apps/booking/rules.mica examples/apps/booking/state.mica
+printf '%s' "$near" | python3 "$host" submit "$store" queued "$@" --if-policy "${target:?}" "${target_config:?}"
+printf '%s' "$near" | python3 "$host" receipt "$store" queued --if-policy "$target" "$target_config"
+```
+
+两次都返回第 2 版的 `conflict`，`if_policy` 包含两个摘要。新请求的规则不匹配时，在求值前停止，不留回执。用当前部署重试时，保留原请求号、原字节和全部条件。只读 `receipt` 无需程序，每个指定的条件都单独核对原回执。没有记录规则的旧回执仍可按原方式查询，无法通过这项核对。
+
+恢复相同规则后，条件可再次成立。如果中间的变动也应使决定失效，同时加上 `--if-revision`。仍须使用同一个可信库。不同库可能采用相同规则，摘要不授予操作权限。
+
+Python 的 `host.submit`、`host.replay`、`host.receipt` 可传入 `if_policy=(target, target_config)`。新增证据计入响应上限。无需修改应用源码或数据库结构。
+
 ## 只运行核准过的文件
 
 把 `a.room == b.room` 改成 `a.room != b.room` 后，模块名、源码字节数和静态检查结果完全相同，但同一间房可能被重复订入。如果审核后目录仍会变动，可以让[示例宿主](../../examples/transactions/host.py)标明具体部署。
@@ -351,7 +376,7 @@ printf '%s' '{"op":"cancel","id":"b"}' | python3 "$host" submit "$store" late --
 
 要确认某次提交，在 `receipt` 上加 `--if-revision N` 核对**原提交的条件**。原来没有版本条件时用 `--unguarded`。例如，依据第 1 版确认的取消可能返回第 2 版。即使库已到第 3 版，确认这次取消仍用 `--if-revision 1`。不匹配时标准输出为空。`submit` 和 `receipt` 都拒绝重复指定条件，即使两个数字相同。
 
-在 Python 中用只读连接调用 `host.replay(db, key, raw, if_revision)`。原提交无条件时传 `None`。匹配返回回执字节，未知请求号返回 `None`，不匹配抛出 `ValueError`。只查历史而不核对条件时用 `host.receipt(db, key, raw)`。两种读法都不能证明当前预约状态。
+在 Python 中用只读连接调用 `host.replay(db, key, raw, if_revision)`。原提交没有版本条件时传 `None`，指定过 `if_policy` 时须一并提供。匹配返回回执字节，未知请求号返回 `None`，不匹配抛出 `ValueError`。只查历史而不核对条件时用 `host.receipt(db, key, raw)`。两种读法都不能证明当前预约状态。
 
 ## 只取消核对过的那笔预约
 

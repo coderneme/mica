@@ -1150,6 +1150,25 @@ fn main(x: Input) -> Commit {
             self.assertEqual(json.loads(host.receipt(db, "event", raw))["result"], data)
         self.assertEqual(self.saved()[1], values)
 
+    def test_policy_evidence_counts_towards_the_quoted_reply_limit(self):
+        wide = 2**53 + 1
+        with self.echo_store() as (app, db):
+            policy = (sha256(app[1]).hexdigest(), sha256(b"0").hexdigest())
+            proof = {"deployment": policy[0], "config": policy[1]}
+            empty = {"revision": 1, "result": {"values": [str(wide)], "flag": True, "note": ""},
+                     "if_policy": proof}
+            size = 65536 - len(host.encode(empty)) - 1
+            payload = {"values": [wide], "flag": True, "note": "x" * size}
+            with self.assertRaisesRegex(ValueError, "budget"):
+                extra = host.encode(dict(payload, note=payload["note"] + "x"))
+                host.submit(db, app, "one", extra, if_policy=policy, quote_wide_ints=True)
+            self.assertEqual(db.total_changes, 0)
+            raw = host.encode(payload)
+            answer = host.submit(db, app, "one", raw, if_policy=policy, quote_wide_ints=True)
+            self.assertEqual(len(answer), 65536)
+            self.assertEqual(host.receipt(db, "one", raw, if_policy=policy, quote_wide_ints=True), answer)
+            self.assertEqual(json.loads(host.receipt(db, "one", raw))["result"]["values"], [wide])
+
     def test_quoted_response_limit_precedes_commit(self):
         wide = 2**53 + 1
 
@@ -2154,6 +2173,69 @@ fn main(x: Input) -> Commit {
         rules.write_text(code.replace("entry.end > 1440", "entry.end > 720"))
         self.assertIn("invalid", self.call(*self.proposal, error=True))
         self.assertEqual(self.store.read_bytes(), raw)
+
+    def test_policy_guard_outlives_other_rooms_but_follows_the_original_receipt(self):
+        self.request("first", self.first, "booked", 1)
+        self.sources = self.target
+        report = json.loads(self.call(*self.proposal))
+        self.assertEqual(self.activate(report["approval"]), 2)
+        policy = ("--if-policy", report["target"], report["target_config"])
+        self.request("elsewhere", dict(self.first, id="other", room="B"), "booked", 3)
+        near = host.encode(dict(self.second, start=20, end=30))
+        original = self.call("submit", "near", *policy, data=near)
+        self.assertEqual(json.loads(original), {
+            "revision": 3, "result": "conflict",
+            "if_policy": {"deployment": policy[1], "config": policy[2]},
+        })
+        change = (*self.proposal[:-1], '{"gap":5}')
+        next_rule = json.loads(self.call(*change))
+        self.call(*change, "--approve", next_rule["approval"])
+        current = ("--if-policy", next_rule["target"], next_rule["target_config"])
+        before = self.store.read_bytes()
+        self.assertEqual(self.call("submit", "near", *policy, data=near), original)
+        self.assertEqual(self.call("receipt", "near", *policy, data=near), original)
+        self.assertEqual(self.call("receipt", "near", *policy, "--unguarded", data=near), original)
+        self.assertEqual(self.call("receipt", "near", data=near), original)
+        for args in [("submit", "late", *policy), ("submit", "near", *current),
+                     ("submit", "near"), ("receipt", "near", *current),
+                     ("receipt", "first", *policy), ("submit", "late", *policy, *current)]:
+            raw = host.encode(self.first) if args[1] == "first" else near
+            self.assertIn("policy", self.call(*args, data=raw, error=True))
+        self.assertEqual(self.store.read_bytes(), before)
+        self.preview("rollback")
+        accepted = self.call("submit", "late", *current, "--if-revision", "4", data=near)
+        self.assertEqual(json.loads(accepted)["result"], "booked")
+        self.assertEqual(self.call("receipt", "late", *current, "--if-revision", "4", data=near), accepted)
+        self.assertEqual(self.call("receipt", "late", *current, data=near), accepted)
+        self.assertEqual(self.call("receipt", "late", "--if-revision", "4", data=near), accepted)
+        self.assertIn("revision", self.call("receipt", "late", *current, "--unguarded", data=near, error=True))
+
+    def test_policy_guard_pins_both_digests_before_evaluation(self):
+        self.sources = self.target
+        report = json.loads(self.call(*self.proposal))
+        self.activate(report["approval"])
+        pair = [report["target"], report["target_config"]]
+        raw = host.encode(self.first)
+        original = host.evaluate
+
+        def reuse(*args):
+            pair[:] = ["0" * 64, "1" * 64]
+            return original(*args)
+
+        with host.application(self.sources) as app, closing(host.connect(self.store)) as db:
+            with patch.object(host, "evaluate") as execute:
+                for value in [[], "bad", [1, pair[1]], ["f" * 63, pair[1]], pair[::-1],
+                              ["0" * 64, pair[1]], [pair[0], "1" * 64]]:
+                    with self.assertRaisesRegex(ValueError, "policy"):
+                        host.submit(db, app, "new", raw, if_policy=value)
+                execute.assert_not_called()
+                self.assertEqual(db.total_changes, 0)
+            expected = tuple(pair)
+            with patch.object(host, "evaluate", reuse):
+                saved = host.submit(db, app, "new", raw, if_policy=pair)
+            self.assertEqual(host.replay(db, "new", raw, None, if_policy=expected), saved)
+            with self.assertRaisesRegex(ValueError, "policy"):
+                host.receipt(db, "new", raw, if_policy=pair)
 
     def test_same_program_policy_change_invalidates_an_in_flight_request(self):
         self.sources = self.target
