@@ -1643,7 +1643,19 @@ pub(crate) fn display_plan(
     Ok(serde_json::from_str(&mode.encode(value)?)?)
 }
 
+// Keep concrete encoders in the engine so the CLI and MCP can share the
+// plan serializers already used for program digests.
+impl Plan {
+    pub fn json(&self, format: JsonIntegers) -> Result<String> {
+        format.encode(self)
+    }
+}
+
 impl Local {
+    pub fn json(&self, format: JsonIntegers) -> Result<String> {
+        format.encode(self)
+    }
+
     // Compare typed, bound plans before any JSON number formatting. The
     // serialized fields are for diagnostics only, never for acceptance.
     pub fn require_same_plan(&self, approved: &Self) -> Result<()> {

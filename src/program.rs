@@ -4,11 +4,14 @@ use crate::plan;
 use anyhow::{bail, ensure, Context, Result};
 use mica_runtime::{ExpectedRequest, JsonIntegers, PartialList, RequestPlan};
 use serde::Serialize;
+use serde_json::value::RawValue;
 use std::sync::Arc;
 
 #[derive(Serialize)]
-pub struct Checked<'a> {
-    plan: &'a plan::Local,
+pub struct Checked {
+    // RawValue bypasses outer number formatting. Encode the plan for the
+    // whole document, but bind the digest to this program's output mode.
+    plan: Box<RawValue>,
     output_integers: JsonIntegers,
     program_sha256: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -19,13 +22,14 @@ pub struct Checked<'a> {
     binding: Option<RequestPlan>,
 }
 
-pub fn describe<'a>(
+pub fn describe(
     source: &str,
     args: &plan::Arguments<'_>,
-    local: &'a plan::Local,
+    local: &plan::Local,
     output: JsonIntegers,
     requests: Option<&str>,
-) -> Result<Checked<'a>> {
+    display: JsonIntegers,
+) -> Result<Checked> {
     let (requests, binding) = match requests {
         Some(jobs) => {
             let plan::Local::Report(report) = local else {
@@ -37,7 +41,7 @@ pub fn describe<'a>(
         None => (Vec::new(), None),
     };
     Ok(Checked {
-        plan: local,
+        plan: RawValue::from_string(local.json(display)?)?,
         output_integers: local.output_integers(output),
         program_sha256: local.program_sha256(source, args, output)?,
         requests,
@@ -200,9 +204,10 @@ impl Preflight {
         local: plan::Local,
         output: JsonIntegers,
         requests: Option<&str>,
-        encode: impl FnOnce(&Checked<'_>) -> Result<String>,
+        display: JsonIntegers,
+        encode: impl FnOnce(&Checked) -> Result<String>,
     ) -> Result<(String, Self)> {
-        let description = describe(source, args, &local, output, requests)?;
+        let description = describe(source, args, &local, output, requests, display)?;
         let encoded = encode(&description)?;
         let id = description.program_sha256;
         let binding = description.binding;
@@ -235,7 +240,7 @@ impl Preflight {
         // Borrow the same ordered requests for the reply and later execution.
         #[derive(Serialize)]
         struct Bound<'a> {
-            plan: &'a plan::Plan,
+            plan: Box<RawValue>,
             output_integers: JsonIntegers,
             program_sha256: &'a str,
             requests: &'a [ExpectedRequest],
@@ -248,13 +253,13 @@ impl Preflight {
         let (sender, receiver) = digests;
         let encoded = JsonIntegers::QuoteWide.encode(&Pair {
             from_partials: Bound {
-                plan: &producer.plan,
+                plan: RawValue::from_string(producer.plan.json(JsonIntegers::QuoteWide)?)?,
                 output_integers: JsonIntegers::QuoteWide,
                 program_sha256: &sender,
                 requests: input.receipts(),
             },
             consumer: Bound {
-                plan: &consumer.plan,
+                plan: RawValue::from_string(consumer.plan.json(JsonIntegers::QuoteWide)?)?,
                 output_integers: mode,
                 program_sha256: &receiver,
                 requests: std::slice::from_ref(&approval),
@@ -289,15 +294,21 @@ impl Preflight {
         ensure!(pin || requests.is_none(), "requests require pin");
         let (local, template) =
             check_plan(source, args, same_plan, |s| plan::prepare(s, fields), !pin)?;
+        let local_display = local.output_integers(output);
         if pin {
-            let (encoded, state) =
-                Self::encode_pin(source, args, local, output, requests, |description| {
-                    description.output_integers.encode(description)
-                })?;
+            let (encoded, state) = Self::encode_pin(
+                source,
+                args,
+                local,
+                output,
+                requests,
+                local_display,
+                |description| description.output_integers.encode(description),
+            )?;
             *self = state;
             return Ok(encoded);
         }
-        let encoded = local.output_integers(output).encode(&local)?;
+        let encoded = local.json(local_display)?;
         if let (Some(template), plan::Local::Report(_)) = (template, &local) {
             *self = Self::Template(source.to_owned(), Box::new(template));
         }
@@ -358,6 +369,7 @@ mod tests {
 jsonl.group_by(.route,indicator(.ms >= 80),.count,all)
 jsonl.report("quote_wide")"#;
         let receiver = r#"jsonl.read("quote_wide","counted")
+jsonl.require_row(.sum >= -9007199254740993)
 jsonl.group_by(.key,totals(.sum,.count),.mean,all)
 jsonl.above(.mean,ratio($n,10))"#;
         let calls = std::cell::Cell::new(0);
@@ -415,7 +427,15 @@ jsonl.above(.mean,ratio($n,10))"#;
             let downstream = ReportTemplate::compile_from_partials(receiver, &local)?;
             assert!(downstream.bind(&["n=11"], output).is_err());
             let (_, _, consumer) = downstream.bind(&["n=7"], output)?;
-            assert_eq!(pair["consumer"]["program_sha256"], consumer);
+            // Only the sender requires quoted output. Its display mode
+            // covers both plans without changing the consumer's binding.
+            let checked = &pair["consumer"];
+            assert_eq!(
+                checked["plan"]["require_rows"][0]["at_least"]["value"],
+                "-9007199254740993"
+            );
+            assert_eq!(checked["output_integers"], "numbers");
+            assert_eq!(checked["program_sha256"], consumer);
             assert!(slot.pinned(&consumer).is_err());
 
             let review = r#"r = jsonl.read(run,"quote_wide","counted")

@@ -277,9 +277,9 @@ impl Upstream {
         };
         if pin && matches!(self, Self::Partials(_)) {
             #[derive(serde::Serialize)]
-            struct Pair<'a, 'b> {
-                from_partials: &'a program::Checked<'b>,
-                consumer: &'a program::Checked<'b>,
+            struct Pair<'a> {
+                from_partials: &'a program::Checked,
+                consumer: &'a program::Checked,
             }
             if let Some(jobs) = producer_jobs {
                 if let Some(target) = merge {
@@ -297,13 +297,14 @@ impl Upstream {
                         mode,
                     );
                 }
-                let consumer = program::describe(source, args, &next, integers, None)?;
+                let consumer = program::describe(source, args, &next, integers, None, display)?;
                 return Preflight::encode_pin(
                     script,
                     &values,
                     upstream,
                     output,
                     Some(jobs),
+                    display,
                     |from_partials| {
                         display.encode(&Pair {
                             from_partials,
@@ -312,25 +313,45 @@ impl Upstream {
                     },
                 );
             }
-            let from_partials = program::describe(script, &values, &upstream, output, None)?;
-            return Preflight::encode_pin(source, args, next, integers, requests, |consumer| {
-                display.encode(&Pair {
-                    from_partials: &from_partials,
-                    consumer,
-                })
-            });
+            let from_partials =
+                program::describe(script, &values, &upstream, output, None, display)?;
+            return Preflight::encode_pin(
+                source,
+                args,
+                next,
+                integers,
+                requests,
+                display,
+                |consumer| {
+                    display.encode(&Pair {
+                        from_partials: &from_partials,
+                        consumer,
+                    })
+                },
+            );
         }
         let mut checked = json!({});
         if pin {
             checked[key] = plan::ordered_plan(&program::describe(
-                script, &values, &upstream, output, None,
+                script,
+                &values,
+                &upstream,
+                output,
+                None,
+                JsonIntegers::Numbers,
             )?)?;
-            checked["consumer"] =
-                plan::ordered_plan(&program::describe(source, args, &next, integers, requests)?)?;
+            checked["consumer"] = plan::ordered_plan(&program::describe(
+                source,
+                args,
+                &next,
+                integers,
+                requests,
+                JsonIntegers::Numbers,
+            )?)?;
         } else {
-            checked[key] = plan::ordered_plan(&upstream)?;
+            checked[key] = serde_json::from_str(&upstream.json(JsonIntegers::Numbers)?)?;
             checked["output_integers"] = json!(output);
-            checked["plan"] = plan::ordered_plan(&next)?;
+            checked["plan"] = serde_json::from_str(&next.json(JsonIntegers::Numbers)?)?;
         }
         if matches!(self, Self::Select(s) if s.preserve_matches) {
             checked["preserves_matches"] = Value::Bool(true);
@@ -810,9 +831,10 @@ fn execute(cli: Cli, integers: JsonIntegers) -> Result<Option<Value>> {
                         &local,
                         integers,
                         jobs.as_deref(),
+                        JsonIntegers::Numbers,
                     )?)?
                 } else {
-                    plan::ordered_plan(&local)?
+                    serde_json::from_str(&local.json(JsonIntegers::Numbers)?)?
                 };
                 local.output_integers(integers).encode(&checked)?
             };
