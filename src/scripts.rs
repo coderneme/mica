@@ -667,13 +667,25 @@ pub fn session<G>(
     let mut reply = Vec::with_capacity(256);
     loop {
         line.clear();
+        // Once a block fits, let read_until handle the next frames alone.
+        // Never read past the first EOF: a terminal can wait for more input.
+        const BLOCK: usize = 8 * 1024;
+        if line.capacity() < BLOCK {
+            let start = match input.fill_buf() {
+                Ok([]) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                other => other?,
+            };
+            if start.len() >= BLOCK && !start[..BLOCK].contains(&b'\n') {
+                line.reserve(64 * 1024);
+            }
+        }
         let n = input
             .by_ref()
             .take(parts::INLINE_LIMIT + 1)
             .read_until(b'\n', &mut line)?;
         if n == 0 {
-            ensure!(!ids.is_empty(), "empty session");
-            return Ok(errors);
+            break;
         }
         ensure!(
             ids.len() < MAX_PARTS,
@@ -730,6 +742,8 @@ pub fn session<G>(
         output.write_all(&reply)?;
         output.flush()?;
     }
+    ensure!(!ids.is_empty(), "empty session");
+    Ok(errors)
 }
 
 #[cfg(test)]
@@ -864,6 +878,60 @@ mod tests {
                 json!({"id":"good","program_sha256":digest,"input_sha256":input_sha256,
                 "summary_text":expected,"output_sha256":InputSha256::of(&bytes).to_string()})
             );
+        }
+
+        // Short frames can share a read buffer with the start of a long
+        // one. A newline at the end of the first block still ends a frame.
+        let program = crate::Program::compile(source)?;
+        let row = r#"{"tool":"构建","units":7}"#;
+        let mut data = Vec::new();
+        for (id, size) in [("s", 128), ("a", 8192), ("b", 8193), ("c", 96)] {
+            let start = data.len();
+            serde_json::to_writer(&mut data, &json!({"id":id,"jsonl":row}))?;
+            data.resize(start + size - 1, b' ');
+            data.push(b'\n');
+        }
+        // On a terminal another read after EOF can wait for more input.
+        struct Frames<'a> {
+            bytes: &'a [u8],
+            eof: usize,
+        }
+        impl io::Read for Frames<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let n = self.bytes.read(buf)?;
+                self.eof += usize::from(n == 0);
+                Ok(n)
+            }
+        }
+        let full = data.len();
+        for (width, length) in [(8192, 128), (1024, full), (8192, full), (full, full)] {
+            let mut frames = Frames {
+                bytes: &data[..length],
+                eof: 0,
+            };
+            let input = io::BufReader::with_capacity(width, &mut frames);
+            let mut out = Vec::new();
+            let errors = session(
+                input,
+                &mut out,
+                Some((&program.local, None)),
+                SessionOptions::default(),
+                || Ok(()),
+            )?;
+            let replies = std::str::from_utf8(&out)?
+                .lines()
+                .map(serde_json::from_str)
+                .collect::<serde_json::Result<Vec<Value>>>()?;
+            assert_eq!(frames.eof, 1, "extra read after EOF");
+            assert_eq!(
+                (errors, replies.len()),
+                (0, if length == full { 4 } else { 1 })
+            );
+            for (reply, id) in replies.iter().zip(["s", "a", "b", "c"]) {
+                assert_eq!(reply["id"], id);
+                assert_eq!(reply["summary"]["top"], json!([{"key":"构建","sum":7}]));
+                assert_eq!(reply["summary"]["input_bytes"], row.len());
+            }
         }
 
         // A size error happens after part of the report has been encoded.
