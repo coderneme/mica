@@ -16,6 +16,20 @@ The application work started at `f57a14c` and was integrated with `34c08ad`. Its
 
 The integrated CLI replayed both policies on one build. Each implementation passed 14 baseline and 23 final cases. Replay checks the source manifest, application files, test names, case IDs, failure codes and binary stability within the run. Different machines can produce different binary digests. Historical timings below describe the development branch.
 
+## 升级前的独立测试 / Independent upgrade tests
+
+三种候选改动都能保留现有预约。它们分别在新请求中忽略间隔、拒绝恰好达标的预约、确认取消却仍占用时段。仅核验现有状态，三者都能生成预览。[单独选择测试](README.zh-CN.md#升级前验证新请求)后，三种错误均在核准前被拦住。只检查取消重订仍会漏掉等号错误。候选程序自带测试时，外部文件若只有辅助函数也会被拒绝。
+
+五个预约入口受 `conflicts` 影响的应用内测试由 9、0、0、3、3 项变为 9、1、2、3、3 项，仍需独立核验持久化。旧库迁移期间，测试后收到另一请求的回执，即使预约状态不变也会使原核准失效。重新审阅后可完成迁移，旧版能读回原回执并回退。
+
+普通和带序号的预约簿各交替两批，每批六组。从启动到核验预览，加入验收比只核验旧状态多用 4.91 至 7.48 毫秒，预览多 103 字节。相对单独运行测试再预览，配对中位变化在少 1.14 到多 0.88 毫秒之间。单独运行不绑定测试摘要。
+
+Three candidate edits preserved the existing booking but ignored the gap for new requests, rejected an exact gap or acknowledged cancellation without releasing the slot. All obtained a preview with state checks alone. [Requiring the reviewed suite](README.md#test-the-candidate-before-upgrading) stopped all three before approval. Testing only cancellation and retry missed the equality error. An external file with only helpers fails even when the candidate has passing tests.
+
+Across five booking entries, local tests affected by `conflicts` changed from 9, 0, 0, 3, 3 to 9, 1, 2, 3, 3. Separate persistence checks remain necessary. A new receipt after testing invalidated a pending migration even though bookings stayed unchanged. A fresh review allowed migration. The old build read the original receipt and rolled the migration back.
+
+Two batches of six alternating triples for each of two booking applications measured startup through verified preview. Adding tests cost 4.91 to 7.48 ms in paired medians over state checks alone and added 103 bytes. Against running tests and preview separately, paired medians ranged from 1.14 ms faster to 0.88 ms slower. Separate commands did not bind the test digest.
+
 ## 达标组数 / Qualifying groups
 
 两项告警原本无法单靠应用的命中行数区分。两个服务各错一次或同一账户收支相抵时，均命中两行、零组达标。[显式取组数](README.zh-CN.md#统计达标组数)后，43 个对照与 Python 按键复算及原引擎的完整报告一致。其中 26 个对照若看榜单长度会少算。另有 24 个边界用例，7 项交付，17 项按预期拒绝。查询本身拒绝空输入。需要将空输入视为放行时，由应用明确处理。

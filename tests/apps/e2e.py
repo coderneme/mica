@@ -199,6 +199,64 @@ fn main(x: Request) -> int { return x.order.amount + identity(x.order).amount; }
                     self.assertEqual(actual["result"][0]["event"], "missing")
         self.refused("E_CAP", "static", "run", *selected, data=data, grant=False)
 
+    def test_external_suite_adds_to_local_tests_and_impact(self):
+        folder = ROOT / "examples/transactions"
+        self.entry = folder / "checked/main.mica"
+        imports = ["--module", APPS / "booking/rules.mica", "--module", APPS / "booking/state.mica"]
+        flags = [*imports, "--suite", folder / "tests.mica"]
+        local = self.ok("test", *imports, grant=False)
+        self.assertEqual(local["passed"], ["reject_until_cancelled", "review_and_admit_at_the_boundary"])
+        whole = self.ok("test", *flags, grant=False)
+        self.assertEqual(whole["suite_passed"], 1)
+        self.assertCountEqual(whole["passed"], [*local["passed"], "release_and_retry"])
+        self.assertEqual(self.ok("impact", "conflicts", *flags, grant=False)["tests"], whole["passed"])
+        context = self.ok("context", "release_and_retry", *flags, grant=False)
+        self.assertEqual(context["location"]["file"], "@suite.mica")
+        size = self.ok("check", *imports)["source_bytes"] + (folder / "tests.mica").stat().st_size
+        self.assertEqual(self.ok("check", *flags, "--source-bytes", str(size))["source_bytes"], size)
+        self.refused("E_LIMIT", "static", "check", *flags, "--source-bytes", str(size - 1))
+        self.ok("test", *flags, "--steps", str(whole["steps"]), grant=False)
+        self.refused("E_LIMIT", "runtime", "test", *flags, "--steps", str(whole["steps"] - 1), grant=False)
+
+    def test_external_suite_must_contribute_its_own_tests(self):
+        self.entry.write_text(SMALL + "\ntest smoke { return true; }\n")
+        suite = self.folder / "review.mica"
+        flags = ["--suite", suite]
+        suite.write_text("import main;\n// Helpers alone cannot certify the candidate.\n")
+        for mode in ("check", "test"):
+            issue = self.refused("E_TEST", "static", mode, *flags)
+            self.assertEqual(issue["file"], "@suite.mica")
+        suite.write_text("import main;\ntest independent { return main(2) == 5; }\n")
+        self.ok("check", *flags)
+        issue = self.refused("E_TEST", "runtime", "test", *flags, grant=False)
+        self.assertEqual((issue["file"], issue["line"]), ("@suite.mica", 2))
+        suite.write_text("test independent { return true; }\n")
+        self.entry.with_name("tests.mica").write_text("test broken { return false; }\n")
+        self.assertEqual(self.refused("E_TEST", "runtime", "test", *flags)["file"], "tests.mica")
+        self.entry.with_name("tests.mica").unlink()
+        suite.write_text("test smoke { return true; }\n")
+        self.refused("E_NAME", "static", "test", *flags)
+
+    def test_external_suite_is_not_a_runtime_import(self):
+        folder = self.folder / "shared"
+        folder.mkdir()
+        suite = folder / "review.mica"
+        flags = ["--suite", suite]
+        suite.write_text("import rule;\ntest independent { return rule(1) == 1; }\n")
+        rule = self.folder / "rule.mica"
+        rule.write_text("fn rule(n: int) -> int { return n; }\n")
+        (folder / "rule.mica").write_text("fn rule(n: int) -> int { return 0; }\n")
+        self.refused("E_MODULE", "static", "test", *flags)
+        self.assertEqual(self.ok("test", *flags, "--module", rule, grant=False)["passed"], ["independent"])
+        for mode in ("run", "profile"):
+            self.refused("E_MODULE", "static", mode, *flags)
+        self.assertEqual(self.ok("run"), 8)
+        suite.write_text("needs network;\ntest independent { return true; }\n")
+        self.refused("E_CAP", "static", "test", *flags)
+        link = self.folder / "other.mica"
+        link.symlink_to(suite)
+        self.refused("E_MODULE", "static", "test", "--suite", link)
+
     def test_explicit_imports_cannot_pick_up_an_unselected_rule(self):
         shared = self.folder / "shared"
         shared.mkdir()
@@ -1488,6 +1546,100 @@ class Upgrades(StoreCase):
         result = json.loads(self.call(*self.proposal, "--approve", key))
         self.assertTrue(result["applied"])
         return result["revision"]
+
+    def test_upgrade_tests_use_the_candidate_before_the_first_new_receipt(self):
+        first = self.request("first", self.first, "booked", 1)
+        suite = self.target[0].with_name("tests.mica")
+        before = self.store.read_bytes()
+        original = self.target[0].read_text()
+        entry = self.folder / "main.mica"
+        # Existing appointments are checked with the new gap, new bookings ignore it.
+        entry.write_text(original.replace("apply(input.state, input.request, input.config.gap)",
+                                          "apply(input.state, input.request, 0)"))
+        self.sources = [entry, *self.target[1:]]
+        args = (*self.proposal, "--suite", suite)
+        self.preview(*self.proposal)
+        error = self.call(*args, full_error=True)
+        self.assertNotIn("approval", error)
+        self.assertIn("reject_until_cancelled", error["message"])
+        self.assertEqual(self.store.read_bytes(), before)
+
+        self.sources = self.target
+        proposal = json.loads(self.call(*args))
+        self.assertEqual(proposal["suite_sha256"], sha256(suite.read_bytes()).hexdigest())
+        self.assertEqual(proposal["suite_passed"], 2)
+        self.assertEqual(self.store.read_bytes(), before)
+        key = proposal["approval"]
+        self.assertEqual(json.loads(self.call(*args, "--approve", key)), dict(proposal, applied=True))
+        self.assertEqual(json.loads(self.call("change-receipt", key)), dict(proposal, applied=True))
+        self.assertEqual(self.saved()[2], [("first", host.encode(self.first), first)])
+        self.assertEqual(self.call("submit", "first", data=host.encode(self.first)), first)
+        self.sources = self.old
+        self.preview("rollback")
+        self.sources = self.target
+        self.request("near", dict(self.second, start=29, end=45), "conflict", 2)
+        self.request("far", dict(self.second, start=30, end=45), "booked", 3)
+
+    def test_upgrade_tests_cannot_be_swapped_skipped_or_added_after_review(self):
+        self.sources = self.target
+        suite = self.folder / "tests.mica"
+        original = self.old[0].with_name("tests.mica").read_bytes()
+        suite.write_bytes(original)
+        args = (*self.proposal, "--suite", suite)
+        before = self.store.read_bytes()
+        plain = self.preview(*self.proposal)
+        key = self.preview(*args)
+        self.assertNotEqual(plain, key)
+        for command, wrong in [(args, plain), (self.proposal, key)]:
+            self.assertIn("approval", self.call(*command, "--approve", wrong, error=True))
+        self.assertIn("once", self.call(*args, "--suite", suite, error=True))
+        suite.write_bytes(original + b"\n")
+        self.assertIn("approval", self.call(*args, "--approve", key, error=True))
+        suite.write_text("test regression { return false; }\n")
+        self.assertIn("regression", self.call(*args, "--approve", key, error=True))
+        suite.write_text("import absent;\ntest example { return true; }\n")
+        self.assertIn("E_MODULE", self.call(*args, error=True))
+        self.assertEqual(self.store.read_bytes(), before)
+        suite.write_bytes(original)
+        self.call(*args, "--approve", key)
+        self.sources = self.old
+        approval = self.preview("rollback")
+        self.call("rollback", "--approve", approval)
+        self.request("first", self.first, "booked", 3)
+
+    def test_upgrade_test_bytes_and_runtime_files_are_separate(self):
+        suite = self.target[0].with_name("tests.mica")
+        source = bytearray(suite.read_bytes())
+        expected = sha256(source).hexdigest()
+        invoke = host.invoke
+
+        def reuse(*args, **kw):
+            if args[1] == "test":
+                source[:] = b"test changed { return false; }"
+            return invoke(*args, **kw)
+
+        with host.application(self.target) as app, closing(host.connect(self.store)) as db:
+            options = dict(check=b'{"op":"verify","id":"all"}')
+            with patch.object(host, "invoke", reuse):
+                report = host.change(db, app, None, suite=source, **options)
+            self.assertEqual(report["suite_sha256"], expected)
+            self.assertNotEqual(expected, sha256(source).hexdigest())
+            self.assertFalse(app[0].with_name("tests.mica").exists())
+            with self.assertRaisesRegex(ValueError, "changed"):
+                host.change(db, app, report["approval"], suite=source, **options)
+            with self.assertRaisesRegex(ValueError, "upgrade"):
+                host.change(db, app, None, suite=suite.read_bytes())
+            self.assertEqual(db.total_changes, 0)
+        with host.application([*self.target, suite]) as app, closing(host.connect(self.store)) as db:
+            with self.assertRaisesRegex(ValueError, "duplicate"):
+                host.change(db, app, None, suite=suite.read_bytes(), **options)
+            self.assertEqual(db.total_changes, 0)
+        entry = self.folder / "main.mica"
+        entry.write_text(self.target[0].read_text() + "\ntest smoke { return true; }\n")
+        with host.application([entry, *self.target[1:]]) as app, closing(host.connect(self.store)) as db:
+            with self.assertRaisesRegex(ValueError, "E_TEST"):
+                host.change(db, app, None, suite=b"import main;", **options)
+            self.assertEqual(db.total_changes, 0)
 
     def test_policy_and_check_match_the_bytes_actually_evaluated(self):
         self.request("first", self.first, "booked", 1)

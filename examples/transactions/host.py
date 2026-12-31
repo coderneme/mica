@@ -100,11 +100,14 @@ def application(paths, *, context=False):
         yield entry, identity
 
 
-def invoke(entry, mode, data=b"", reuse_field=None):
+def invoke(entry, mode, data=b"", reuse_field=None, *, suite=None):
     import subprocess
 
     options = [] if reuse_field is None else ["--reuse-field", reuse_field]
-    proc = subprocess.run([CLI, "app", mode, entry, "--allow", "stdin", *options],
+    if suite is not None:
+        options.extend(["--suite", suite])
+    grant = [] if mode == "test" else ["--allow", "stdin"]
+    proc = subprocess.run([CLI, "app", mode, entry, *grant, *options],
                           input=data, capture_output=True)
     if proc.returncode:
         raise ApplicationError(proc.stderr.decode().strip())
@@ -395,8 +398,22 @@ def _update_field(policy, name, raw):
     return input_bytes(changed, "configuration", 65536)
 
 
-def change(db, app, approval, *, check=None, config=None, state_change=None, set_config=None):
+def _test_upgrade(entry, suite):
+    """Keep test sources outside the deployment and ordinary imports."""
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "suite.mica"
+        path.write_bytes(suite)
+        return invoke(entry, "test", suite=path)["suite_passed"]
+
+
+def change(db, app, approval, *, check=None, config=None, state_change=None, set_config=None, suite=None):
     """Preserve state unless the host independently pins both sides of a migration."""
+    if suite is not None:
+        if check is None:
+            raise ValueError("a test suite requires an upgrade")
+        suite = input_bytes(suite, "test source", SOURCE_LIMIT)
     if check is None and config is not None:
         raise ValueError("rollback restores its saved configuration")
     if set_config is not None:
@@ -452,6 +469,9 @@ def change(db, app, approval, *, check=None, config=None, state_change=None, set
                   deployment=digest(active), config=digest(policy), state=digest(state),
                   last_receipt=last, target=digest(target), target_config=digest(config),
                   check=digest(check) if check is not None else None)
+    if suite is not None:
+        report["suite_passed"] = _test_upgrade(entry, suite)
+        report["suite_sha256"] = digest(suite)
     if set_config is not None:
         report["set_config"] = name
     elif config != policy:
@@ -529,6 +549,8 @@ def main():
         cmd.add_argument("--migrate-state", action=Once, nargs=2, metavar=("FROM_SHA256", "TO_SHA256"),
                          help="require independently reviewed source and target state digests")
         if action == "upgrade":
+            cmd.add_argument("--suite", type=Path, action=Once, metavar="FILE",
+                             help="require an independent Mica test suite for this upgrade")
             cmd.add_argument("--config", action=Once, help="replace the entire configuration")
             cmd.add_argument("--set-config", nargs=2, action=Once, metavar=("FIELD", "JSON"),
                              help="set one top-level field and keep the other settings")
@@ -602,6 +624,8 @@ def main():
             options = {"state_change": args.migrate_state}
             if args.action == "upgrade":
                 options["check"] = args.check.encode()
+                if args.suite is not None:
+                    options["suite"] = read_file(args.suite, SOURCE_LIMIT)
                 if args.config is not None:
                     options["config"] = args.config.encode()
                 if args.set_config is not None:

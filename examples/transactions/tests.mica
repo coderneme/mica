@@ -1,0 +1,17 @@
+import main;
+import rules;
+
+test release_and_retry {
+    let policy: Policy = Policy { gap: 5 };
+    let early: Op = Op { op: "book", id: "early", room: "A", start: 0, end: 15 };
+    let late: Op = Op { op: "book", id: "late", room: "A", start: 19, end: 30 };
+    let first: Commit = main(Input { state: [], config: policy, request: late });
+    let denied: Commit = main(Input { state: first.state, config: policy, request: early });
+    let cancel: Op = Op { op: "cancel", id: "late" };
+    let freed: Commit = main(Input { state: denied.state, config: policy, request: cancel });
+    let retried: Commit = main(Input { state: freed.state, config: policy, request: early });
+    return first == Commit { state: [late], result: "booked" }
+        && denied == Commit { state: [late], result: "conflict" }
+        && freed == Commit { state: [], result: "cancelled" }
+        && retried == Commit { state: [early], result: "booked" };
+}

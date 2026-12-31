@@ -15,6 +15,8 @@ use std::{
 use syntax::*;
 
 type Result<T> = std::result::Result<T, Box<Fault>>;
+// Outside the import grammar, so application code cannot depend on an external test.
+const SUITE: &str = "@suite.mica";
 const BUILTINS: &[&str] = &["matched", "append", "sorted", "ascii", "recover"];
 
 #[derive(Debug, Serialize)]
@@ -66,6 +68,9 @@ pub(crate) struct Args {
     /// Select an imported file by basename. Repeat for all imports except main and tests.
     #[arg(long, value_name = "FILE")]
     module: Vec<PathBuf>,
+    /// Add an independent test file for check, context, impact or test.
+    #[arg(long, value_name = "FILE")]
+    suite: Option<PathBuf>,
     /// The only grant available in this development build is stdin.
     #[arg(long)]
     allow: Option<String>,
@@ -144,6 +149,13 @@ impl Args {
         let mut selected = self.selected_modules(&start)?;
         let mut project = Project::default();
         let mut todo = vec![];
+        if self.suite.is_some() {
+            if matches!(self.action, Mode::Run | Mode::Profile) {
+                return Err(start.error("E_MODULE", "--suite is not a runtime module"));
+            }
+            // Load this last, after the entry and its own tests have resolved their imports.
+            todo.push((SUITE.to_owned(), Pos::start(SUITE)));
+        }
         let tests = self.entry.with_file_name("tests.mica");
         if (inspect || matches!(self.action, Mode::Check | Mode::Test))
             && tests
@@ -161,18 +173,20 @@ impl Args {
             if project.imports.len() >= 32 {
                 return Err(p.error("E_LIMIT", "at most 32 modules"));
             }
-            let path =
-                if self.module.is_empty() || matches!(file.as_str(), "main.mica" | "tests.mica") {
-                    self.entry.with_file_name(&file)
-                } else {
-                    let i = selected
-                        .iter()
-                        .position(|(name, _)| *name == file)
-                        .ok_or_else(|| {
-                            origin.error("E_MODULE", format!("no file selected for {file}"))
-                        })?;
-                    selected.swap_remove(i).1.clone()
-                };
+            let path = if file == SUITE {
+                self.suite.clone().expect("explicit test suite")
+            } else if self.module.is_empty() || matches!(file.as_str(), "main.mica" | "tests.mica")
+            {
+                self.entry.with_file_name(&file)
+            } else {
+                let i = selected
+                    .iter()
+                    .position(|(name, _)| *name == file)
+                    .ok_or_else(|| {
+                        origin.error("E_MODULE", format!("no file selected for {file}"))
+                    })?;
+                selected.swap_remove(i).1.clone()
+            };
             let bad = |err: io::Error| {
                 let reason = if err.kind() == io::ErrorKind::NotFound {
                     "cannot find"
@@ -198,6 +212,23 @@ impl Args {
             let src =
                 std::str::from_utf8(&buf).map_err(|_| p.error("E_MODULE", "expected UTF-8"))?;
             let imports = project.parse(&file, src)?;
+            if file == SUITE {
+                if !project.defs.values().any(|d| d.test && d.pos.file == SUITE) {
+                    return Err(
+                        p.error("E_TEST", "declare at least one test in the supplied suite")
+                    );
+                }
+                // A separate suite cannot discover new files from either directory.
+                if self.module.is_empty() {
+                    for (name, at) in &imports {
+                        if !project.imports.contains_key(name) {
+                            return Err(
+                                at.error("E_MODULE", format!("select {name} with --module"))
+                            );
+                        }
+                    }
+                }
+            }
             if !self.module.is_empty() {
                 if let Some(at) = imports.get("tests.mica") {
                     return Err(at.error(
@@ -250,6 +281,7 @@ impl Args {
         let mut vm = eval::Machine::new(project, self);
         if self.action == Mode::Test {
             let mut passed = vec![];
+            let mut suite_passed = 0;
             for (name, def) in &project.defs {
                 if def.test {
                     if vm.call(&def.pos, name, vec![])? != true {
@@ -257,13 +289,20 @@ impl Args {
                             .pos
                             .error("E_TEST", format!("test {name} returned false")));
                     }
+                    if def.pos.file == SUITE {
+                        suite_passed += 1;
+                    }
                     passed.push(name);
                 }
             }
             if passed.is_empty() {
                 return Err(pos.error("E_TEST", "no tests found"));
             }
-            return Ok(json!({"passed":passed,"steps":vm.steps}));
+            let mut report = json!({"passed":passed,"steps":vm.steps});
+            if self.suite.is_some() {
+                report["suite_passed"] = suite_passed.into();
+            }
+            return Ok(report);
         }
         let mut buf = vec![];
         io::stdin()

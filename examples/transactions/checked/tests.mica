@@ -1,0 +1,28 @@
+import main;
+import rules;
+
+// Check both the review path and the next ordinary request under the same policy.
+fn request(state: [Op], action: Op) -> Commit {
+    return main(Input { state: state, config: Policy { gap: 5 }, request: action });
+}
+
+test review_and_admit_at_the_boundary {
+    let early: Op = Op { op: "book", id: "early", room: "A", start: 0, end: 15 };
+    let late: Op = Op { op: "book", id: "late", room: "A", start: 20, end: 30 };
+    let check: Op = Op { op: "verify", id: "all" };
+    return request([late, early], check) == Commit { state: [late, early], result: "compatible" }
+        && request([early], late) == Commit { state: [early, late], result: "booked" }
+        && request([late], early) == Commit { state: [late, early], result: "booked" };
+}
+
+test reject_until_cancelled {
+    let early: Op = Op { op: "book", id: "early", room: "A", start: 0, end: 15 };
+    let near: Op = Op { op: "book", id: "near", room: "A", start: 19, end: 30 };
+    let check: Op = Op { op: "verify", id: "all" };
+    let denied: Commit = request([early], near);
+    let freed: Commit = request(denied.state, Op { op: "cancel", id: "early" });
+    return recover(request([early, near], check).result, "rejected") == "rejected"
+        && denied == Commit { state: [early], result: "conflict" }
+        && freed == Commit { state: [], result: "cancelled" }
+        && request(freed.state, near) == Commit { state: [near], result: "booked" };
+}

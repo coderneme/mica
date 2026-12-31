@@ -118,7 +118,44 @@ The `modules` list should contain `main.mica`, `calendar.mica`, `rules.mica` and
 
 These commands work on the selected sources without opening a store. Keep the files immutable during review. The [transaction host](#one-booking-across-processes) continues to stage and identify its own approved files. Changing the binary or a deployed module still requires a reviewed upgrade.
 
-`impact` follows imports from one entry. For a shared rule, check every entry that uses it. For example, changing `< gap` to `<= gap` on one side of `conflicts` can reject a valid booking only when the later slot was booked first. The [batch](../../examples/apps/booking/tests.mica), [ticket](../../examples/transactions/tickets/tests.mica) and [review](../../examples/transactions/tickets/checked/tests.mica) tests now cover both orders. Run the [host checks](../../tests/apps/e2e.py) too, including the entries without local tests.
+`impact` follows imports from one entry. For a shared rule, check every entry that uses it. For example, changing `< gap` to `<= gap` on one side of `conflicts` can reject a valid booking only when the later slot was booked first. The [batch](../../examples/apps/booking/tests.mica), [ticket](../../examples/transactions/tickets/tests.mica) and [review](../../examples/transactions/tickets/checked/tests.mica) tests now cover both orders. Use the [host checks](../../tests/apps/e2e.py) to verify state and receipts across requests.
+
+## Test the candidate before upgrading
+
+A policy can accept every saved booking and still mishandle the next one. The [original tests](../../examples/transactions/tests.mica) exercise a rejection, cancellation and retry. Run them alongside the [candidate's tests](../../examples/transactions/checked/tests.mica) for the five-minute boundary.
+
+```sh
+m=./target/release/mica
+dir=examples/transactions
+set -- --module examples/apps/booking/rules.mica --module examples/apps/booking/state.mica
+"$m" app impact "$dir/checked/main.mica" conflicts "$@" --suite "$dir/tests.mica"
+"$m" app test "$dir/checked/main.mica" "$@" --suite "$dir/tests.mica"
+```
+
+All three tests should appear in the impact report and pass. `suite_passed` is 1 because one came from the extra file. `--suite FILE` works with `check`, `context`, `impact` and `test`. Only `test` executes tests. The extra file appears as `@suite.mica` in diagnostics, must declare a test of its own and shares the source, module and execution budgets. Use unique names. It can import modules already loaded or explicitly selected with `--module`. It cannot discover additional files in either directory. Omit the option for `run` and `profile`.
+
+For an upgrade, choose a trusted suite separately. The host checks the saved state, runs the tests against the staged candidate and binds the exact suite bytes to the approval. A dry run creates no business receipt. Even a refused booking with a new receipt would close the [rollback window](#change-a-policy-without-losing-bookings).
+
+```sh
+dir=examples/transactions
+host="$dir/host.py"
+store=$(mktemp -d)/book.sqlite
+set -- examples/apps/booking/rules.mica examples/apps/booking/state.mica
+python3 "$host" init "$store" "$dir/main.mica" "$@"
+printf '%s' '{"op":"book","id":"a","room":"A","start":0,"end":15}' |
+  python3 "$host" submit "$store" first "$dir/main.mica" "$@"
+set -- "$dir/checked/main.mica" "$@" --check '{"op":"verify","id":"all"}' \
+  --config '{"gap":5}' --suite "$dir/checked/tests.mica"
+python3 "$host" upgrade "$store" "$@"
+```
+
+Review the store, candidate, configuration and state. Compare `suite_sha256` with the independently reviewed file digest and expect `suite_passed` to be 2. Set `approval` to the reviewed value and keep the same arguments.
+
+```sh
+python3 "$host" upgrade "$store" "$@" --approve "${approval:?}"
+```
+
+Approval reruns the suite. Changing or omitting it invalidates this approval. The suite stays outside the deployment and is unnecessary on subsequent requests. The examples in the tests set their own policy and receive no live store data. They cannot establish the correctness of every configuration. Without `--suite` the original review still applies. Listing a test file as deployment source alone provides no test evidence.
 
 ## Run the files you reviewed
 

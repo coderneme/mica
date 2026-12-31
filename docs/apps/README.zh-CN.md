@@ -118,7 +118,44 @@ set -- --module "$dir/calendar.mica" --module examples/apps/booking/rules.mica
 
 以上命令无需打开数据库。核对期间请保持所选源码不变。[事务宿主](#跨进程共用一个预约簿)仍会暂存并核对获准部署的文件。更换可执行程序或部署模块仍需预览并核准升级。
 
-`impact` 只跟踪一个入口导入的文件。修改共享规则后，请逐一核对使用它的入口。例如，把 `conflicts` 中一侧的 `< gap` 改成 `<= gap`，可能只在先订晚场时误拒恰好合规的预约。[批量预约](../../examples/apps/booking/tests.mica)、[预约序号](../../examples/transactions/tickets/tests.mica)和[升级核验](../../examples/transactions/tickets/checked/tests.mica)的测试都覆盖了两种顺序。还要运行[宿主检查](../../tests/apps/e2e.py)，覆盖没有本地测试的入口。
+`impact` 只跟踪一个入口导入的文件。修改共享规则后，请逐一核对使用它的入口。例如，把 `conflicts` 中一侧的 `< gap` 改成 `<= gap`，可能只在先订晚场时误拒恰好合规的预约。[批量预约](../../examples/apps/booking/tests.mica)、[预约序号](../../examples/transactions/tickets/tests.mica)和[升级核验](../../examples/transactions/tickets/checked/tests.mica)的测试都覆盖了两种顺序。还要用[宿主检查](../../tests/apps/e2e.py)核对跨请求状态和回执。
+
+## 升级前验证新请求
+
+已有预约可以全部通过核验，新请求仍可能被错误放行。[原入口的测试](../../examples/transactions/tests.mica)验证拒绝、取消与重新预约。把它交给候选程序，连同[候选程序自己的测试](../../examples/transactions/checked/tests.mica)一起核对五分钟的边界。
+
+```sh
+m=./target/release/mica
+dir=examples/transactions
+set -- --module examples/apps/booking/rules.mica --module examples/apps/booking/state.mica
+"$m" app impact "$dir/checked/main.mica" conflicts "$@" --suite "$dir/tests.mica"
+"$m" app test "$dir/checked/main.mica" "$@" --suite "$dir/tests.mica"
+```
+
+影响报告应列出三项测试，执行后全部通过。外部文件贡献一项，所以 `suite_passed` 为 1。`check`、`context`、`impact` 和 `test` 都接受 `--suite FILE`，其中只有 `test` 执行测试。外部文件在诊断中显示为 `@suite.mica`，必须自行声明至少一项测试，名称不能重复。它与原程序共用源码、模块和执行预算，只能导入已加载或通过 `--module` 明确选择的模块，不会从任一目录额外寻找文件。`run` 和 `profile` 不接受此选项。
+
+升级时，另选一份可信测试。宿主先核验已有状态，再对暂存的候选程序运行测试，将测试文件的准确字节绑定到本次核准。预览不产生业务回执。直接试订一旦产生新回执，即使结果是冲突，也会失去[立即回退的机会](#保留预约并更换规则)。
+
+```sh
+dir=examples/transactions
+host="$dir/host.py"
+store=$(mktemp -d)/book.sqlite
+set -- examples/apps/booking/rules.mica examples/apps/booking/state.mica
+python3 "$host" init "$store" "$dir/main.mica" "$@"
+printf '%s' '{"op":"book","id":"a","room":"A","start":0,"end":15}' |
+  python3 "$host" submit "$store" first "$dir/main.mica" "$@"
+set -- "$dir/checked/main.mica" "$@" --check '{"op":"verify","id":"all"}' \
+  --config '{"gap":5}' --suite "$dir/checked/tests.mica"
+python3 "$host" upgrade "$store" "$@"
+```
+
+核对数据库、候选部署、配置和状态。将 `suite_sha256` 与独立审阅的测试文件摘要比对，确认 `suite_passed` 为 2。审阅通过后，把核准值填入 `approval`，沿用同一组参数。
+
+```sh
+python3 "$host" upgrade "$store" "$@" --approve "${approval:?}"
+```
+
+提交前重新执行测试。更换或省略该文件都会使本次核准失效。测试文件不进入部署，以后的请求无需携带。测试自行设置样例配置，不会读取真实库中的数据，也不能证明所有配置都正确。省略 `--suite` 时仍沿用原核验方式。单把测试文件列入部署源码无法证明它执行过。
 
 ## 只运行核准过的文件
 
