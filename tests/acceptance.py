@@ -9376,6 +9376,24 @@ await llm.analyze()"""
         self.assertEqual(seen, expected)
 
     def test_mcp_tools_and_invalid_source(self):
+        # A notification has no reply. Preserve the negotiated version,
+        # integer convention and original ID even across a protocol error.
+        raw = b"".join((
+            frame("initialize", {"protocolVersion": "2025-03-26"}, "start"),
+            frame("notifications/initialized", {}),
+            frame("tools/call", {"name": "unknown"}, "9007199254740993"),
+            frame("ping", {}, 3),
+        ))
+        result = sp.check_output([*self.args, "--quote-wide-ints", "serve"], input=raw)
+        init, error, ping = map(json.loads, result.splitlines())
+        self.assertEqual(init["id"], "start")
+        self.assertEqual(init["result"]["protocolVersion"], "2025-03-26")
+        self.assertEqual(init["result"]["capabilities"], {"tools": {"listChanged": False}})
+        self.assertIn("decimal strings", init["result"]["instructions"])
+        self.assertEqual(error, {"jsonrpc": "2.0", "id": "9007199254740993",
+                                 "error": {"code": -32602, "message": "unknown tool"}})
+        self.assertEqual(ping, {"jsonrpc": "2.0", "id": 3, "result": {}})
+
         session = MCP(self.args)
         try:
             with self.assertRaises(ValueError):
