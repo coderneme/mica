@@ -107,10 +107,17 @@ def json_input(value, name, limit):
     return raw
 
 
-def initialize(path, app, config):
+def initialize(path, app, config, *, check=None):
     entry, identity = app
     config = json_input(config, "configuration", 65536)
+    if check is not None:
+        check = json_input(check, "check", INPUT_LIMIT)
     invoke(entry, "check")
+    if check is not None:
+        # Use the upgrade review protocol before issuing a contract or reserving a file.
+        contract = "" if uses_context(identity) else None
+        if evaluate(entry, b"[]", config, check, contract, True) != (b"[]", "compatible"):
+            raise ValueError("initial review must return compatible and preserve the empty state")
     # Reserve a fresh path. Missing stores are never initialized on submit.
     os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
     with closing(connect(path)) as db, db:
@@ -446,6 +453,7 @@ def main():
         cmd.add_argument("store", type=Path)
         if action == "init":
             cmd.add_argument("--config", default="{}")
+            cmd.add_argument("--check", help="JSON request to review the initial configuration on empty state")
         else:
             cmd.add_argument("request_id")
             cmd.add_argument("--if-revision", type=int, help="only apply a new request to this state revision")
@@ -510,7 +518,8 @@ def main():
             cmd = [CLI, "app", "run", entry, "--allow", "stdin", *flags]
             raise SystemExit(subprocess.run(cmd).returncode)
         if args.action == "init":
-            initialize(args.store, app, args.config.encode())
+            check = args.check.encode() if args.check is not None else None
+            initialize(args.store, app, args.config.encode(), check=check)
         elif args.action in ("upgrade", "rollback"):
             options = {"state_change": args.migrate_state}
             if args.action == "upgrade":

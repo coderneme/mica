@@ -164,12 +164,28 @@ printf '%s' "$b" | python3 "$host" receipt "$store" r2
 
 This returns the original conflict at revision 1. An unknown ID or different bytes leave stdout empty and return an error. The answer describes that past decision only. It gives no evidence of current availability or permission to repeat an external write. New submissions still require the pinned deployment.
 
-- The store pins the CLI digest, module names and contents, and the host supplies fixed configuration at creation. Keep the files and executable immutable. Even a rebuild can change the digest. Use the reviewed switch below for compatible state. Opening a missing store for submission fails. Initialization checks the program and JSON syntax. Mica checks typed configuration and business rules when it evaluates a request.
+- The store pins the CLI digest, module names and contents, and the host supplies fixed configuration at creation. Keep the files and executable immutable. Even a rebuild can change the digest. Use the reviewed switch below for compatible state. Opening a missing store for submission fails. By default, initialization checks the program and JSON syntax. Mica checks typed configuration and business rules when it evaluates a request.
 - One request ID identifies exact input bytes in this store. Changing whitespace counts as different input. IDs use 1–80 ASCII letters, digits, underscores or hyphens. Preserve the bytes and ID after a lost reply. Each successful evaluation stores a receipt, including a business refusal. Invalid requests and evaluation errors commit nothing. A retry returns the original result without evaluating again. Ordinary requests advance the revision only on a change of state.
 - The host passes `{state, config, request}` to the pure program and accepts `{state, result}`. State starts as an empty list. The host evaluates outside the write transaction, then checks the receipt and revision under a SQLite write lock. By default a stale proposal is evaluated again. At most three proposals are tried, with a one-second SQLite lock timeout per wait. State and receipt commit together before stdout. A busy store or repeated changes can require another submission.
 - Use for small synthetic data. The envelope fits the normal app input limit, and the complete app result including state must fit the output limit. The store retains request and response bytes with no automatic expiry. Read integer output with an exact parser. The transaction covers this local database only. It grants no HTTP access, model calls or writes to other systems. External effects require separate authorization and deduplication.
 
 Run `python3 tests/apps/e2e.py` for process restarts, deterministic interleavings, receipt replay, refusals and an independent integer accumulator. See the [verification record](report.md).
+
+## Review the initial configuration
+
+A deployment digest alone cannot tell whether a five-minute interval is valid. If the entry supports upgrade reviews, pass its review request to `init --check`. In a trusted checkout the [checked booking entry](../../examples/transactions/checked/main.mica) can validate the proposed policy before the store exists.
+
+```sh
+host=examples/transactions/host.py
+set -- examples/transactions/checked/main.mica examples/apps/booking/rules.mica examples/apps/booking/state.mica
+new_store=$(mktemp -d)/book.sqlite
+probe='{"op":"verify","id":"all"}'
+python3 "$host" init "$new_store" "$@" --config '{"gap":5}' --check "$probe"
+```
+
+A negative gap or a text value here fails without creating the database. Mica must return `compatible` and the same empty state. No reservation, application receipt or active contract is issued by the review. Successful creation starts at revision zero. The application decides which conditions it verifies. This does not exercise future requests or authorize a policy on the caller's behalf.
+
+Use the same request as for upgrades. With the checked ticket entry pass `--context` and `--check '{"action":{"op":"verify","id":"all"}}'`. To pin the program too, add the independently approved `--deployment` for that entry and mode. In Python pass JSON bytes to `host.initialize(path, app, config, check=probe)`. Omit `check` for applications without a review operation.
 
 ## Act on the revision you reviewed
 

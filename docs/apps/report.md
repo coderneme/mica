@@ -24,6 +24,10 @@ The integrated CLI replayed both policies on one build. Each implementation pass
 
 [Reviewing the deployed files](README.md#run-the-files-you-reviewed) caught three edits that preserved the static report. The optional host path costs more. Across six orders per application, the two median times were 55–60 ms with a fresh Python host, about 7 ms with an existing interpreter and 4–5 ms for direct execution without deployment checks. These measurements exclude approval and model costs.
 
+对两个可核验的预约入口，原来负数和文本间隔都能建库，四次首次预约均失败。使用 [init --check](README.zh-CN.md#建库前核对初始配置) 后，14 次核对中的 10 个无效配置在建库前被拒绝，4 个有效配置均可建库、预约和重放。另一个应用返回兼容却试图写入初始记录，也被拒绝。两种入口各交替六对，从启动宿主到读回第 0 版与空回执，核验的配对中位开销分别为 5.63 和 4.40 毫秒。
+
+[Initial review](README.md#review-the-initial-configuration) rejected ten invalid configurations before store creation. All four valid cases supported the first reservation and its replay. The extra application invocation cost a median 5.63 ms for plain bookings and 4.40 ms for tickets across six local pairs each.
+
 ## 同一份规则供多个入口使用 / Sharing a rule across entry points
 
 [显式选择模块](README.zh-CN.md#跨应用共用模块)省去了把导入文件复制到入口目录这一步。一个最小例子中，沿用旧副本会返回 4，指定新规则后返回 8。对四个应用入口做了 48 项对照，显式选择与旧版手工放入正确文件的结果一致，包含权限、输入和预算拒绝。两个已有数据库分别验证了升级、重放和回退。事务宿主仍核对部署身份。
@@ -106,9 +110,9 @@ python3 tests/apps/compat.py
 
 [两次独立请求](results/independent.json) 对同一房间和时段都返回 booked。普通批量程序每次从空状态开始，继续保留这个行为。现在可以选择[本地事务宿主](README.zh-CN.md#跨进程共用一个预约簿)。[新入口](../../examples/transactions/main.mica)复用同一套预约规则和状态函数。原来的两次应用变更、合并版清单和 Rust 工具链没有改动。
 
-运行 `python3 tests/apps/e2e.py` 可复核 13 组应用检查、3 组部署核准检查、14 组事务检查、13 组预约序号和核验检查、20 组部署切换与迁移检查。交错测试在选定步骤启动另一个独立进程，等其提交后继续。使用实际 Mica 结果和两个独立数据库连接。
+运行 `python3 tests/apps/e2e.py` 可复核 13 组应用检查、6 组部署与初始配置检查、14 组事务检查、13 组预约序号和核验检查、20 组部署切换与迁移检查。交错测试在选定步骤启动另一个独立进程，等其提交后继续。使用实际 Mica 结果和两个独立数据库连接。
 
-全量检查可选 `python3 tests/apps/e2e.py --parallel`。按发现顺序轮流分给三个进程，当前各 21 项。单项内部的进程重启、交错步骤和临时数据库保持独立。与串行逐项核对测试名和结果，63 项无缺漏或重复。下列计时和反例采集时是 57 项，每个进程 19 项。用当时的测试检查 `e0023b0` 的预约应用，保留了两条缺少冲突详情的错误和一条应用测试名单不符的失败，整组非零退出。
+全量检查可选 `python3 tests/apps/e2e.py --parallel`。按发现顺序轮流分给三个进程，当前各 22 项。单项内部的进程重启、交错步骤和临时数据库保持独立。与串行逐项核对测试名和结果，66 项无缺漏或重复。下列计时和反例采集时是 57 项，每个进程 19 项。用当时的测试检查 `e0023b0` 的预约应用，保留了两条缺少冲突详情的错误和一条应用测试名单不符的失败，整组非零退出。
 
 用已构建的工作树交替执行两对。整轮从日常 `verify.sh source` 开始，接着运行端到端检查和 `replay.py`，包括核对结果的时间。没有计入打包、干净重建、手册和远端核对。
 
@@ -131,7 +135,7 @@ The optional `--parallel` run saved about 16.7 seconds per local verification cy
 
 另用没有 CLI 和应用源码的独立目录运行只读 `receipt` 查询。取消后能按原请求号和字节读回预约时的答复，未知号或不同字节被拒绝，数据库内容逐字节不变。跨构建复核中，`submit` 仍拒绝不同部署，`receipt` 返回原结果。这一步只读回历史决定。
 
-The [local host](README.md#one-booking-across-processes) keeps state and a byte-exact receipt in one SQLite transaction. The 63 end-to-end groups include 13 application checks, 3 deployment identity checks, 14 transaction and receipt checks, 13 booking ticket and review checks and 20 deployment and migration checks. Controlled interleavings cover stale writes and retries. Load, interruption during a write, remote services and delivery to third parties remain untested.
+The [local host](README.md#one-booking-across-processes) keeps state and a byte-exact receipt in one SQLite transaction. The 66 end-to-end groups include 13 application checks, 6 deployment and initialization checks, 14 transaction and receipt checks, 13 booking ticket and review checks and 20 deployment and migration checks. Controlled interleavings cover stale writes and retries. Load, interruption during a write, remote services and delivery to third parties remain untested.
 
 ## 保留状态的部署切换 / State-preserving upgrades
 

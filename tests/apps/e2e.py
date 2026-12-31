@@ -371,6 +371,55 @@ class DeploymentChecks(StoreCase):
         self.assertEqual((p.returncode, p.stderr), (0, b""), p.stderr)
         return p.stdout
 
+    def test_initial_review_before_creating_a_store(self):
+        self.sources[0] = ROOT / "examples/transactions/checked/main.mica"
+        probe = '{"op":"verify","id":"all"}'
+        pin = json.loads(self.command("check", *self.sources))["deployment"]
+        init = ["init", "--deployment", pin, "--check", probe]
+        for config, reason in [('{"gap":-1}', "E_REJECT"), ('{"gap":"5"}', "E_INPUT")]:
+            self.assertIn(reason, self.call(*init, "--config", config, error=True))
+            self.assertFalse(self.store.exists())
+        self.assertIn("compatible", self.call("init", "--check", json.dumps(self.first), error=True))
+        self.assertFalse(self.store.exists())
+        self.call(*init, "--config", '{"gap":5}')
+        self.assertEqual(self.saved(), (0, [], []))
+        self.request("first", self.first, "booked", 1)
+        self.request("close", dict(self.second, start=19, end=30), "conflict", 1)
+        self.request("exact", dict(self.second, start=20, end=30), "booked", 2)
+
+    def test_initial_review_uses_pinned_inputs(self):
+        folder = ROOT / "examples/transactions/tickets"
+        paths = [folder / "checked/main.mica", folder / "calendar.mica", self.sources[1]]
+        config = bytearray(b'{"gap":5}')
+        check = bytearray(b'{"action":{"op":"verify","id":"all"}}')
+        original = host.invoke
+
+        def reuse(*args):
+            config[:] = b'{"gap":-1}'
+            check[:] = b'{}'
+            return original(*args)
+
+        with host.application(paths, context=True) as app, patch.object(host, "invoke", reuse):
+            host.initialize(self.store, app, config, check=check)
+        self.assertEqual(self.saved(), (0, [], []))
+        with closing(host.connect(self.store)) as db:
+            self.assertEqual(db.execute("SELECT config FROM snapshot").fetchone()[0], b'{"gap":5}')
+
+    def test_initial_review_cannot_seed_state(self):
+        main = self.folder / "main.mica"
+        main.write_text("""needs stdin;
+record Request { state: [int], config: int, request: bool }
+record Answer { state: [int], result: text }
+fn main(input: Request) -> Answer {
+    return Answer { state: [input.config], result: "compatible" };
+}
+""")
+        target = self.folder / "new.sqlite"
+        with host.application([main]) as app:
+            with self.assertRaisesRegex(ValueError, "empty state"):
+                host.initialize(target, app, b"7", check=b"true")
+        self.assertFalse(target.exists())
+
     def test_reviewed_initialization(self):
         rule = self.folder / "rules.mica"
         original = self.sources[1].read_bytes()
