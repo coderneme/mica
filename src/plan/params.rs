@@ -491,11 +491,24 @@ impl Parameters {
             if cols.bounds().has_shares() {
                 cols.check_share_bounds(None)?;
             }
-            // A bound interval may now fix a field on both sides of a pair.
-            if !cols.filters.pair_identity().is_empty()
-                && !cols.filters.required_ranges().is_empty()
-            {
-                cols.check_pair_identity()?;
+            // All endpoints are now bound, regardless of argument order.
+            if !cols.filters.required_ranges().is_empty() {
+                if !cols.filters.pair_identity().is_empty() {
+                    cols.check_pair_identity()?;
+                }
+                if cols.aggregate.partial_count().is_none() {
+                    if let Some(min) = cols.aggregate.minimum_count() {
+                        cols.check_repetition(".count", min, cols.aggregate.count_if())?;
+                    }
+                }
+                if let Aggregate::Group {
+                    measures: Measures::Indicator { indicator, .. },
+                    min_sum: Some(min),
+                    ..
+                } = &cols.aggregate
+                {
+                    cols.check_repetition("indicator .sum", *min, Some(indicator))?;
+                }
             }
             cols.check_score_bounds(None)?;
             if !cols.per_group.is_empty() {

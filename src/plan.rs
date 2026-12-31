@@ -2824,7 +2824,7 @@ impl Columns {
         if !minimum.matches(1) && !params.is_some_and(|p| p.dynamic_minimum(field)) {
             match (field, &self.aggregate) {
                 (GroupField::Count, a) if a.partial_count().is_none() => {
-                    self.check_repetition(".count", a.count_if())
+                    self.check_repetition(".count", minimum, a.count_if())
                 }
                 (
                     GroupField::Sum,
@@ -2832,7 +2832,7 @@ impl Columns {
                         measures: Measures::Indicator { indicator, .. },
                         ..
                     },
-                ) => self.check_repetition("indicator .sum", Some(indicator)),
+                ) => self.check_repetition("indicator .sum", minimum, Some(indicator)),
                 _ => Ok(()),
             }
             .map_err(at)?;

@@ -2,6 +2,14 @@
 //! rows or the corresponding key in a complete reference report.
 use super::*;
 
+// A hit can constrain a repeated observation within one group. Pairing
+// instead shares the object identity across two distinct periods.
+#[derive(Clone, Copy)]
+enum ValueScope<'a> {
+    Group(Option<&'a CountIf>, &'a [Selected]),
+    Pair(&'a str),
+}
+
 /// A resolved slot in the group's checked array of at most three bounds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RankSource {
@@ -606,32 +614,48 @@ impl Columns {
     // A repeated hit needs at least one identity component that can vary
     // within the group. An equality in count_if or indicator fixes a column
     // only for that measure's hits, never for the other rows in the group.
-    pub(super) fn check_repetition(&self, measure: &str, hit: Option<&CountIf>) -> Result<()> {
-        let group = self.aggregate.fields().0;
-        let row = &self.filters.row;
-        let fixed = |name: &str| {
-            group.position(name).is_some()
-                || row.equals.iter().any(|c| c.field == name)
-                || row.equals_int.iter().any(|c| c.field == name)
-                || matches!(hit, Some(CountIf::Equals(c)) if c.field == name)
-                || matches!(hit, Some(CountIf::EqualsInt(c)) if c.field == name)
-        };
+    pub(super) fn check_repetition(
+        &self,
+        measure: &str,
+        minimum: GroupBound<i64>,
+        hit: Option<&CountIf>,
+    ) -> Result<()> {
+        if minimum.matches(1) {
+            return Ok(());
+        }
         for (op, identity) in [
             ("jsonl.require_unique", self.filters.identity()),
             ("jsonl.require_pairs", self.filters.pair_identity()),
         ] {
-            if !identity.is_empty() && identity.iter().all(|c| fixed(&c.field)) {
+            if identity.is_empty() {
+                continue;
+            }
+            // The product is an upper bound even if columns are correlated.
+            // Stop as soon as this check cannot exclude the requested count.
+            let mut possible = 1i64;
+            for (i, column) in identity.iter().enumerate() {
+                // Given the preceding columns, an alias contributes no
+                // further choices to the composite identity.
+                let scope = ValueScope::Group(hit, &identity[..i]);
+                possible = possible.saturating_mul(self.value_limit(&column.field, scope));
+                if minimum.matches(possible) {
+                    break;
+                }
+            }
+            if !minimum.matches(possible) {
                 let fields: Vec<_> = identity.iter().map(|c| c.field.as_ref()).collect();
-                bail!(
-                    "{measure} cannot exceed 1 per group: the group key and equalities fix {op} identity .{}",
-                    fields.join(", .")
-                );
+                let fields = fields.join(", .");
+                if possible == 1 {
+                    bail!("{measure} cannot exceed 1 per group: the group key and equalities fix {op} identity .{fields}");
+                }
+                bail!("{measure} cannot exceed {possible} per group: check the ranges on {op} identity .{fields}");
             }
         }
-        for range in self.filters.required_ranges() {
+        for range in self.filters.required_ranges().iter().filter(|r| r.complete) {
+            let possible = self.value_limit(&range.field, ValueScope::Group(hit, &[]));
             ensure!(
-                !range.complete || !fixed(&range.field),
-                "{measure} cannot exceed 1 per group: jsonl.require_range with complete allows each .{} only once",
+                minimum.matches(possible),
+                "{measure} cannot exceed {possible} per group: jsonl.require_range with complete allows each .{} only once",
                 range.field
             );
         }
@@ -705,10 +729,10 @@ impl Columns {
         // an explicit lower bound on that count.
         if self.aggregate.partial_count().is_none() {
             if previous > 1 {
-                self.check_repetition(".prior_count", conditional)?;
+                self.check_repetition(".prior_count", GroupBound::AtLeast(previous), conditional)?;
             }
             if current > 1 {
-                self.check_repetition(".count", conditional)?;
+                self.check_repetition(".count", GroupBound::AtLeast(current), conditional)?;
             }
         }
         ensure!(
@@ -766,32 +790,45 @@ impl Columns {
     // Follow exact equalities in either direction. Only matched pairs
     // share row predicates. Input ranges hold even before filtering.
     fn fixed_in_pair(&self, name: &str, period: &str) -> bool {
-        let ids = self.filters.pair_identity();
+        self.value_limit(name, ValueScope::Pair(period)) == 1
+    }
+
+    fn value_limit(&self, name: &str, scope: ValueScope<'_>) -> i64 {
+        let (period, hit, known) = match scope {
+            ValueScope::Pair(period) => (Some(period), None, self.filters.pair_identity()),
+            ValueScope::Group(hit, known) => (None, hit, known),
+        };
         let (group, _) = self.aggregate.fields();
         let row = &self.filters.row;
-        let matched = !self.filters.pair_before_filter();
+        let matched = period.is_none() || !self.filters.pair_before_filter();
         let ranges = self.filters.required_ranges();
         let fixed = |field: &str| {
             group.kind(field).is_some()
-                || ids.iter().any(|c| c.field.as_ref() == field)
+                || known.iter().any(|c| c.field.as_ref() == field)
+                || matches!(hit, Some(CountIf::Equals(c)) if c.field == field)
+                || matches!(hit, Some(CountIf::EqualsInt(c)) if c.field == field)
                 || (matched
                     && (coverage::value(&row.equals, field).is_some()
                         || coverage::value(&row.equals_int, field).is_some()))
         };
         // The current and prior predicates select different period values.
-        if name == period {
-            return false;
+        if period == Some(name) {
+            return i64::MAX;
         }
-        if ranges.is_empty() && (!matched || row.compare_int.is_empty()) {
-            return fixed(name);
-        }
-        let mut seen = vec![name];
+        let comparison = match hit {
+            Some(CountIf::CompareInt(c)) if c.op == ColumnOp::Equals => Some(c),
+            _ => None,
+        };
+        // Only follow exact aliases. Keep the common single-column case
+        // allocation free, even when its value is range constrained.
+        let mut seen = Vec::new();
+        let (mut low, mut high) = (i64::MIN, i64::MAX);
+        let mut field = name;
         let mut i = 0;
-        while let Some(&field) = seen.get(i) {
+        loop {
             if fixed(field) {
-                return true;
+                return 1;
             }
-            i += 1;
             let mut tie = |left, right| {
                 let other = if field == left {
                     right
@@ -800,7 +837,7 @@ impl Columns {
                 } else {
                     return;
                 };
-                if other != period && !seen.contains(&other) {
+                if other != name && Some(other) != period && !seen.contains(&other) {
                     seen.push(other);
                 }
             };
@@ -811,17 +848,31 @@ impl Columns {
                     }
                 }
             }
+            if let Some(c) = comparison {
+                tie(&c.field, &c.other);
+            }
             for range in ranges {
-                if range.bounds.min == range.bounds.max {
-                    match &range.bounds.min {
-                        InputBound::Integer(_) if range.field == field => return true,
-                        InputBound::Field { field: other } => tie(&range.field, other),
-                        _ => (),
+                if range.field == field {
+                    let b = range.bounds.constants();
+                    low = low.max(b.min);
+                    high = high.min(b.max);
+                }
+                if let InputBound::Field { field: other } = &range.bounds.min {
+                    if range.bounds.min == range.bounds.max {
+                        tie(&range.field, other);
                     }
                 }
             }
+            let Some(&next) = seen.get(i) else { break };
+            field = next;
+            i += 1;
         }
-        false
+        // Let range validation diagnose inverted endpoints. Saturation
+        // stays above every admissible count, including the full i64 domain.
+        if low > high {
+            return i64::MAX;
+        }
+        high.saturating_sub(low).saturating_add(1)
     }
 
     // A pair has the same identity and full group key on both sides.

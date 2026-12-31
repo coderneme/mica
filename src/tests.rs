@@ -9802,6 +9802,65 @@ fn identities_limit_repeated_hits_per_group() -> Result<()> {
         .contains(".prior_count cannot exceed 1"));
     Program::compile(&paired.replace("group_by(.id:int", "group_by(.project"))?;
 
+    // Two receipts can have the same order, but at most one can have
+    // the order number as its own receipt number.
+    let hits = "jsonl.require_unique(.receipt:int)\njsonl.group_by(.order:int,.units,.sum,1,count_if(.receipt == .order))\njsonl.at_least(.count,2)";
+    let indicator = hits
+        .replace(
+            ".units,.sum,1,count_if(.receipt == .order)",
+            "indicator(.order == .receipt),.sum,1",
+        )
+        .replace("(.count,2)", "(.sum,2)");
+    for query in [hits, &indicator] {
+        let err = Program::compile(query).err().unwrap();
+        assert!(err.to_string().contains("cannot exceed 1 per group"));
+    }
+    let records = br#"{"order":7,"receipt":7,"units":5}
+{"order":7,"receipt":8,"units":6}"#;
+    for query in [
+        hits.replace(" == ", " >= "),
+        indicator.replace("(.sum,2)", "(.count,2)"),
+    ] {
+        let result = Program::compile(&query)?.counts(records.as_slice())?;
+        assert_eq!(result.groups, 1);
+    }
+
+    // The upper bound is the product of the remaining key domains.
+    let grid = "jsonl.require_unique(.job:text,.lane:int,.attempt:int)
+jsonl.require_range(.lane,1,2)
+jsonl.require_range(.attempt,1,$end)
+jsonl.count_by(.job,1)
+jsonl.at_least(.count,4)";
+    let input = br#"{"job":"x","lane":1,"attempt":1}
+{"job":"x","lane":1,"attempt":2}
+{"job":"x","lane":2,"attempt":1}
+{"job":"x","lane":2,"attempt":2}"#;
+    let attempts = Template::compile(grid)?;
+    attempts.bind(&["end=2"])?;
+    let err = attempts.bind(&["end=1"]).err().unwrap();
+    assert!(err.to_string().contains("cannot exceed 2 per group"));
+    let valid = attempts.bind(&["end=2"])?;
+    assert_eq!(valid.counts(input.as_slice())?.groups, 1);
+    // Two names for the same attempt cannot create four identities.
+    let linked = grid.replace(
+        "jsonl.count_by",
+        "jsonl.equals(.lane,.attempt)\njsonl.count_by",
+    );
+    let err = Template::compile(&linked).err().unwrap();
+    assert!(err.to_string().contains("cannot exceed 2 per group"));
+    let full = grid.replace("1,$end", "-9223372036854775808,9223372036854775807");
+    assert_eq!(Program::compile(&full)?.counts(input.as_slice())?.groups, 1);
+
+    let alias = "jsonl.require_unique(.id:int)
+jsonl.require_range(.id,1,3)
+jsonl.require_range(.receipt,3,5)
+jsonl.equals(.receipt,.id)
+jsonl.count_by(.job,1)
+jsonl.at_least(.count,2)";
+    let err = Program::compile(alias).err().unwrap();
+    assert!(err.to_string().contains("cannot exceed 1 per group"));
+    Program::compile(&alias.replace(",3,5", ",2,5"))?;
+
     // Only the hit is unique. Both observations still contribute to
     // the row count, and a single partial can describe many originals.
     let input = br#"{"id":7,"project":"x","v":8,"n":3}

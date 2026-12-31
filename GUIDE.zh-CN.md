@@ -132,6 +132,8 @@ jsonl.at_least(.sum, 11)
 
 **哪些扩展名至少出现两次？** 声明 `jsonl.require_unique(.path: text)` 后，按 `.extension` 分组，再用 `jsonl.at_least(.count, 2)`。如果把 `.path` 也放进组键，每组最多一行。检查器会在读取文件前拒绝这条规则。组合标识只固定了部分字段时，同组仍可能有多行。
 
+如果每个任务的尝试编号唯一，编号只能是 1 或 2，要求同一任务至少尝试三次就会漏掉所有任务。用 `jsonl.require_unique(.job:text,.attempt:int)` 和 `jsonl.require_range(.attempt,1,2)` 声明这两条约束后，按任务分组的 `jsonl.at_least(.count,3)` 会在读入前报错。如果编号只在各执行环境内唯一，标识应包含环境列。两个环境各有两次尝试时，任务可以有四行。
+
 检查覆盖写死或传参的计数下限，包括 `count_if` 的次数、`indicator` 的命中合计和同一输入中上期的计数。组键和相等条件都能固定标识字段。指标内部的相等条件只约束该指标的命中行。配对标识在每期内唯一，`complete` 区间的每个整数也只出现一次。使用 `totals` 时，一行可以代表多次观测。普通求和只有一行也能超过 1。
 
 * 在可选的 `jsonl.read` 后、任何行筛选前声明一次。完整写法为 `checked = jsonl.require_unique(rows, .event_id: int)`。整份输入的每一行都要检查，包括后续不会命中的行。多列合起来构成一个标识。`text` 按 JSON 解码后的 UTF-8 字节比较，不能全为空白。`int` 用有符号 64 位整数，遵守[读取大整数的约定](#读回宿主转发的大整数)。

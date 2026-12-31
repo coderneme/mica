@@ -2777,6 +2777,27 @@ return report(run, over, reply)"""
         approved = "samples@" + sha256(b"2").hexdigest() + "=2"
         m = MCP(self.args)
         self.addCleanup(m.close)
+        # A receipt is unique within a period. Equating it to the group
+        # key makes a two-receipt prior sample impossible for every order.
+        impossible = """jsonl.require_unique(.period:text,.receipt:int)
+jsonl.equals(.receipt,.order)
+jsonl.equals(.period,"b")
+jsonl.group_by(.order:int,.units,.sum,1)
+jsonl.above(.sum,same_metric(.period == "a"))
+jsonl.at_least(.prior_count,$samples)
+await llm.analyze()"""
+        error = self.cli("check", "--pin", "-e", impossible, "--arg", approved, code=1)
+        self.assertIn(".prior_count cannot exceed 1 per group", error["error"])
+        with self.assertRaisesRegex(ValueError, r"\.prior_count cannot exceed 1 per group"):
+            m.tool("check", script=impossible, args=[approved], pin=True, requests=jobs)
+        # Distinct receipts for one order can support a real increase.
+        valid = impossible.replace("jsonl.equals(.receipt,.order)\n", "").split("\nawait")[0]
+        ledger = encode([dict(period=p, order=7, receipt=i, units=n)
+                         for p, i, n in [("a", 1, 4), ("a", 2, 6), ("b", 1, 20)]])
+        report = json.loads(sp.check_output([*self.args, "run", "-e", valid, "--arg", approved],
+                                            input=ledger))
+        self.assertEqual(report["top"][0]["prior_count"], 2)
+        self.assertEqual(report["top"][0]["sum"], 20)
         pin = m.tool("check", script=script, args=[approved], pin=True, requests=jobs)
         self.assertEqual(pin["plan"]["min_prior_count"], 2)
         self.assertEqual(self.cli("check", "-e", script, "--pin", "--arg", "samples=2")["program_sha256"],

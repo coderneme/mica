@@ -132,6 +132,8 @@ jsonl.at_least(.sum, 11)
 
 **Which extensions occur twice?** After `jsonl.require_unique(.path: text)`, group by `.extension` and require `jsonl.at_least(.count, 2)`. Including `.path` in the group key would split every pair. The checker rejects that rule before reading the files. A composite identity can still vary when the group fixes only part of it.
 
+Suppose attempt numbers are unique within each job and can only be 1 or 2. Requiring three attempts would silently exclude every job. With `jsonl.require_unique(.job:text,.attempt:int)` and `jsonl.require_range(.attempt,1,2)`, Mica rejects `jsonl.at_least(.count,3)` on groups by job before reading input. If numbering restarts in each environment, include the environment in the identity. Two environments with two attempts each can supply four rows per job.
+
 This check covers constant and bound minimum counts, including `count_if`, hit totals from `indicator`, and counts for a prior period in the same input. A group key or an equality can fix an identity field. An equality inside a measure only fixes that field for its hits. Paired identities are unique within each period, and a `complete` interval allows each integer once. A row carrying `totals` can represent many observations. Ordinary sums can exceed one even on a single row.
 
 * Declare the identity once, after the optional `jsonl.read` and before any row filters. The named form is `checked = jsonl.require_unique(rows, .event_id: int)`. The check covers every input row, including rows that subsequent filters discard. Multiple fields form a single identity. Text compares by decoded UTF-8 bytes and cannot be blank. Signed 64-bit integers follow the [input convention](#reading-integers-forwarded-by-a-host).
