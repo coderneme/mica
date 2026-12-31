@@ -11,7 +11,7 @@ def main():
                    cwd=ROOT, check=True)
     pinned = freeze()
     records = ROOT / "docs/apps/results"
-    recorded = json.loads((records / "merged-freeze.json").read_bytes())
+    recorded = json.loads((records / "current-freeze.json").read_bytes())
     previous = json.loads((records / "replay.json").read_bytes())
     summary = {"source_matches_freeze": recorded["toolchain"] == pinned["toolchain"],
                "binary_sha256": pinned["binary_sha256"], "agent": None}

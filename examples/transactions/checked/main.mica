@@ -5,6 +5,7 @@ import state;
 record Policy { gap: int = 0 }
 record Input { state: [Op], config: Policy, request: Op }
 record Commit { state: [Op], result: text }
+record Pair { prior: int, current: int }
 
 // Replay the active bookings, including their rooms and times, under the proposed policy.
 fn verify(active: [Op], gap: int) -> [Op] {
@@ -12,7 +13,19 @@ fn verify(active: [Op], gap: int) -> [Op] {
     for saved in active {
         if saved.op != "book" { fail "unexpected operation in active bookings"; }
         let step: Change = apply(accepted, saved, gap);
-        if step.event != "booked" { fail step.event; }
+        if step.event != "booked" {
+            // Count every room in snapshot order. Only look for a pair on rejection.
+            if step.event == "conflict" {
+                let prior: int = 0;
+                let current: int = 1;
+                for earlier in accepted {
+                    if prior == 0 && conflicts(earlier, saved, gap) { prior = current; }
+                    current = current + 1;
+                }
+                if prior != 0 { fail step.event, Pair { prior: prior, current: current }; }
+            }
+            fail step.event;
+        }
         accepted = step.active;
     }
     return accepted;

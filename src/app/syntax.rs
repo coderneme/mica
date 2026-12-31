@@ -40,6 +40,7 @@ impl Pos {
             hint,
             phase: "static",
             impact: None,
+            details: None,
         })
     }
 }
@@ -81,7 +82,7 @@ pub(super) enum Action {
     If(Expr, Vec<Stmt>, Vec<Stmt>),
     For(String, Expr, Vec<Stmt>),
     Return(Expr),
-    Fail(Expr),
+    Fail(Expr, Option<Box<Expr>>),
 }
 
 pub(super) struct Expr(pub Pos, pub Kind);
@@ -305,7 +306,13 @@ impl Parser {
                 let a = if self.eat("return") {
                     Action::Return(self.expr(0, 0)?)
                 } else if self.eat("fail") {
-                    Action::Fail(self.expr(0, 0)?)
+                    let message = self.expr(0, 0)?;
+                    let details = if self.eat(",") {
+                        Some(Box::new(self.expr(0, 0)?))
+                    } else {
+                        None
+                    };
+                    Action::Fail(message, details)
                 } else {
                     let declare = self.eat("let");
                     let var = self.name()?;

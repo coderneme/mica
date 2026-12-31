@@ -27,6 +27,8 @@ struct Fault {
     hint: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     impact: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    details: Option<Value>,
 }
 
 #[derive(clap::ValueEnum, Clone, Debug, PartialEq)]
@@ -232,7 +234,8 @@ pub(crate) fn dispatch(args: Args, integers: JsonIntegers) -> io::Result<()> {
             io::stdout().lock().write_all(&bytes)
         }
         Err(e) => {
-            eprintln!("{}", serde_json::to_string(&e)?);
+            let diagnostic = integers.encode(&e).map_err(io::Error::other)?;
+            eprintln!("{diagnostic}");
             std::process::exit(1)
         }
     }

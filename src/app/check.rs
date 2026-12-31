@@ -131,8 +131,26 @@ impl Project {
                     self.want(env, x, result)?;
                     ends = true;
                 }
-                Action::Fail(x) => {
+                Action::Fail(x, details) => {
                     self.want(env, x, "text")?;
+                    if let Some(expr) = details {
+                        // Never export a whole input record or pick up new fields by default.
+                        let ty = self.infer(env, expr, None)?;
+                        let valid = match &expr.1 {
+                            Kind::Make(_, fields) if !fields.is_empty() => {
+                                let def = &self.defs[&ty];
+                                fields.len() == def.fields.len()
+                                    && def.fields.iter().all(|f| f.ty == "int")
+                            }
+                            _ => false,
+                        };
+                        if !valid {
+                            return Err(expr.0.error(
+                                "E_TYPE",
+                                "specify rejection details as a nonempty record literal with every integer field explicit",
+                            ));
+                        }
+                    }
                     ends = true;
                 }
             }

@@ -172,10 +172,14 @@ impl<'a> Machine<'a> {
                     env.insert(name.clone(), v);
                 }
                 Action::Return(x) => return self.expr(env, x).map(Some),
-                Action::Fail(x) => {
+                Action::Fail(x, details) => {
                     let message = self.expr(env, x)?;
                     let s = message.as_str().unwrap();
-                    return Err(p.error("E_REJECT", if s.is_empty() { "rejected" } else { s }));
+                    let mut error = p.error("E_REJECT", if s.is_empty() { "rejected" } else { s });
+                    if let Some(expr) = details {
+                        error.details = Some(self.expr(env, expr)?);
+                    }
+                    return Err(error);
                 }
                 Action::If(c, a, b) => {
                     let branch = if self.expr(env, c)? == true { a } else { b };
@@ -205,11 +209,15 @@ impl<'a> Machine<'a> {
         }
         Ok(None)
     }
-    fn expr(&mut self, env: &Env, x: &Expr) -> Result<Value> {
-        self.tick(&x.0)?;
+    fn check_expr(&mut self, p: &Pos) -> Result<()> {
+        self.tick(p)?;
         if self.frames >= 80 {
-            return Err(x.0.error("E_LIMIT", "expression stack exhausted"));
+            return Err(p.error("E_LIMIT", "expression stack exhausted"));
         }
+        Ok(())
+    }
+    fn expr(&mut self, env: &Env, x: &Expr) -> Result<Value> {
+        self.check_expr(&x.0)?;
         self.frames += 1;
         let result = self.eval(env, x);
         self.frames -= 1;
@@ -225,7 +233,17 @@ impl<'a> Machine<'a> {
                 self.account(p, &env[n], 0)?;
                 env[n].clone()
             }
-            Kind::Get(x, f) => self.expr(env, x)?[f].take(),
+            Kind::Get(x, f) => {
+                if let Kind::Var(n) = &x.1 {
+                    // Charge the same variable read, but copy only the selected field.
+                    self.check_expr(&x.0)?;
+                    let record = &env[n];
+                    self.account(&x.0, record, 0)?;
+                    record[f].clone()
+                } else {
+                    self.expr(env, x)?[f].take()
+                }
+            }
             Kind::Not(x) => Value::Bool(self.expr(env, x)? == false),
             Kind::List(xs) => Value::Array(
                 xs.iter()

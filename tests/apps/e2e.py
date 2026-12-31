@@ -1,5 +1,6 @@
 """Exercise the installed Rust CLI, independently of the public Python oracle."""
 from contextlib import closing
+from hashlib import sha256
 import json
 from pathlib import Path
 import shutil
@@ -64,6 +65,58 @@ class Applications(unittest.TestCase):
         self.entry.write_text(SMALL)
         self.assertEqual(self.ok("run"), 8)
 
+    def test_rejection_selects_numeric_details(self):
+        code = """needs stdin;
+record Batch { amounts: [int], limit: int }
+record Excess { row: int, total: int }
+fn audit(input: Batch) -> int {
+    let row: int = 0;
+    let total: int = 0;
+    for n in input.amounts {
+        row = row + 1;
+        total = total + n;
+        if total > input.limit { fail "over limit", Excess { row: row, total: total }; }
+    }
+    return total;
+}
+fn main(input: Batch) -> int { return audit(input); }
+"""
+        data = b'{"amounts":[9007199254740991,2],"limit":9007199254740991}'
+        self.entry.write_text(code)
+        self.assertTrue(self.ok("check", data=b"")["checked"])
+        self.assertIn("audit", self.ok("impact", "Excess", grant=False)["callers"])
+        issue = self.refused("E_REJECT", "runtime", "run", data=data)
+        self.assertEqual(issue["message"], "over limit")
+        line = code.splitlines()[issue["line"] - 1]
+        self.assertTrue(line[issue["column"] - 1:].startswith('fail "over limit"'))
+        self.assertEqual(issue["details"], {"row": 2, "total": 9007199254740993})
+        quoted = self.refused("E_REJECT", "runtime", "profile", "--quote-wide-ints", data=data)
+        self.assertEqual(quoted["details"], {"row": 2, "total": "9007199254740993"})
+        self.entry.write_text(code.replace("return audit(input);", "return recover(audit(input), -1);"))
+        self.assertEqual(self.ok("run", data=data), -1)
+        self.refused("E_ARITH", "runtime", "run",
+                     data=b'{"amounts":[9223372036854775807,1],"limit":9223372036854775807}')
+
+    def test_rejection_requires_explicit_integer_fields(self):
+        code = """needs stdin;
+record Item { n: int = 0 }
+fn main(x: Item) -> int {
+    if x.n < 0 { fail "negative", Item { n: x.n }; }
+    return x.n;
+}
+"""
+        for expr in ["x", "x.n", "Item {}", "[x.n]", "Item { n: true }"]:
+            self.entry.write_text(code.replace("Item { n: x.n }", expr))
+            self.refused("E_TYPE", "static", "check")
+        for extra in ["name: text", "copy: Item", "flags: [int]", "ok: bool"]:
+            self.entry.write_text(code.replace("n: int = 0", "n: int, " + extra).replace(
+                "n: x.n", "n: x.n, " + extra.split(":")[0] + ": x." + extra.split(":")[0]))
+            self.refused("E_TYPE", "static", "check")
+        self.entry.write_text(code.replace("n: x.n", "n: x.n - 1"))
+        self.refused("E_ARITH", "runtime", "run", data=b'{"n":-9223372036854775808}')
+        self.entry.write_text(code.replace(", Item { n: x.n }", ""))
+        self.assertNotIn("details", self.refused("E_REJECT", "runtime", "run", data=b'{"n":-1}'))
+
     def test_budgets_inclusive(self):
         self.assertEqual(self.ok("profile"), {
             "source_bytes": len(SMALL.encode()), "input_bytes": 1,
@@ -76,6 +129,21 @@ class Applications(unittest.TestCase):
             self.refused("E_LIMIT", phase, "run", flag, str(exact - 1))
         self.entry.write_text(SMALL.replace("x + x", "twice(x)"))
         self.refused("E_LIMIT", "runtime", "run", "--depth", "3")
+
+    def test_field_reads_preserve_value_and_step_boundaries(self):
+        self.entry.write_text("""needs stdin;
+record Order { amount: int, notes: [text] }
+record Request { order: Order }
+fn identity(x: Order) -> Order { return x; }
+fn main(x: Request) -> int { return x.order.amount + identity(x.order).amount; }
+""")
+        data = b'{"order":{"amount":12,"notes":["a","b"]}}'
+        # Both paths read the same input. Neither may take a field out of it.
+        profile = self.ok("profile", data=data)
+        self.assertEqual((profile["result"], profile["steps"]), (24, 11))
+        self.assertEqual(self.ok("run", "--steps", "11", data=data), 24)
+        for limit in ("4", "10"):
+            self.refused("E_LIMIT", "runtime", "run", "--steps", limit, data=data)
 
     def test_grants_and_old_entry(self):
         self.refused("E_CAP", "static", "check", grant=False)
@@ -173,14 +241,15 @@ class StoreCase(unittest.TestCase):
         self.first, self.second = [row["input"]["ops"][0] for row in json.loads(
             (ROOT / "docs/apps/results/independent.json").read_bytes())]
 
-    def call(self, *args, data=b"", error=False, program=host.__file__):
+    def call(self, *args, data=b"", error=False, program=host.__file__, full_error=False):
         sources = [] if args[0] == "receipt" else self.sources
         cmd = [sys.executable, program, args[0], self.store, *args[1:], *sources]
         p = subprocess.run(cmd, input=data, capture_output=True, cwd=self.folder, timeout=10)
-        if error:
+        if error or full_error:
             self.assertEqual((p.returncode, p.stdout), (1, b""))
-            self.assertEqual(json.loads(p.stderr)["code"], "E_TRANSACTION")
-            return json.loads(p.stderr)["message"]
+            problem = json.loads(p.stderr)
+            self.assertEqual(problem["code"], "E_TRANSACTION")
+            return problem if full_error else problem["message"]
         self.assertEqual((p.returncode, p.stderr), (0, b""))
         return p.stdout
 
@@ -428,6 +497,60 @@ class Upgrades(StoreCase):
         self.assertEqual(self.store.read_bytes(), before)
         self.sources = self.old
         self.request("lookup", {"op": "get", "id": "first"}, "present", 2)
+
+    def test_conflict_positions_refer_to_the_reviewed_state(self):
+        other = dict(self.first, id="unrelated", room="other-room")
+        late = dict(self.second, start=15, end=30, id="private-late")
+        last = dict(self.second, start=30, end=45, id="private-last")
+        for i, op in enumerate([other, late, self.first, last], 1):
+            self.request(str(i), op, "booked", i)
+
+        def conflict(revision, prior, current):
+            self.sources = self.target
+            before = self.store.read_bytes()
+            error = self.call(*self.proposal, full_error=True)
+            self.assertEqual(self.store.read_bytes(), before)
+            self.assertNotIn("approval", error)
+            for text in ("private-", "unrelated", "other-room"):
+                self.assertNotIn(text, json.dumps(error))
+            issue = json.loads(error["message"])
+            self.assertEqual((issue["code"], issue["message"]), ("E_REJECT", "conflict"))
+            self.assertEqual(issue["details"], {"prior": prior, "current": current})
+            with closing(host.connect(self.store, readonly=True)) as db:
+                state = db.execute("SELECT state FROM snapshot").fetchone()[0]
+            self.assertEqual(error["review"]["revision"], revision)
+            self.assertEqual(error["review"]["state"], sha256(state).hexdigest())
+            return error["review"]
+
+        original = conflict(4, 2, 3)
+        self.sources = self.old
+        self.request("cancel", {"op": "cancel", "id": other["id"]}, "cancelled", 5)
+        self.assertNotEqual(conflict(5, 1, 2), original)
+        self.sources = self.old
+        self.request("release", {"op": "cancel", "id": late["id"]}, "cancelled", 6)
+        self.sources = self.target
+        self.assertEqual(self.activate(self.preview(*self.proposal)), 7)
+
+    def test_rejected_review_keeps_its_original_snapshot(self):
+        self.request("first", self.first, "booked", 1)
+        self.request("next", dict(self.second, start=15, end=30), "booked", 2)
+        original = host.evaluate
+
+        def cancel_between_read_and_check(*args):
+            self.request("cancel", {"op": "cancel", "id": "first"}, "cancelled", 3)
+            return original(*args)
+
+        with host.application(self.target) as app, closing(host.connect(self.store, readonly=True)) as db:
+            state = host.snapshot(db)[3]
+            with patch.object(host, "evaluate", cancel_between_read_and_check):
+                with self.assertRaises(host.ReviewError) as failure:
+                    host.change(db, app, None, check=self.proposal[2].encode(),
+                                config=self.proposal[4].encode())
+            self.assertEqual(json.loads(str(failure.exception))["details"], {"prior": 1, "current": 2})
+            self.assertEqual(failure.exception.review, {"revision": 2, "state": sha256(state).hexdigest()})
+            self.assertEqual(host.snapshot(db)[2], 3)
+        self.sources = self.target
+        self.preview(*self.proposal)
 
     def test_upgrade_and_guarded_return_to_exact_previous_deployment(self):
         result = self.request("first", self.first, "booked", 1)

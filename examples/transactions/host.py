@@ -14,6 +14,13 @@ INPUT_LIMIT = 1 << 20
 SOURCE_LIMIT = 65536
 
 
+class ReviewError(ValueError):
+    """The diagnostic refers to this read snapshot, which may already be stale."""
+    def __init__(self, error, revision, state):
+        super().__init__(str(error))
+        self.review = {"revision": revision, "state": sha256(state).hexdigest()}
+
+
 def encode(value):
     return json.dumps(value, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode()
 
@@ -218,7 +225,10 @@ def change(db, app, approval, *, check=None, config=None):
             config = json_input(policy, "configuration", 65536)
         if (active, policy) == (target, config):
             raise ValueError("deployment and configuration already active")
-        verified, result = evaluate(entry, state, config, check)
+        try:
+            verified, result = evaluate(entry, state, config, check)
+        except ValueError as error:
+            raise ReviewError(error, rev, state) from error
         if result != "compatible" or verified != state:
             raise ValueError("review must return compatible and the exact current state")
 
@@ -311,5 +321,8 @@ if __name__ == "__main__":
     try:
         main()
     except (OSError, ValueError, sqlite3.Error, RecursionError) as error:
-        print(json.dumps({"code": "E_TRANSACTION", "message": str(error)}), file=sys.stderr)
+        problem = {"code": "E_TRANSACTION", "message": str(error)}
+        if isinstance(error, ReviewError):
+            problem["review"] = error.review
+        print(json.dumps(problem), file=sys.stderr)
         sys.exit(1)

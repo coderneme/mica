@@ -16,6 +16,16 @@ The application work started at `f57a14c` and was integrated with `34c08ad`. Its
 
 The integrated CLI replayed both policies on one build. Each implementation passed 14 baseline and 23 final cases. Replay checks the source manifest, application files, test names, case IDs, failure codes and binary stability within the run. Different machines can produce different binary digests. Historical timings below describe the development branch.
 
+## 定位规则冲突 / Locating a rejection
+
+三条有效预约中，冲突可能出现在第 1、2 条，第 1、3 条或第 2、3 条。原版对这三种输入返回完全相同的 `E_REJECT`。新版[预约核验](../../examples/transactions/checked/main.mica)在候选规则拒绝后复用 `conflicts` 找到第一对，报告从 1 开始的两个位置。只在拒绝路径查找。另一项金额累计检查报告首个越限行号和精确累计值。两种诊断都由 Mica 代码明确选取整数字段。
+
+在[端到端检查](../../tests/apps/e2e.py)中，取消一条无关记录后，原来的第 2、3 条移动到了第 1、2 条。两次拒绝均未改写数据库。另一项交错检查在读取第 2 版后提交取消，原诊断仍指向第 2 版，重新预览第 3 版通过。四条预约的 24 种保存顺序分别取 3 个间隔，独立对照确认 24 组可保留、48 组冲突且位置相符。
+
+这次修改了应用前端和求值器，不能计为仅修改应用。字段读取只复制被选中的字段，仍对原记录计费。审核、预约和核验程序在源码、输入、输出、步数和深度的边界与少一单位处都和旧引擎一致。原开发版和合并版清单继续保留，`python3 tests/apps/replay.py` 现在对照[当前工具链](results/current-freeze.json)，仍用原有两套应用、固定答案和错误码。
+
+The optional [integer details](README.md#locate-a-rejected-record) on `fail` required a language change. The checked booking entry identifies one conflicting pair in the reviewed snapshot. A separate example reports the first row over a limit and its exact running total. Both use the same diagnostic contract. Replay verifies the current source manifest and runs the original policies on one executable.
+
 ## 可复核的提交
 
 | 阶段 | 公开提交 | 实际变化 |
@@ -80,7 +90,7 @@ python3 tests/apps/compat.py
 
 [两次独立请求](results/independent.json) 对同一房间和时段都返回 booked。普通批量程序每次从空状态开始，继续保留这个行为。现在可以选择[本地事务宿主](README.zh-CN.md#跨进程共用一个预约簿)。[新入口](../../examples/transactions/main.mica)复用同一套预约规则和状态函数。原来的两次应用变更、合并版清单和 Rust 工具链没有改动。
 
-运行 `python3 tests/apps/e2e.py` 可复核原有 7 组检查、11 组事务检查和 10 组部署切换检查。交错测试在第一次求值完成后启动另一个独立进程，等其提交后继续。使用实际 Mica 结果和两个独立数据库连接。
+运行 `python3 tests/apps/e2e.py` 可复核 10 组应用检查、11 组事务检查和 12 组部署切换检查。交错测试在选定步骤启动另一个独立进程，等其提交后继续。使用实际 Mica 结果和两个独立数据库连接。
 
 | 场景 | 核对结果 |
 | --- | --- |
@@ -93,7 +103,7 @@ python3 tests/apps/compat.py
 
 另用没有 CLI 和应用源码的独立目录运行只读 `receipt` 查询。取消后能按原请求号和字节读回预约时的答复，未知号或不同字节被拒绝，数据库内容逐字节不变。跨构建复核中，`submit` 仍拒绝不同部署，`receipt` 返回原结果。这一步只读回历史决定。
 
-The [local host](README.md#one-booking-across-processes) keeps state and a byte-exact receipt in one SQLite transaction. The 28 end-to-end groups include 11 transaction and receipt checks plus 10 deployment checks. Controlled interleavings cover stale writes and retries. Load, interruption during a write, remote services and delivery to third parties remain untested.
+The [local host](README.md#one-booking-across-processes) keeps state and a byte-exact receipt in one SQLite transaction. The 33 end-to-end groups include 11 transaction and receipt checks plus 12 deployment checks. Controlled interleavings cover stale writes and retries. Load, interruption during a write, remote services and delivery to third parties remain untested.
 
 ## 保留状态的部署切换 / State-preserving upgrades
 

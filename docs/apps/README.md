@@ -42,6 +42,16 @@ $m app test "$d"
 - `app check` checks declarations and all bodies including an optional sibling `tests.mica`, without reading the request or running business code. `app run` loads just the entry and imports. `app test` runs every boolean `test` against a shared budget without stdin. Application failures exit nonzero with empty stdout and JSON on stderr containing code, phase, file, line, column, reason and repair hint. Invalid CLI syntax uses the existing CLI diagnostics.
 - `context` shows the signature, direct definitions, callers and transitively affected tests. Add `--expand` for the selected body. `impact` uses the same graph. A type failure includes a conservative impact report. For incomplete or truncated analysis check the entire project. Always run the full tests after repair.
 
+## Locate a rejected record
+
+Existing statements such as `fail "conflict";` still work. When several records can cause the same error, select the integers the caller may see. For example, declare `record Pair { prior: int, current: int }` in a module and use `fail "conflict", Pair { prior: 2, current: 3 };` in a function. The code remains `E_REJECT`. The following excerpt shows the extra diagnostic field.
+
+```json
+{"details":{"prior":2,"current":3}}
+```
+
+Write a nonempty record literal at the rejection site. Specify every field, even those with defaults. Only `int` fields are allowed. Passing a record variable directly fails static checking. The application defines what the fields mean. Keep sensitive numbers out of diagnostics. `--quote-wide-ints` also applies to these integers. Evaluation consumes the usual budget. Overflow or a limit error while computing details stops execution.
+
 ## Authority, budgets and replay
 
 `needs stdin;` declares a requirement. The host supplies `--allow stdin` separately for check and execution. Use a trusted, immutable source directory. Imports must be regular sibling files. Application expressions have no ambient file, network, process, model or stored-job API. Legacy entry points, the embedding library and MCP keep their previous scope. Pass `--quote-wide-ints` to encode wide output integers as decimal strings.
@@ -114,6 +124,10 @@ python3 "$host" upgrade "$store" "$@" --check "$probe" --config "$policy"
 ```
 
 This preview opens the store read-only. Review the trusted sources, configuration, check request and the reported digests. `revision` is the proposed next revision. If accepted, set the shell variable `approval` to the exact value of the preview's `approval` field. The host reruns the check before switching.
+
+On conflict the command exits nonzero with empty stdout and no approval. Read the JSON on stderr and decode its `message` as JSON to get the Mica diagnostic. Only on conflict does the booking entry look up a pair. `details.current` identifies the first rejected booking and `details.prior` its first conflicting predecessor. Positions start at 1 in stored active order across all rooms. This reports one pair.
+
+The outer error gives the reviewed revision in `review.revision` and the SHA-256 of the exact state bytes in `review.state`. Check both against the same trusted store before looking up either position. A cancellation can move later entries. Preview again if the snapshot changed. A diagnostic grants no write permission. Other errors can omit positions.
 
 ```sh
 python3 "$host" upgrade "$store" "$@" --check "$probe" --config "$policy" --approve "$approval"
