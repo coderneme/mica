@@ -508,3 +508,12 @@ fn plain_invocations_match_clap() {
         }
     }
 }
+
+// Check both embedding examples as consumers of the public crate in the
+// existing test process. Clippy still checks their standalone entry points.
+#[path = "../examples/decision.rs"]
+#[expect(dead_code, reason = "the standalone driver is not a test")]
+mod decision;
+#[path = "../examples/field_check.rs"]
+#[expect(dead_code, reason = "the standalone driver is not a test")]
+mod field_check;

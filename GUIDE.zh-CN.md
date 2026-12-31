@@ -3886,6 +3886,8 @@ MICA
 sh scripts/verify.sh source
 ```
 
+日常检查在 CLI 的 Rust 测试进程中运行[构建清单](examples/decision.rs)和[计费复核](examples/field_check.rs)的四项测试。改动引擎后少链接和启动两个测试程序。只改示例时会重新链接 CLI 测试程序。Clippy 仍检查两个独立示例，单独运行示例与发布程序的方式不变。
+
 日常 Rust 测试为 Mica 的两个包保留调用栈中的源码行号，省去局部变量和类型的调试信息。需要在调试器中查看这些信息时，给日常检查命令设置 `CARGO_PROFILE_TEST_DEBUG=2`。发布构建和单独运行的 `cargo test` 不受影响。切换设置后，构建目录中可能保留两套测试产物。
 
 日常源码检查同时运行 `cargo fmt --all --check` 和依赖及[第三方许可清单核对](scripts/notices.py)。两项都通过后才运行 Clippy。生成清单时，Cargo 一次解析两个受支持平台的依赖。构建 CLI 后先运行 `mica --version`，再检查第一份脚本。在 macOS 上，重复构建可能会用内容相同的新文件替换发布路径下的程序。日常检查用 `cmp` 逐字节比对最新构建的 `target/release/mica` 和 `target/release/deps` 中已有的普通可执行文件。完全一致时可以复用后者，未找到时沿用发布路径。设置 `MICA_TEST_SERIAL=1` 时始终使用发布路径，在构建前核对清单，构建后单独检查版本。

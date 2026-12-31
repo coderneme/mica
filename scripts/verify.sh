@@ -85,9 +85,9 @@ case "$mode" in
                 --config 'profile.test.package.mica-runtime.debug="line-tables-only"'
         fi
         # Name the daily cases so new integration tests cannot join by discovery.
-        cargo test --locked --lib --bin mica --example decision --example field_check \
+        cargo test --locked --lib --bin mica \
             -p mica-engine -p mica-runtime "$@" -- --exact --test-threads=4 \
-            tests::reuse_on_independent_inputs tests::reports_and_waits rejected_change_keeps_previous_rule \
+            tests::reuse_on_independent_inputs tests::reports_and_waits tests::decision::rejected_change_keeps_previous_rule \
             tests::short_review_waits_for_the_checked_report tests::short_review_rejects_live_rows_and_extra_steps \
             tests::rank_once_across_parts tests::parts_keep_boundaries_and_share_identity_checks tests::approved_list_binds_names_order_and_bytes \
             tests::counted_selection_distinguishes_empty_from_missing tests::counted_parts_check_each_end_before_delivery \
@@ -97,8 +97,8 @@ case "$mode" in
             tests::check_exact_arguments_before_binding tests::approve_a_report_before_choosing_its_consumer \
             tests::approve_inline_arguments_by_digest_before_binding \
             plan::tests::conditions_belong_to_fields tests::charge_and_duration_must_match_on_one_row tests::trace_billed_calls_in_one_stage \
-            tests::declared_fields_locate_the_script_error tests::named_key_agrees_with_text_filters check_rules_before_opening_input \
-            tests::report_spec_distinguishes_rankings tests::quote_only_wide_integer_results check_ranking_before_opening_input \
+            tests::declared_fields_locate_the_script_error tests::named_key_agrees_with_text_filters tests::field_check::check_rules_before_opening_input \
+            tests::report_spec_distinguishes_rankings tests::quote_only_wide_integer_results tests::field_check::check_ranking_before_opening_input \
             tests::declared_integer_output_survives_handoffs \
             tests::digest_binds_report_output tests::digest_binds_selection_output \
             tests::program_digest_keeps_exact_wide_bounds \
@@ -110,7 +110,7 @@ case "$mode" in
             request::tests::selected_mean_survives_share_resolution request::tests::selected_mean_checks_wide_signed_operands \
             request::tests::selected_ranges_follow_approved_bindings request::tests::selected_totals_use_signed_wide_intermediates request::tests::selected_requires_a_position_reply \
             plan::tests::explicit_integer_input_is_part_of_the_plan tests::round_trip_integer_columns_through_text tests::reject_damaged_integer_handoffs_even_in_skipped_rows \
-            tests::compile_against_selected_columns check_selection_before_opening_input tests::verify_approved_bytes_before_returning_results \
+            tests::compile_against_selected_columns tests::field_check::check_selection_before_opening_input tests::verify_approved_bytes_before_returning_results \
             tests::check_selection_before_filtering tests::selection_digest_checks_combined_rows tests::check_selection_contract \
             tests::batch_receipts_bind_program_array_and_reply \
             tests::separate_inline_reports tests::inline_inputs_have_independent_checks \

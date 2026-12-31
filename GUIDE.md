@@ -3890,6 +3890,8 @@ To reproduce, use this version of the driver and point `MICA_BIN` at the release
 sh scripts/verify.sh source
 ```
 
+The daily check runs the four tests from the [build](examples/decision.rs) and [billing](examples/field_check.rs) examples in the CLI test process. Engine changes save two test links and launches. Editing only an example relinks the CLI test program. Clippy still checks both standalone examples. Running the examples and building the release CLI work as before.
+
 For the daily Rust tests, the two Mica packages keep source line numbers for backtraces and omit local variable and type information. To debug the tests with full symbols, set `CARGO_PROFILE_TEST_DEBUG=2` on the daily command. This choice does not change the release build or a separate `cargo test`. Switching settings may leave two sets of test artifacts in the same build directory.
 
 The daily source check runs the dependency and [license notice checks](scripts/notices.py) alongside `cargo fmt --all --check`. Both must succeed before Clippy starts. Cargo resolves the two supported targets together for the notices. After building the CLI, the runner checks `mica --version` before checking the first script. On macOS a repeated build can replace the release file with identical bytes. The daily runner can reuse a regular executable in `target/release/deps` if `cmp` confirms an exact match to the freshly built `target/release/mica`. If none matches it uses the release path. `MICA_TEST_SERIAL=1` always exercises the release path, checks notices before the builds and runs the version check on its own.
