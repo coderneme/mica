@@ -2941,6 +2941,9 @@ jsonl.group_by(.name,.ms,changes(.sum,same_metric(.period == "old"),"union"),1)"
         program.run_parts(parts, JsonIntegers::Numbers)
     };
     let r: Value = serde_json::from_slice(&run(&p)?)?;
+    let reversed = [before.as_slice(), after.as_slice()].map(InputPart::new);
+    let reversed = p.run_parts(reversed, JsonIntegers::Numbers)?;
+    assert_eq!(r, serde_json::from_slice::<Value>(&reversed)?);
     assert_eq!(r["rows"], 8);
     assert_eq!(r["matched"], 2);
     assert_eq!(r["prior_matched"], 3);
@@ -4665,6 +4668,50 @@ jsonl.require_row(.tool == "build",.stage == "release")"#;
 {"tool":"lint","stage":"other","units":300}"#;
         bind(&history(&shared, means, rows)?)?;
     }
+
+    // Build needs two rows. A subtotal of 80 could fit two 40s,
+    // but lint would need at least two more rows to reach 140.
+    let costs = "jsonl.sum_by(.tool,.units,all)";
+    let records = br#"{"tool":"build","stage":"test","units":60}
+{"tool":"build","stage":"release","units":80}
+{"tool":"lint","stage":"other","units":80}"#;
+    let rules = format!("jsonl.require_range(.units,40,80)\n{stages}");
+    let original = history(&rules, costs, records)?;
+    let mut moved = original.clone();
+    assert_eq!(original["top"][0]["key"], "build");
+    moved["top"][0]["key"] = json!("lint");
+    moved["top"][1]["key"] = json!("build");
+    for mode in ["same_metric", "per_group"] {
+        let template = Template::compile(&format!("{costs}\njsonl.above(.sum,{mode}($old))"))?;
+        let bind = |value: &Value| template.bind(&[&format!("old={value}")]);
+        let err = bind(&moved).err().expect("four rows in a three-row report");
+        assert!(format!("{err:#}").contains("require_row 2 needs 2 rows for distinct .stage"));
+        let today = br#"{"tool":"build","units":100}
+{"tool":"lint","units":60}"#;
+        assert_eq!(bind(&original)?.counts(today.as_slice())?.groups, 0);
+    }
+
+    // Two fields can use the same spare row. Two different groups cannot.
+    let both = r#"jsonl.require_range(.units,1,2)
+jsonl.require_row(.tool == "a",.stage == "test")
+jsonl.require_row(.tool == "a",.stage == "release")
+jsonl.require_row(.tool == "a",.slot == 1)
+jsonl.require_row(.tool == "a",.slot == 2)
+jsonl.require_row(.tool == "b",.stage == "test")
+jsonl.require_row(.tool == "b",.stage == "release")"#;
+    let rows = br#"{"tool":"a","stage":"test","slot":1,"units":1}
+{"tool":"a","stage":"release","slot":2,"units":1}
+{"tool":"b","stage":"test","slot":1,"units":1}
+{"tool":"b","stage":"release","slot":2,"units":1}"#;
+    let original = history(both, costs, rows)?;
+    let mut short = original.clone();
+    short["rows"] = json!(3);
+    short["matched"] = json!(3);
+    let template = Template::compile(&format!("{costs}\njsonl.above(.sum,same_metric($old))"))?;
+    let bind = |value: &Value| template.bind(&[&format!("old={value}")]);
+    bind(&original)?;
+    let err = bind(&short).err().expect("one spare row assigned twice");
+    assert!(format!("{err:#}").contains("require_row 6 needs 2 rows for distinct .stage"));
 
     // Conditional counts give a hit budget even when the group sizes
     // are unknown. The first declaration can share the test charge.

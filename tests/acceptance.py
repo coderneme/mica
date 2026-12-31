@@ -3126,35 +3126,45 @@ return report(run, review, reply)"""
         self.assertEqual([r["key"] for r in job["summary"]["top"]], ["build"])
         self.assertTrue(m.tool("resolve", id="amounts", request=job["request"], answer="review build")["committed"])
 
-        # Two different successful stages leave room for only one
-        # failure out of three. Moving the higher share would hide a rise.
-        failures = 'jsonl.group_by(.service,indicator(.status == "failed"),.mean,all)'
-        history = baseline('jsonl.require_row(.service == "api",.stage == "test",.status == "ok")\n'
-                           'jsonl.require_row(.service == "api",.stage == "release",.status == "ok")\n'
-                           + failures,
-                           b'{"service":"api","stage":"other","status":"failed"}\n'
-                           b'{"service":"api","stage":"test","status":"ok"}\n'
-                           b'{"service":"api","stage":"release","status":"ok"}\n'
-                           b'{"service":"web","stage":"other","status":"failed"}\n'
-                           b'{"service":"web","stage":"test","status":"failed"}\n'
-                           b'{"service":"web","stage":"release","status":"ok"}')
-        web, api = history["top"]
-        self.assertEqual((web["key"], web["sum"], api["key"], api["sum"]), ("web", 2, "api", 1))
-        wrong = dict(history, top=[dict(web, key="api"), dict(api, key="web")])
-        rule = failures + "\njsonl.above(.mean,same_metric($prior))\nawait llm.analyze()"
-        why = "reference require_row 2 needs 2 misses for distinct .stage"
-        self.assertIn(why, self.cli("check", "-e", rule, "--pin", "--arg", arg(wrong), code=1)["error"])
-        with self.assertRaisesRegex(ValueError, why):
-            m.tool("check", script=rule, args=[arg(wrong)], pin=True)
-        pin = self.cli("check", "-e", rule, "--pin", "--arg", arg(history))
-        self.assertEqual(m.tool("check", script=rule, args=[arg(history)], pin=True), pin)
+        # Two distinct successful stages leave room for one failure.
+        # The indicator has a population. For count_if, web needs at least
+        # three of the six rows to reach 180 at no more than 60 per row.
+        stages = ('jsonl.require_row(.service == "api",.stage == "test",.status == "ok")\n'
+                  'jsonl.require_row(.service == "api",.stage == "release",.status == "ok")\n')
+        attempts = (b'{"service":"api","cpu_ms":40,"stage":"other","status":"failed"}\n'
+                    b'{"service":"api","cpu_ms":40,"stage":"test","status":"ok"}\n'
+                    b'{"service":"api","cpu_ms":40,"stage":"release","status":"ok"}\n'
+                    b'{"service":"web","cpu_ms":60,"stage":"other","status":"failed"}\n'
+                    b'{"service":"web","cpu_ms":60,"stage":"test","status":"failed"}\n'
+                    b'{"service":"web","cpu_ms":60,"stage":"release","status":"ok"}')
         (self.inputs / "failures.jsonl").write_bytes(
-            b'{"service":"api","status":"failed"}\n{"service":"api","status":"ok"}\n'
-            b'{"service":"api","status":"failed"}\n{"service":"web","status":"ok"}')
-        job = m.tool("submit", id="failures", input="failures.jsonl", program_sha256=pin["program_sha256"])
-        self.assertEqual(job["state"], "waiting")
-        self.assertEqual([r["key"] for r in job["summary"]["top"]], ["api"])
-        self.assertTrue(m.tool("resolve", id="failures", request=job["request"], answer="review api")["committed"])
+            b'{"service":"api","cpu_ms":40,"status":"failed"}\n{"service":"api","cpu_ms":40,"status":"ok"}\n'
+            b'{"service":"api","cpu_ms":40,"status":"failed"}\n{"service":"web","cpu_ms":40,"status":"ok"}')
+        failures = 'jsonl.group_by(.service,indicator(.status == "failed"),.mean,all)'
+        counted = 'jsonl.group_by(.service,.cpu_ms,.sum,all,count_if(.status == "failed"))'
+        for name, metric, limits, query in [
+            ("failures", "mean", "", failures),
+            ("cpu", "count", "jsonl.require_range(.cpu_ms,30,60)\n", counted),
+        ]:
+            history = baseline(limits + stages + query, attempts)
+            web, api = history["top"]
+            field = "sum" if metric == "mean" else "count"
+            self.assertEqual((web["key"], web[field], api["key"], api[field]), ("web", 2, "api", 1))
+            if metric == "mean":
+                wrong = dict(history, top=[dict(web, key="api"), dict(api, key="web")])
+            else:
+                wrong = dict(history, top=[dict(web, count=1), dict(api, count=2)])
+            rule = query + f"\njsonl.above(.{metric},same_metric($prior))\nawait llm.analyze()"
+            why = "reference require_row 2 needs 2 misses for distinct .stage"
+            self.assertIn(why, self.cli("check", "-e", rule, "--pin", "--arg", arg(wrong), code=1)["error"])
+            with self.assertRaisesRegex(ValueError, why):
+                m.tool("check", script=rule, args=[arg(wrong)], pin=True)
+            pin = self.cli("check", "-e", rule, "--pin", "--arg", arg(history))
+            self.assertEqual(m.tool("check", script=rule, args=[arg(history)], pin=True), pin)
+            job = m.tool("submit", id=name, input="failures.jsonl", program_sha256=pin["program_sha256"])
+            self.assertEqual(job["state"], "waiting")
+            self.assertEqual([r["key"] for r in job["summary"]["top"]], ["api"])
+            self.assertTrue(m.tool("resolve", id=name, request=job["request"], answer="review api")["committed"])
 
         # The prior ceiling rules out any late calls, even though duration
         # is neither the key nor a subtotal. A false hit would hide today's

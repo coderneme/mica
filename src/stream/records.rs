@@ -441,32 +441,14 @@ struct CountSum<C, T> {
     sum: T,
 }
 
-// Only paired scans allocate these slots. Presence cannot be inferred
-// from a zero total, especially with refunds or a conditional count.
-#[derive(Default)]
-struct ComparisonGroup<T> {
-    prior: T,
-    seen_prior: bool,
-    seen_current: bool,
-}
-
+// A filtered row can create a slot without contributing to either
+// period. A matched zero or refund still establishes presence.
 #[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Presence {
     Both,
     CurrentOnly,
     PriorOnly,
-}
-
-impl<T> ComparisonGroup<T> {
-    fn presence(&self) -> Presence {
-        match (self.seen_current, self.seen_prior) {
-            (true, true) => Presence::Both,
-            (true, false) => Presence::CurrentOnly,
-            (false, true) => Presence::PriorOnly,
-            (false, false) => unreachable!("only matched keys have comparison slots"),
-        }
-    }
 }
 
 // MAX_ROWS signed 64-bit values always fit in i128. Range-check every
@@ -562,6 +544,38 @@ struct Thresholds<'a> {
 }
 
 impl Thresholds<'_> {
+    // The slot can be created by an earlier, filtered row. Only the first
+    // qualifying current row fixes this key's per-group thresholds.
+    fn observe(
+        &mut self,
+        row: &Self,
+        period: Period,
+        paired: bool,
+        first: bool,
+        n: u64,
+    ) -> Result<()> {
+        use Presence::{Both, CurrentOnly, PriorOnly};
+        if !paired {
+            return if first { Ok(()) } else { self.check(row, n) };
+        }
+        self.presence = Some(match (period, self.presence) {
+            (Period::Prior, None) => PriorOnly,
+            (Period::Prior, Some(CurrentOnly)) => Both,
+            (Period::Current, None | Some(PriorOnly)) => {
+                self.values = row.values;
+                self.denominator = row.denominator;
+                if self.presence.is_none() {
+                    CurrentOnly
+                } else {
+                    Both
+                }
+            }
+            (Period::Current, _) => return self.check(row, n),
+            _ => return Ok(()),
+        });
+        Ok(())
+    }
+
     fn use_prior(&mut self, total: Total) {
         if self.cols.bounds().min_prior_count.is_some() {
             self.prior_count = Some(match total {
@@ -1812,7 +1826,7 @@ fn reduce<T: Default + Copy>(
     let mut groups = keys::GroupKeys::default();
     let mut aggregates = Vec::new();
     let mut bounds = Vec::new();
-    let mut comparisons: Vec<ComparisonGroup<T>> = Vec::new();
+    let mut prior = Vec::new();
     let mut matched = 0;
     let mut prior_matched = 0;
     let only_key = cols.named_key().map(|(_, key)| key);
@@ -1870,7 +1884,7 @@ fn reduce<T: Default + Copy>(
                 if has_bounds {
                     bounds.push(fields.thresholds);
                     if paired {
-                        comparisons.push(ComparisonGroup::default());
+                        prior.push(T::default());
                     }
                 }
             }
@@ -1885,28 +1899,15 @@ fn reduce<T: Default + Copy>(
                     const { assert!(GROUP_LIMIT <= u32::MAX as usize) };
                     pairs.observe(n, slot as u32, population.period == Period::Prior)?;
                 }
-                if keep && population.period == Period::Prior {
-                    let group = &mut comparisons[slot];
-                    group.seen_prior = true;
-                    add(&mut group.prior, amount, count);
-                    prior_matched += 1;
-                } else if keep {
-                    if paired {
-                        let group = &mut comparisons[slot];
-                        if !group.seen_current {
-                            // A prior or filtered row may have created the key.
-                            // Only matching current rows can set column minima.
-                            group.seen_current = true;
-                            thresholds.values = fields.thresholds.values;
-                            thresholds.denominator = fields.thresholds.denominator;
-                        }
+                if keep {
+                    thresholds.observe(&fields.thresholds, population.period, paired, first, n)?;
+                    if population.period == Period::Prior {
+                        add(&mut prior[slot], amount, count);
+                        prior_matched += 1;
+                    } else {
+                        add(total, amount, count);
+                        matched += 1;
                     }
-                    // A new slot already holds this row's bounds.
-                    if !first {
-                        thresholds.check(&fields.thresholds, n)?;
-                    }
-                    add(total, amount, count);
-                    matched += 1;
                 }
             }
             ensure!(
@@ -1939,10 +1940,7 @@ fn reduce<T: Default + Copy>(
             );
             // Reuse the checked key slots. A group with no qualifying rows
             // on either side must never enter a ranking or a denominator.
-            groups.retain(|slot| {
-                let group = &comparisons[slot];
-                group.seen_prior || group.seen_current
-            });
+            groups.retain(|slot| bounds[slot].presence.is_some());
         }
         if !pair_before_filter || !matches!(order, GroupOrder::ChangesOverUnion(_)) {
             ensure!(
@@ -1952,21 +1950,17 @@ fn reduce<T: Default + Copy>(
         }
         for (_, slot) in groups.iter() {
             let thresholds = &mut bounds[slot];
-            let group = &comparisons[slot];
-            if matches!(order, GroupOrder::ChangesOverUnion(_)) {
-                // Additive accumulators start at zero. Preserve the independent
-                // presence flags even when a refund or count_if gives zero.
-                thresholds.presence = Some(group.presence());
-            } else {
+            // Only union rankings publish the presence of each period.
+            if !matches!(order, GroupOrder::ChangesOverUnion(_)) {
                 ensure!(
-                    group.seen_current && group.seen_prior,
+                    matches!(thresholds.presence.take(), Some(Presence::Both)),
                     "same_metric needs identical current and prior group keys"
                 );
             }
-            thresholds.use_prior(finish(group.prior).context("invalid same_metric prior total")?);
+            thresholds.use_prior(finish(prior[slot]).context("invalid same_metric prior total")?);
         }
     }
-    drop(comparisons);
+    drop(prior);
     if has_bounds {
         apply_references(cols, &groups, &mut bounds)?;
     }
