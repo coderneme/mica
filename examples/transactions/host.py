@@ -397,6 +397,8 @@ def _update_field(policy, name, raw):
 
 def change(db, app, approval, *, check=None, config=None, state_change=None, set_config=None):
     """Preserve state unless the host independently pins both sides of a migration."""
+    if check is None and config is not None:
+        raise ValueError("rollback restores its saved configuration")
     if set_config is not None:
         if check is None or config is not None:
             raise ValueError("set_config requires an upgrade without a replacement configuration")
@@ -492,6 +494,14 @@ def change(db, app, approval, *, check=None, config=None, state_change=None, set
     return report
 
 
+class Once(argparse.Action):
+    """Reject a second instruction instead of letting argument order decide."""
+    def __call__(self, parser, namespace, values, option_string=None):
+        if getattr(namespace, self.dest) is not None:
+            raise ValueError(f"specify {self.option_strings[0]} only once")
+        setattr(namespace, self.dest, values)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="action", required=True)
@@ -504,8 +514,8 @@ def main():
         cmd = sub.add_parser(action)
         cmd.add_argument("store", type=Path)
         if action == "init":
-            cmd.add_argument("--config", default="{}")
-            cmd.add_argument("--check", help="JSON request to review the initial configuration on empty state")
+            cmd.add_argument("--config", action=Once)
+            cmd.add_argument("--check", action=Once, help="JSON request to review the initial configuration on empty state")
         else:
             cmd.add_argument("request_id")
             cmd.add_argument("--if-revision", type=int, action="append",
@@ -515,14 +525,14 @@ def main():
         cmd = sub.add_parser(action, help="preview a transition or apply a reviewed approval")
         cmd.add_argument("store", type=Path)
         cmd.add_argument("sources", nargs="+", type=Path)
-        cmd.add_argument("--approve", help="exact digest from the read-only preview")
-        cmd.add_argument("--migrate-state", nargs=2, metavar=("FROM_SHA256", "TO_SHA256"),
+        cmd.add_argument("--approve", action=Once, help="exact digest from the read-only preview")
+        cmd.add_argument("--migrate-state", action=Once, nargs=2, metavar=("FROM_SHA256", "TO_SHA256"),
                          help="require independently reviewed source and target state digests")
         if action == "upgrade":
-            cmd.add_argument("--config", help="replace the entire configuration")
-            cmd.add_argument("--set-config", nargs=2, action="append", metavar=("FIELD", "JSON"),
+            cmd.add_argument("--config", action=Once, help="replace the entire configuration")
+            cmd.add_argument("--set-config", nargs=2, action=Once, metavar=("FIELD", "JSON"),
                              help="set one top-level field and keep the other settings")
-            cmd.add_argument("--check", required=True, help="JSON request to validate existing state")
+            cmd.add_argument("--check", action=Once, required=True, help="JSON request to validate existing state")
     history = sub.add_parser("receipt", help="read a past response from the selected store only")
     history.add_argument("store", type=Path)
     history.add_argument("request_id")
@@ -537,7 +547,7 @@ def main():
         sub.choices[command].add_argument("--quote-wide-ints", action="store_true",
                                           help="deliver integers outside the safe range as decimal strings")
     for command in ("run", "init"):
-        sub.choices[command].add_argument("--deployment", action="append", required=command == "run",
+        sub.choices[command].add_argument("--deployment", action=Once, required=command == "run",
                                           help="require the exact deployment digest reviewed with check")
     for command in ("check", "init", "submit", "upgrade", "rollback"):
         sub.choices[command].add_argument("--context", action="store_true",
@@ -575,7 +585,7 @@ def main():
             sys.stdout.buffer.write(encode(report) + b"\n")
             return
         if args.action in ("init", "run") and args.deployment is not None:
-            if args.deployment != [digest(identity)]:
+            if args.deployment != digest(identity):
                 raise ValueError("expected one matching deployment digest")
         if args.action == "run":
             # Only the reviewed snapshot gets the request. Preserve the CLI's
@@ -586,17 +596,16 @@ def main():
             raise SystemExit(subprocess.run(cmd).returncode)
         if args.action == "init":
             check = args.check.encode() if args.check is not None else None
-            initialize(args.store, app, args.config.encode(), check=check)
+            config = args.config.encode() if args.config is not None else b"{}"
+            initialize(args.store, app, config, check=check)
         elif args.action in ("upgrade", "rollback"):
             options = {"state_change": args.migrate_state}
             if args.action == "upgrade":
                 options["check"] = args.check.encode()
                 if args.config is not None:
                     options["config"] = args.config.encode()
-                if args.set_config:
-                    if len(args.set_config) != 1:
-                        raise ValueError("set one configuration field per upgrade")
-                    field, value = args.set_config[0]
+                if args.set_config is not None:
+                    field, value = args.set_config
                     options["set_config"] = (field, value.encode())
             with closing(connect(args.store, readonly=args.approve is None)) as db:
                 report = change(db, app, args.approve, **options)

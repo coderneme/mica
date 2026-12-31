@@ -404,6 +404,8 @@ The host sets one top-level field, leaving other bytes intact. A nested value re
 
 ## Change a policy without losing bookings
 
+Each command accepts at most one value for each of `--config`, `--check`, `--approve`, `--migrate-state`, `--set-config` and `--deployment` where supported. The two state digests form one pair. Repeating an option, even with the same value, stops the command before it opens the store. If two previews propose different gaps, choose one policy and use only its approval. A Python rollback restores the saved configuration. Passing a replacement `config` to `host.change` without an upgrade `check` raises `ValueError`.
+
 Continue from the example above, with only `b` active at revision 3. A lookup can say two adjacent bookings are present even when a new 20-minute gap would forbid them. The [checked entry](../../examples/transactions/checked/main.mica) replays every active booking through the proposed `apply` function in one Mica run. If a booking becomes invalid, duplicated or conflicting, the old rules and data stay in effect.
 
 ```sh

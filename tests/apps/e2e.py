@@ -474,6 +474,18 @@ class DeploymentChecks(StoreCase):
         ordinary = ValueError(json.dumps(issue))
         self.assertIsNone(host.ReviewError(ordinary, 1, b"[]").input_path)
 
+    def test_initial_policy_and_check_must_each_be_unique(self):
+        self.sources[0] = ROOT / "examples/transactions/checked/main.mica"
+        check = '{"op":"verify","id":"all"}'
+        for repeated in [("--config", '{"gap":15}'), ("--check", check)]:
+            message = self.call("init", *repeated, "--config", '{"gap":5}', "--check", check, error=True)
+            self.assertIn(repeated[0], message)
+            self.assertFalse(self.store.exists())
+        # Empty input is not the same as the default configuration.
+        self.call("init", "--config", "", error=True)
+        self.assertFalse(self.store.exists())
+        self.call("init", "--config", '{"gap":5}', "--check", check)
+
     def test_initial_review_before_creating_a_store(self):
         self.sources[0] = ROOT / "examples/transactions/checked/main.mica"
         probe = '{"op":"verify","id":"all"}'
@@ -1511,6 +1523,48 @@ fn main(i: Input) -> Result {
         self.assertEqual(self.saved(), (4, *old[1:]))
         self.request("middle", dict(self.first, start=15, end=30, id="third"), "booked", 5)
 
+    def test_conflicting_instructions_cannot_select_the_last_approval(self):
+        reply = self.request("first", self.first, "booked", 1)
+        self.sources = self.target
+        five = self.preview(*self.proposal[:3], "--config", '{"gap":5}')
+        fifteen = self.preview(*self.proposal)
+        self.assertNotEqual(five, fifteen)
+        before = self.store.read_bytes()
+        self.call(*self.proposal, "--approve", five, error=True)
+        for extra in [("--config", '{"gap":5}'), ("--check", '{"op":"get","id":"all"}'),
+                      ("--approve", five), ("--approve", fifteen)]:
+            message = self.call("upgrade", *extra, *self.proposal[1:], "--approve", fifteen, error=True)
+            self.assertIn(extra[0], message)
+        self.assertEqual(self.store.read_bytes(), before)
+        self.call("change-receipt", fifteen, error=True)
+        self.assertEqual(self.activate(fifteen), 2)
+        change = self.call("change-receipt", fifteen)
+        self.sources = self.old
+        back = self.preview("rollback")
+        before = self.store.read_bytes()
+        self.call("rollback", "--approve", fifteen, "--approve", back, error=True)
+        self.assertEqual(self.store.read_bytes(), before)
+        self.call("change-receipt", back, error=True)
+        self.call("rollback", "--approve", back)
+        self.assertEqual(self.call("change-receipt", fifteen), change)
+        self.assertEqual(self.call("receipt", "first", data=host.encode(self.first)), reply)
+        self.assertEqual(self.saved()[:2], (3, [self.first]))
+
+    def test_rollback_cannot_ignore_a_replacement_configuration(self):
+        self.sources = self.target
+        self.activate(self.preview(*self.proposal))
+        self.sources = self.old
+        back = self.preview("rollback")
+        before = self.store.read_bytes()
+        with host.application(self.old) as app, closing(host.connect(self.store)) as db:
+            for approval in (None, back):
+                with self.assertRaisesRegex(ValueError, "configuration"):
+                    host.change(db, app, approval, config=b'{"gap":5}')
+            self.assertEqual(db.total_changes, 0)
+            self.assertIsNone(host.change_receipt(db, back))
+        self.assertEqual(self.store.read_bytes(), before)
+        self.call("rollback", "--approve", back)
+
     def test_same_target_does_not_identify_the_committed_approval(self):
         self.sources = self.target
         update = (*self.proposal[:3], "--set-config", "gap", "15")
@@ -1628,6 +1682,9 @@ fn main(i: Input) -> Result {
         self.assertEqual((preview["state"], preview["target_state"]), (source, target))
         self.assertEqual(before, self.store.read_bytes())
         self.call(*self.proposal, "--approve", preview["approval"], error=True)
+        self.call(*self.proposal, "--migrate-state", target, source, "--migrate-state", source, target,
+                  "--approve", preview["approval"], error=True)
+        self.assertEqual(self.store.read_bytes(), before)
         applied = json.loads(self.call(*upgrade, "--approve", preview["approval"]))
         self.assertEqual(applied, dict(preview, applied=True))
         self.assertEqual(self.saved(), (2, [dict(self.first, seats=1)], old[2]))
@@ -1639,6 +1696,9 @@ fn main(i: Input) -> Result {
         back = ("rollback", "--migrate-state", target, source)
         self.call(*back, "--approve", preview["approval"], error=True)
         rollback = self.preview(*back)
+        before = self.store.read_bytes()
+        self.call("rollback", "--migrate-state", source, target, *back[1:], "--approve", rollback, error=True)
+        self.assertEqual(self.store.read_bytes(), before)
         restored = self.call(*back, "--approve", rollback)
         self.assertEqual(self.saved(), (3, *old[1:]))
         self.assertEqual(self.call("change-receipt", rollback), restored)

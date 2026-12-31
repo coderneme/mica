@@ -404,6 +404,8 @@ python3 "$host" upgrade "$restored" "$@" --context --check "$probe" --set-config
 
 ## 保留预约并更换规则
 
+在支持相应选项的命令中，`--config`、`--check`、`--approve`、`--migrate-state`、`--set-config` 和 `--deployment` 各只能出现一次。迁移的源和目标摘要算一对。重复指定时，即使内容相同，宿主也会在打开数据库前停止。如果两次预览的预约间隔不同，请选定一份配置，只传入对应的核准值。Python 回退会恢复已保存的配置。调用 `host.change` 时如果没有升级核验请求 `check` 却传入替换配置 `config`，会抛出 `ValueError`。
+
 接上面的例子，第 3 版只剩预约 `b`。两笔相邻预约即使都能查到，也可能违反新的 20 分钟间隔。[带核对的入口](../../examples/transactions/checked/main.mica)在一次 Mica 执行中，用候选规则的 `apply` 逐笔重放所有有效预约。出现无效记录、重复 ID 或冲突就停止，保留原规则和数据。
 
 ```sh
