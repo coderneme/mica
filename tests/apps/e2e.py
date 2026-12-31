@@ -640,6 +640,12 @@ class StoreCase(unittest.TestCase):
         self.first, self.second = [row["input"]["ops"][0] for row in json.loads(
             (ROOT / "docs/apps/results/independent.json").read_bytes())]
 
+    def prepare_store(self):
+        # Build each empty fixture through the same host and real Mica check.
+        # Keep explicit CLI checks and process restarts in the test bodies.
+        with host.application(self.sources) as app:
+            host.initialize(self.store, app, b"{}")
+
     def call(self, *args, data=b"", error=False, program=host.__file__, full_error=False):
         sources = [] if args[0] in ("receipt", "change-receipt") else self.sources
         cmd = [sys.executable, program, args[0], self.store, *args[1:], *sources]
@@ -1338,7 +1344,7 @@ class BookingTickets(StoreCase):
         folder = ROOT / "examples/transactions/tickets"
         self.sources = [folder / "main.mica", folder / "calendar.mica", APPS / "booking/rules.mica"]
         self.checked = [folder / "checked/main.mica", *self.sources[1:]]
-        self.call("init")
+        self.prepare_store()
         self.cancel = {"action": {"op": "cancel", "id": "first"}, "ticket": 1}
         self.other = dict(self.second, room="B")
         self.expected = {"event": "booked", "ticket": 1, "room": "A", "start": 0, "end": 15}
@@ -1689,7 +1695,7 @@ class Upgrades(StoreCase):
         super().setUp()
         self.old = self.sources
         self.target = [self.old[0].parent / "checked/main.mica", *self.old[1:]]
-        self.call("init")
+        self.prepare_store()
 
     def preview(self, *args):
         before = self.store.read_bytes()
@@ -2277,7 +2283,7 @@ fn main(x: Input) -> Commit {
                     db.execute("CREATE TABLE receipts (id TEXT PRIMARY KEY, request BLOB, response BLOB)")
                     db.execute("INSERT INTO snapshot VALUES(1,?,?,0,?)", (identity, b"{}", b"[]"))
             else:
-                self.call("init")
+                self.prepare_store()
             first = self.request(key, booking, "booked", 1)
             self.sources = self.target
             return first

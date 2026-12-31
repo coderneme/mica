@@ -16,6 +16,23 @@ The application work started at `f57a14c` and was integrated with `34c08ad`. Its
 
 The integrated CLI replayed both policies on one build. Each implementation passed 14 baseline and 23 final cases. Replay checks the source manifest, application files, test names, case IDs, failure codes and binary stability within the run. Different machines can produce different binary digests. Historical timings below describe the development branch.
 
+## 减少回归准备时间 / Reduce test setup time
+
+三组用例分配不变，换库检查所在组在两轮中分别多用 2.11 和 1.99 秒。准备空库时直接调用已有 Python 宿主，每轮少启动 43 个 Python 进程。各用例仍建独立临时库，使用实际 Mica 程序。启动、命令行建库、重放和切换都有单独验证。对照两种建库方式时，两个入口的初始状态、权限、部署和首答一致，库标识各自独立。三种无效入口都在创建文件前停止。
+
+The group covering database replacement grew by 2.11 s and 1.99 s in two runs. Calling the same Python host directly for empty test stores avoids 43 Python launches per run. Each store remains independent and uses the actual Mica executable. Dedicated CLI, restart, replay and transition checks still run. Both setup paths agreed on state, permissions, deployment and first responses for two entries, issued distinct IDs and rejected three invalid setups before file creation.
+
+| 顺序 / Order | 日常 / Daily (s) | 100 项并行 / Applications (s) | 回放 / Replay (s) | 整轮 / Wall (s) | CPU (s) | 峰值 / Peak (MiB) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 原版 / Prior | 5.579 | 17.848 | 1.532 | 24.966 | 54.625 | 97.58 |
+| 复用 / Reuse | 5.706 | 15.896 | 1.476 | 23.086 | 51.235 | 97.52 |
+| 复用 / Reuse | 5.665 | 16.005 | 1.500 | 23.177 | 51.359 | 98.11 |
+| 原版 / Prior | 5.611 | 17.110 | 1.491 | 24.219 | 54.521 | 97.58 |
+
+整轮从日常 `verify.sh source` 到 `tests/apps/e2e.py --parallel` 和 `tests/apps/replay.py` 完成，直接测墙钟。两对使用同一份已构建的程序和相同测试分组，省时 1.88 和 1.04 秒。日常部分两对都略慢，第二对最高单进程内存增加约 0.53 MiB。没有计入打包和干净重建。
+
+Two alternating pairs used the same built executable and the same test groups. Wall time from the start of daily checks through parallel application tests and replay fell by 1.88 s and 1.04 s. Daily checks alone took slightly longer both times. Peak is the highest RSS reported by `wait4` across stages. It increased by 0.53 MiB in the second pair. Combined worker memory, packaging and clean builds are outside this comparison.
+
 ## 同一路径换库 / A different store at the same path
 
 两个普通库的预约、版本和回执数量相同，请求号不同。先关闭并保留原件，在原路径新建另一库。旧核准误把最短间隔改成 15 分钟，拒绝相邻预约。反向回退又误放行。现在两次均在写入前停止，原库和异路径四次对照仍正确。用旧宿主建的六个库重新预览后可切换，历史回执可读。另有六次迁移和六次反向回退均读回预期状态，八次误用其他库核准均被拒绝。
@@ -248,9 +265,9 @@ python3 tests/apps/compat.py
 
 [两次独立请求](results/independent.json) 对同一房间和时段都返回 booked。普通批量程序每次从空状态开始，继续保留这个行为。现在可以选择[本地事务宿主](README.zh-CN.md#跨进程共用一个预约簿)。[新入口](../../examples/transactions/main.mica)复用同一套预约规则和状态函数。原来的两次应用变更、合并版清单和 Rust 工具链没有改动。
 
-运行 `python3 tests/apps/e2e.py` 可复核 20 组应用检查、10 组部署、输入诊断与初始配置检查、19 组事务检查、13 组预约序号和核验检查、22 组部署切换与迁移检查。交错测试在选定步骤启动另一个独立进程，等其提交后继续。使用实际 Mica 结果和两个独立数据库连接。
+运行 `python3 tests/apps/e2e.py` 可复核 28 组应用检查、10 组部署、输入诊断与初始配置检查、21 组事务检查、13 组预约序号和核验检查、28 组部署切换与迁移检查。交错测试在选定步骤启动另一个独立进程，等其提交后继续。使用实际 Mica 结果和两个独立数据库连接。
 
-全量检查可选 `python3 tests/apps/e2e.py --parallel`。按发现顺序轮流分给三个进程，当前各 28 项。单项内部的进程重启、交错步骤和临时数据库保持独立。与串行逐项核对测试名和结果，84 项无缺漏或重复。下列计时和反例采集时是 57 项，每个进程 19 项。用当时的测试检查 `e0023b0` 的预约应用，保留了两条缺少冲突详情的错误和一条应用测试名单不符的失败，整组非零退出。
+全量检查可选 `python3 tests/apps/e2e.py --parallel`。按发现顺序轮流分给三个进程，本次分别为 34、33、33 项。单项内部的进程重启、交错步骤和临时数据库保持独立。与串行逐项核对测试名和结果，100 项无缺漏或重复。下列计时和反例采集时是 57 项，每个进程 19 项。用当时的测试检查 `e0023b0` 的预约应用，保留了两条缺少冲突详情的错误和一条应用测试名单不符的失败，整组非零退出。
 
 用已构建的工作树交替执行两对。整轮从日常 `verify.sh source` 开始，接着运行端到端检查和 `replay.py`，包括核对结果的时间。没有计入打包、干净重建、手册和远端核对。
 
@@ -273,7 +290,7 @@ The optional `--parallel` run saved about 16.7 seconds per local verification cy
 
 另用没有 CLI 和应用源码的独立目录运行只读 `receipt` 查询。取消后能按原请求号和字节读回预约时的答复，未知号或不同字节被拒绝，数据库内容逐字节不变。跨构建复核中，`submit` 仍拒绝不同部署，`receipt` 返回原结果。这一步只读回历史决定。
 
-The [local host](README.md#one-booking-across-processes) keeps state and a byte-exact receipt in one SQLite transaction. The 84 end-to-end groups include 20 application checks, 10 deployment, input diagnostic and initialization checks, 19 transaction and receipt checks, 13 booking ticket and review checks and 22 deployment and migration checks. Controlled interleavings cover stale writes and retries. Load, interruption during a write, remote services and delivery to third parties remain untested.
+The [local host](README.md#one-booking-across-processes) keeps state and a byte-exact receipt in one SQLite transaction. The 100 end-to-end groups include 28 application checks, 10 deployment, input diagnostic and initialization checks, 21 transaction and receipt checks, 13 booking ticket and review checks and 28 deployment and migration checks. Controlled interleavings cover stale writes and retries. Load, interruption during a write, remote services and delivery to third parties remain untested.
 
 ## 保留状态的部署切换 / State-preserving upgrades
 
