@@ -148,10 +148,20 @@ def validate(key, raw):
         raise ValueError("invalid request ID or size")
 
 
-def submit(db, app, key, raw):
+def replay(db, key, raw, if_revision):
+    saved = receipt(db, key, raw)
+    if saved is not None and json.loads(saved).get("if_revision") != if_revision:
+        raise ValueError("request ID already used with a different revision condition")
+    return saved
+
+
+def submit(db, app, key, raw, *, if_revision=None):
     entry, identity = app
     validate(key, raw)
+    if if_revision is not None and (type(if_revision) is not int or not 0 <= if_revision < 2**63):
+        raise ValueError("invalid state revision")
     raw = json_input(raw, "request", INPUT_LIMIT)
+
     config = None
     for _ in range(3):
         # Observe the deployment and its receipt in one read snapshot.
@@ -161,9 +171,12 @@ def submit(db, app, key, raw):
             if row is None or row[0] != identity or (config is not None and row[1] != config):
                 raise ValueError("store or deployment mismatch")
             _, config, revision, state = row
-            saved = receipt(db, key, raw)
+            # A completed request may itself have advanced the revision.
+            saved = replay(db, key, raw, if_revision)
             if saved is not None:
                 return saved
+            if if_revision is not None and if_revision != revision:
+                raise ValueError("state revision changed, review the current state")
         updated, result = evaluate(entry, state, config, raw)
         with db:
             db.execute("BEGIN IMMEDIATE")
@@ -172,13 +185,16 @@ def submit(db, app, key, raw):
                                  "WHERE id=1 AND deployment=? AND config=?", (identity, config))
             if current.fetchone() != (revision,):
                 continue
-            saved = receipt(db, key, raw)
+            saved = replay(db, key, raw, if_revision)
             if saved is not None:
                 return saved
             if updated != state:
                 revision += 1
                 db.execute("UPDATE snapshot SET revision=?,state=? WHERE id=1", (revision, updated))
-            response = encode({"revision": revision, "result": result}) + b"\n"
+            reply = {"revision": revision, "result": result}
+            if if_revision is not None:
+                reply["if_revision"] = if_revision
+            response = encode(reply) + b"\n"
             if len(response) > 65536:
                 raise ValueError("response exceeds host budget")
             db.execute("INSERT INTO receipts VALUES(?,?,?)", (key, raw, response))
@@ -297,6 +313,7 @@ def main():
             cmd.add_argument("--config", default="{}")
         else:
             cmd.add_argument("request_id")
+            cmd.add_argument("--if-revision", type=int, help="only apply a new request to this state revision")
         cmd.add_argument("sources", nargs="+", type=Path)
     for action in ("upgrade", "rollback"):
         cmd = sub.add_parser(action, help="preview a transition or apply a reviewed approval")
@@ -336,7 +353,7 @@ def main():
         else:
             raw = sys.stdin.buffer.read(INPUT_LIMIT + 1)
             with closing(connect(args.store)) as db:
-                response = submit(db, app, args.request_id, raw)
+                response = submit(db, app, args.request_id, raw, if_revision=args.if_revision)
             sys.stdout.buffer.write(response)
 
 

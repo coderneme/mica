@@ -107,10 +107,24 @@ This returns the original conflict at revision 1. An unknown ID or different byt
 
 - The store pins the CLI digest, module names and contents, and the host supplies fixed configuration at creation. Keep the files and executable immutable. Even a rebuild can change the digest. Use the reviewed switch below for compatible state. Opening a missing store for submission fails. Initialization checks the program and JSON syntax. Mica checks typed configuration and business rules when it evaluates a request.
 - One request ID identifies exact input bytes in this store. Changing whitespace counts as different input. IDs use 1–80 ASCII letters, digits, underscores or hyphens. Preserve the bytes and ID after a lost reply. Each successful evaluation stores a receipt, including a business refusal. Invalid requests and evaluation errors commit nothing. A retry returns the original result without evaluating again. Ordinary requests advance the revision only on a change of state.
-- The host passes `{state, config, request}` to the pure program and accepts `{state, result}`. State starts as an empty list. The host evaluates outside the write transaction, then checks the receipt and revision under a SQLite write lock. A stale proposal must be evaluated again. At most three proposals are tried, with a one-second SQLite lock timeout per wait. State and receipt commit together before stdout. A busy store or repeated changes can require another submission.
+- The host passes `{state, config, request}` to the pure program and accepts `{state, result}`. State starts as an empty list. The host evaluates outside the write transaction, then checks the receipt and revision under a SQLite write lock. By default a stale proposal is evaluated again. At most three proposals are tried, with a one-second SQLite lock timeout per wait. State and receipt commit together before stdout. A busy store or repeated changes can require another submission.
 - Use for small synthetic data. The envelope fits the normal app input limit, and the complete app result including state must fit the output limit. The store retains request and response bytes with no automatic expiry. Read integer output with an exact parser. The transaction covers this local database only. It grants no HTTP access, model calls or writes to other systems. External effects require separate authorization and deduplication.
 
 Run `python3 tests/apps/e2e.py` for process restarts, deterministic interleavings, receipt replay, refusals and an independent integer accumulator. See the [verification record](report.md).
+
+## Act on the revision you reviewed
+
+A delayed cancellation could delete a newer booking that reused the same ID. When a decision depends on what you saw, query the same trusted store with a fresh request ID, review the result, then pass its `revision` to `submit --if-revision`. In Python use `host.submit(db, app, key, raw, if_revision=revision)`.
+
+At revision 3 above, try cancelling `b` with a stale condition of 1. Expect a nonzero exit, empty stdout and no receipt. The next example still starts from revision 3.
+
+```sh
+printf '%s' '{"op":"cancel","id":"b"}' | python3 "$host" submit "$store" late --if-revision 1 "$@"
+```
+
+The condition covers the entire store, starting at revision 0. A different room changing or a deployment switch can also invalidate it. Review the new state before making a new decision with a fresh ID. Never automatically substitute the latest revision. Omitting the condition retains automatic reevaluation.
+
+A guarded response includes `if_revision`. Retry with the original request ID, bytes and condition. The host checks for a committed receipt first, so even an operation that advanced the revision can replay its original response. Read-only `receipt` still retrieves history using the request ID and original bytes.
 
 ## Change a policy without losing bookings
 

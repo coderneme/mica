@@ -90,7 +90,7 @@ python3 tests/apps/compat.py
 
 [两次独立请求](results/independent.json) 对同一房间和时段都返回 booked。普通批量程序每次从空状态开始，继续保留这个行为。现在可以选择[本地事务宿主](README.zh-CN.md#跨进程共用一个预约簿)。[新入口](../../examples/transactions/main.mica)复用同一套预约规则和状态函数。原来的两次应用变更、合并版清单和 Rust 工具链没有改动。
 
-运行 `python3 tests/apps/e2e.py` 可复核 10 组应用检查、11 组事务检查和 16 组部署切换与迁移检查。交错测试在选定步骤启动另一个独立进程，等其提交后继续。使用实际 Mica 结果和两个独立数据库连接。
+运行 `python3 tests/apps/e2e.py` 可复核 10 组应用检查、14 组事务检查和 16 组部署切换与迁移检查。交错测试在选定步骤启动另一个独立进程，等其提交后继续。使用实际 Mica 结果和两个独立数据库连接。
 
 | 场景 | 核对结果 |
 | --- | --- |
@@ -103,7 +103,7 @@ python3 tests/apps/compat.py
 
 另用没有 CLI 和应用源码的独立目录运行只读 `receipt` 查询。取消后能按原请求号和字节读回预约时的答复，未知号或不同字节被拒绝，数据库内容逐字节不变。跨构建复核中，`submit` 仍拒绝不同部署，`receipt` 返回原结果。这一步只读回历史决定。
 
-The [local host](README.md#one-booking-across-processes) keeps state and a byte-exact receipt in one SQLite transaction. The 37 end-to-end groups include 11 transaction and receipt checks plus 16 deployment and migration checks. Controlled interleavings cover stale writes and retries. Load, interruption during a write, remote services and delivery to third parties remain untested.
+The [local host](README.md#one-booking-across-processes) keeps state and a byte-exact receipt in one SQLite transaction. The 40 end-to-end groups include 14 transaction and receipt checks plus 16 deployment and migration checks. Controlled interleavings cover stale writes and retries. Load, interruption during a write, remote services and delivery to third parties remain untested.
 
 ## 保留状态的部署切换 / State-preserving upgrades
 
@@ -116,6 +116,14 @@ The [local host](README.md#one-booking-across-processes) keeps state and a byte-
 - 立即回退恢复前一部署，版本号向前推进。重放先前请求不写入。即使只新增一条冲突回执也会拒绝回退。
 
 The [walkthrough](README.md#change-a-policy-without-losing-bookings) uses one live store. Preview and application both validate the candidate against the current state. Deployment changes advance the revision without changing any booking or original receipt. The previous snapshot supports a single immediate rollback. Incompatible records require a separate decision by the host.
+
+## 迟到的取消请求 / Delayed cancellations
+
+第 1 版订下预约。另一方在第 2 版取消，第 3 版用同一 ID 订了不同房间。原取消请求首次到达时，或在第 1 版求值后自动重算时，都能删除新预约。请求号去重只覆盖已有回执。
+
+[指定已查看的版本](README.zh-CN.md#只修改刚刚查看的版本)后，两种交错均保留第 3 版，旧请求不写回执。使用当前版本核准取消后，即使 ID 再次被复用，用相同条件重试仍返回原答复。并发提交两份第 0 版的同号同内容请求，只有一份落库。省略或替换已提交的版本条件会失败。
+
+[Conditional submission](README.md#act-on-the-revision-you-reviewed) checks the whole store revision before evaluating a new request. Matching retries return the original receipt. A write elsewhere in the same store can require another review.
 
 ## 显式状态迁移 / Explicit state migration
 

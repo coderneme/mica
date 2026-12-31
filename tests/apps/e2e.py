@@ -266,6 +266,79 @@ class StoreCase(unittest.TestCase):
 
 
 class Transactions(StoreCase):
+    def test_delayed_cancel_cannot_remove_a_reused_id_with_a_revision_guard(self):
+        self.call("init")
+        cancel = host.encode({"op": "cancel", "id": "first"})
+        self.request("book", self.first, "booked", 1)
+        self.request("other", json.loads(cancel), "cancelled", 2)
+        replacement = dict(self.first, room="B", start=90, end=105)
+        self.request("again", replacement, "booked", 3)
+        before = self.store.read_bytes()
+        stale = ("submit", "cancel", "--if-revision", "1")
+        self.assertIn("revision", self.call(*stale, data=cancel, error=True))
+        self.assertEqual(self.store.read_bytes(), before)
+        self.assertEqual(self.saved()[1], [replacement])
+        # A match against a rejected request must not look like a committed receipt.
+        self.call("receipt", "cancel", data=cancel, error=True)
+        self.request("still-there", {"op": "get", "id": "first"}, "present", 3)
+        current = ("submit", "confirmed", "--if-revision", "3")
+        reply = self.call(*current, data=cancel)
+        self.assertEqual(json.loads(reply), {"if_revision": 3, "revision": 4, "result": "cancelled"})
+        self.request("later", self.first, "booked", 5)
+        before = self.store.read_bytes()
+        self.assertEqual(self.call(*current, data=cancel), reply)
+        self.assertEqual(self.call("receipt", "confirmed", data=cancel), reply)
+        for flags in [(), ("--if-revision", "5")]:
+            self.call("submit", "confirmed", *flags, data=cancel, error=True)
+        self.call("submit", "other", "--if-revision", "1", data=cancel, error=True)
+        self.call(*current, data=cancel + b" ", error=True)
+        self.assertEqual(self.store.read_bytes(), before)
+
+    def test_recheck_keeps_the_original_revision_condition(self):
+        self.call("init")
+        self.request("first", self.first, "booked", 1)
+        replacement = dict(self.first, room="B")
+        cancel = {"op": "cancel", "id": "first"}
+        original = host.evaluate
+        calls = []
+
+        def before_commit(*args):
+            calls.append(1)
+            result = original(*args)
+            self.request("second", cancel, "cancelled", 2)
+            self.request("third", replacement, "booked", 3)
+            return result
+
+        with host.application(self.sources) as app, closing(host.connect(self.store)) as db:
+            with patch.object(host, "evaluate", before_commit):
+                with self.assertRaisesRegex(ValueError, "revision"):
+                    host.submit(db, app, "late", host.encode(cancel), if_revision=1)
+            self.assertEqual(calls, [1])
+            self.assertEqual(db.total_changes, 0)
+        self.assertEqual(self.saved()[:2], (3, [replacement]))
+
+    def test_revision_zero_and_racing_identical_submissions(self):
+        self.call("init")
+        raw = host.encode(self.first)
+        original = host.evaluate
+        replies = []
+
+        def other_writer(*args):
+            result = original(*args)
+            replies.append(self.call("submit", "one", "--if-revision", "0", data=raw))
+            return result
+
+        with host.application(self.sources) as app, closing(host.connect(self.store)) as db:
+            for bad in [False, 0.0, -1, 2**63]:
+                with self.assertRaisesRegex(ValueError, "revision"):
+                    host.submit(db, app, "one", raw, if_revision=bad)
+            with patch.object(host, "evaluate", other_writer):
+                reply = host.submit(db, app, "one", raw, if_revision=0)
+            self.assertEqual(replies, [reply])
+            self.assertEqual(json.loads(reply), {"revision": 1, "if_revision": 0, "result": "booked"})
+            self.assertEqual(db.total_changes, 0)
+        self.assertEqual(len(self.saved()[2]), 1)
+
     def test_resident_host_reuses_an_input_buffer(self):
         self.call("init", "--config", '{"gap":15}')
         first = host.encode(self.first)
