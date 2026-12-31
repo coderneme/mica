@@ -164,6 +164,15 @@ fn plain_invocations_match_clap() {
         "run file --arg x=1 --session --inputs",
         "run file --arg x=1 --arg",
         "check --scripts --same-arg n=1",
+        "check --scripts --same-plan trusted",
+        "check file --same-arg n=1",
+        "check file --same-plan first --same-plan second",
+        "check file --same-plan --pin",
+        "check file --same-plan trusted --same-arg",
+        "check file --same-plan trusted --from-same-arg n=1",
+        "check file --same-plan trusted --from-same-plan producer",
+        "check file --from-select rows --from-same-plan producer",
+        "check file --from-select rows --same-plan trusted --from-same-plan a --from-same-plan b",
         "check --scripts --preserve-matches",
         "check --scripts --from-quote-wide-ints",
         "check --scripts --pin --from-requests jobs",
@@ -241,6 +250,62 @@ fn plain_invocations_match_clap() {
         ]),
         pair(&["source", "--requests", "jobs", "--arg", "x=1", "--pin"]),
         pair(&["--fields", ".x:int", "--arg", "x=1", "-e", "sum"]),
+        pair(&[
+            "--same-arg",
+            "limit=1",
+            "file",
+            "--same-plan",
+            "trusted",
+            "--arg",
+            "limit=2",
+        ]),
+        pair(&[
+            "--pin",
+            "-e",
+            "query",
+            "--same-plan",
+            "trusted",
+            "--arg",
+            "a=中 文",
+            "--same-arg",
+            "a=中 文",
+            "--arg",
+            "b=-1",
+            "--same-arg",
+            "b=-1",
+            "--requests",
+            "jobs",
+        ]),
+        pair(&[
+            "--from-partials",
+            "parts",
+            "--from-same-plan",
+            "writer",
+            "sum",
+            "--same-plan",
+            "reader",
+        ]),
+        pair(&[
+            "--pin",
+            "--from-select",
+            "rows",
+            "--from-same-arg",
+            "id=1",
+            "--arg",
+            "id=2",
+            "--same-plan",
+            "consumer",
+            "--from-arg",
+            "id=3",
+            "--from-same-plan",
+            "producer",
+            "--same-arg",
+            "id=4",
+            "--preserve-matches",
+            "--from-quote-wide-ints",
+            "-e",
+            "query",
+        ]),
     ] {
         for _ in 0..2 {
             assert_eq!(
@@ -272,6 +337,30 @@ fn plain_invocations_match_clap() {
     ] {
         assert!(Cli::plain(&args).is_none(), "{args:?}");
         assert!(Cli::try_parse_from(&args).is_err(), "{args:?}");
+    }
+    // The full checker explains a missing upstream policy. A complete
+    // merge with a policy must still take the request and TTL options.
+    for argv in [
+        pair(&["--from-select", "input", "query", "--same-plan", "trusted"]),
+        pair(&[
+            "--pin",
+            "--from-partials",
+            "input",
+            "query",
+            "--same-plan",
+            "trusted",
+            "--from-same-plan",
+            "sender",
+            "--from-requests",
+            "jobs",
+            "--merge-id",
+            "merged",
+            "--ttl-seconds",
+            "600",
+        ]),
+    ] {
+        assert!(Cli::plain(&argv).is_none());
+        assert!(Cli::try_parse_from(argv).is_ok());
     }
     let guarded = ["mica", "show", "one", "--request", "pinned"].map(OsString::from);
     assert!(Cli::plain(&guarded).is_none());

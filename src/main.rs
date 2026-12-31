@@ -1067,8 +1067,8 @@ fn plain_value(s: &OsStr) -> bool {
 
 impl Check {
     // A single consumer may be checked against a selection or partial
-    // reports. Keep both sets of bindings in source order. Defer policy
-    // references, merge requests and ambiguous combinations to clap.
+    // reports. Keep candidate and trusted arguments in source order.
+    // Leave incomplete pairs, merge requests and conflicts to clap.
     fn single(&mut self, args: &[OsString]) -> Option<()> {
         let mut args = args.iter();
         let mut source = false;
@@ -1078,39 +1078,61 @@ impl Check {
                 source = true;
                 continue;
             }
-            let mut value = || args.next().filter(|s| plain_value(s));
-            match flag.to_str()? {
-                "-e" | "--code" if !source => {
-                    self.script.code = Some(value()?.to_str()?.to_owned());
-                    source = true;
+            let name = flag.to_str()?;
+            match name {
+                "--pin" if !self.pin => {
+                    self.pin = true;
+                    continue;
                 }
-                "--pin" if !self.pin => self.pin = true,
-                "--fields" if self.fields.is_none() => {
-                    self.fields = Some(value()?.to_str()?.to_owned())
+                "--preserve-matches" if !self.preserve_matches => {
+                    self.preserve_matches = true;
+                    continue;
                 }
-                "--arg" => self.values.pairs.push(value()?.to_str()?.to_owned()),
-                "--requests" if self.requests.is_none() => self.requests = Some(value()?.into()),
+                "--from-quote-wide-ints" if !self.from_quote_wide_ints => {
+                    self.from_quote_wide_ints = true;
+                    continue;
+                }
+                _ => {}
+            }
+            let value = args.next().filter(|s| plain_value(s))?;
+            let text = || value.to_str().map(str::to_owned);
+            match name {
+                "--requests" if self.requests.is_none() => self.requests = Some(value.into()),
                 "--from-select" if self.from_select.is_none() => {
-                    self.from_select = Some(value()?.into())
+                    self.from_select = Some(value.into())
                 }
                 "--from-partials" if self.from_partials.is_none() => {
-                    self.from_partials = Some(value()?.into())
+                    self.from_partials = Some(value.into())
                 }
-                "--from-arg" => self.from_args.push(value()?.to_str()?.to_owned()),
-                "--preserve-matches" if !self.preserve_matches => self.preserve_matches = true,
-                "--from-quote-wide-ints" if !self.from_quote_wide_ints => {
-                    self.from_quote_wide_ints = true
+                "-e" | "--code" if !source => {
+                    self.script.code = Some(text()?);
+                    source = true;
                 }
+                "--fields" if self.fields.is_none() => self.fields = Some(text()?),
+                "--same-plan" if self.same_plan.is_none() => self.same_plan = Some(text()?),
+                "--from-same-plan" if self.from_same_plan.is_none() => {
+                    self.from_same_plan = Some(text()?)
+                }
+                "--arg" => self.values.pairs.push(text()?),
+                "--from-arg" => self.from_args.push(text()?),
+                "--same-arg" => self.same_args.push(text()?),
+                "--from-same-arg" => self.from_same_args.push(text()?),
                 _ => return None,
             }
         }
         let selection = self.from_select.is_some();
         let partials = self.from_partials.is_some();
+        let paired = selection || partials;
+        // A paired policy must cover both stages. The full parser and
+        // checker retain the diagnostics for missing options.
         (source
             && (self.pin || self.requests.is_none())
+            && (self.same_args.is_empty() || self.same_plan.is_some())
+            && (self.from_same_args.is_empty() || self.from_same_plan.is_some())
+            && (self.from_same_plan.is_some() == (paired && self.same_plan.is_some()))
             && !(selection && partials)
             && (selection || !(self.preserve_matches || self.from_quote_wide_ints))
-            && (selection || partials || self.from_args.is_empty()))
+            && (paired || self.from_args.is_empty()))
         .then_some(())
     }
 }

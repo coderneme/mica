@@ -2106,7 +2106,7 @@ jsonl.sum_by(.tool,.duration_ms,1)'
 ```
 
 * `--from-same-plan` 核对上游，`--same-plan` 按该上游交付的字段和格式核对下游。把 `min` 改成 81，上游仍然保留新门槛需要的所有行，但下游计划核对会失败。把上游下限改成 40 可能多交付记录，上游计划核对会失败。
-* 使用 [`--from-select`](#检查两段脚本之间的交接) 或 [`--from-partials`](#检查分段汇总的交接) 时，两份对照脚本要么都提供，要么都省略。每份最多 4,096 字节。上游的对照参数用 `--from-same-arg`，候选参数用 `--from-arg`。只有下游可以用 `@report`。MCP `mica_check` 在顶层传入 `from_same_plan` 和 `same_plan`，需要时分别附上 `from_same_args` 和 `same_args` 两个数组。检查失败会清除会话上一次固定的程序。
+* 使用 [`--from-select`](#检查两段脚本之间的交接) 或 [`--from-partials`](#检查分段汇总的交接) 时，两份对照脚本要么都提供，要么都省略。每份最多 4,096 字节。上游的对照参数用 `--from-same-arg`，候选参数用 `--from-arg`。如果两份可信脚本都用 `$min`，分别用 `--from-same-arg min=50` 和 `--same-arg min=80` 核准上游和下游的门槛。只有下游可以用 `@report`。MCP `mica_check` 在顶层传入 `from_same_plan` 和 `same_plan`，需要时分别附上 `from_same_args` 和 `same_args` 两个数组。检查失败会清除会话上一次固定的程序。
 * 保存两个候选程序的摘要，另行核准实际输出格式、输入和请求编号。同一段两边源码完全一致时只编译一次。两份参数列表独立核验。只有模板相同、核验后的值也完全一致时，本次检查才可共用一次绑定。已保存的报告还须来自同一份已核对的快照。对照源码不同时要额外编译。如果两份脚本都由宿主提供，直接复用即可。[Rust 宿主](examples/field_check.rs)可以保留两份已批准的程序，逐段调用 `require_same_plan`。
 
 ### 运行宿主核准的程序
