@@ -1,3 +1,4 @@
+mod app;
 mod program;
 mod protocol;
 mod slots;
@@ -473,6 +474,8 @@ struct Run {
 #[command(defer = true)]
 #[cfg_attr(test, derive(Debug, PartialEq))]
 enum Command {
+    /// Experimental typed applications. Requires an explicit stdin grant.
+    App(app::Args),
     /// Type-check a Mica script and show its execution plan.
     Check(Check),
     /// Summarize or select from stdin or --parts. Use --inputs or --manifest for separate reports.
@@ -654,6 +657,10 @@ fn execute(cli: Cli, integers: JsonIntegers) -> Result<Option<Value>> {
         )
     };
     let command = match cli.command {
+        Command::App(args) => {
+            app::dispatch(args, integers)?;
+            return Ok(None);
+        }
         Command::Stored(command) => command,
         Command::Serve => {
             protocol::stdio(&cli.home, wait, integers)?;

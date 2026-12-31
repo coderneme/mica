@@ -1,0 +1,654 @@
+{
+  "schema": 1,
+  "cases": [
+    {
+      "id": "D01",
+      "phase": "base",
+      "app": "decision",
+      "input": {
+        "minimum": 8192,
+        "jsonl": "{\"extension\":\"js\",\"bytes\":4096,\"path\":\"app.js\"}\n{\"extension\":\"css\",\"bytes\":1024,\"path\":\"app.css\"}\n{\"extension\":\"svg\",\"bytes\":380,\"path\":\"mark.svg\"}\n{\"extension\":\"js\",\"bytes\":2048,\"path\":\"vendor.js\"}\n{\"extension\":\"map\",\"bytes\":8192,\"path\":\"app.js.map\"}\n{\"extension\":\"css\",\"bytes\":960,\"path\":\"theme.css\"}\n"
+      },
+      "expect": {
+        "decision": "clear"
+      }
+    },
+    {
+      "id": "D02",
+      "phase": "base",
+      "app": "decision",
+      "input": {
+        "minimum": 8192,
+        "jsonl": "{\"extension\":\"js\",\"bytes\":8192,\"path\":\"app.js\"}\n{\"extension\":\"css\",\"bytes\":1024,\"path\":\"app.css\"}\n{\"extension\":\"svg\",\"bytes\":380,\"path\":\"mark.svg\"}\n{\"extension\":\"js\",\"bytes\":2048,\"path\":\"vendor.js\"}\n{\"extension\":\"map\",\"bytes\":8192,\"path\":\"app.js.map\"}\n{\"extension\":\"css\",\"bytes\":960,\"path\":\"theme.css\"}\n"
+      },
+      "expect": {
+        "decision": "review"
+      }
+    },
+    {
+      "id": "D03",
+      "phase": "base",
+      "app": "decision",
+      "input": {
+        "minimum": 2048,
+        "jsonl": "{\"extension\":\"js\",\"bytes\":8192,\"path\":\"app.js\"}\n{\"extension\":\"css\",\"bytes\":1024,\"path\":\"app.css\"}\n{\"extension\":\"svg\",\"bytes\":380,\"path\":\"mark.svg\"}\n{\"extension\":\"js\",\"bytes\":2048,\"path\":\"vendor.js\"}\n{\"extension\":\"map\",\"bytes\":8192,\"path\":\"app.js.map\"}\n{\"extension\":\"css\",\"bytes\":960,\"path\":\"theme.css\"}\n"
+      },
+      "expect": {
+        "decision": "split"
+      }
+    },
+    {
+      "id": "D04",
+      "phase": "base",
+      "app": "decision",
+      "input": {
+        "minimum": 1,
+        "jsonl": ""
+      },
+      "expect": {
+        "decision": "clear"
+      }
+    },
+    {
+      "id": "D05",
+      "phase": "base",
+      "app": "decision",
+      "input": {
+        "minimum": 8193,
+        "jsonl": "{\"extension\":\"js\",\"bytes\":8192,\"path\":\"app.js\"}\n{\"extension\":\"css\",\"bytes\":1024,\"path\":\"app.css\"}\n{\"extension\":\"svg\",\"bytes\":380,\"path\":\"mark.svg\"}\n{\"extension\":\"js\",\"bytes\":2048,\"path\":\"vendor.js\"}\n{\"extension\":\"map\",\"bytes\":8192,\"path\":\"app.js.map\"}\n{\"extension\":\"css\",\"bytes\":960,\"path\":\"theme.css\"}\n"
+      },
+      "expect": {
+        "decision": "clear"
+      }
+    },
+    {
+      "id": "D06",
+      "phase": "base",
+      "app": "decision",
+      "input": {
+        "minimum": 4096,
+        "jsonl": "{\"extension\":\"js\",\"bytes\":4096,\"path\":\"app.js\"}\n{\"extension\":\"css\",\"bytes\":1024,\"path\":\"app.css\"}\n{\"extension\":\"svg\",\"bytes\":380,\"path\":\"mark.svg\"}\n{\"extension\":\"js\",\"bytes\":2048,\"path\":\"vendor.js\"}\n{\"extension\":\"map\",\"bytes\":8192,\"path\":\"app.js.map\"}\n{\"extension\":\"css\",\"bytes\":960,\"path\":\"theme.css\"}\n"
+      },
+      "expect": {
+        "decision": "review"
+      }
+    },
+    {
+      "id": "D07",
+      "phase": "base",
+      "app": "decision",
+      "input": {
+        "minimum": 2048,
+        "jsonl": "{\"extension\":\"js\",\"bytes\":8192,\"path\":\"app.js\"}\n{\"extension\":\"css\",\"bytes\":1024,\"path\":\"app.css\"}\n{\"extension\":\"svg\",\"bytes\":380,\"path\":\"mark.svg\"}\n{\"extension\":\"js\",\"bytes\":2048,\"path\":\"vendor.js\"}\n{\"extension\":\"map\",\"bytes\":8192,\"path\":\"app.js.map\"}\n{\"extension\":\"css\",\"bytes\":960,\"path\":\"theme.css\"}\n{\"extension\":\n"
+      },
+      "error": true
+    },
+    {
+      "id": "D08",
+      "phase": "change",
+      "app": "decision",
+      "input": {
+        "minimum": 2048,
+        "jsonl": "{\"extension\":\"js\",\"bytes\":8192,\"path\":\"app.js\"}\n{\"extension\":\"css\",\"bytes\":1024,\"path\":\"app.css\"}\n{\"extension\":\"svg\",\"bytes\":380,\"path\":\"mark.svg\"}\n{\"extension\":\"js\",\"bytes\":2048,\"path\":\"vendor.js\"}\n{\"extension\":\"map\",\"bytes\":8192,\"path\":\"app.js.map\"}\n{\"extension\":\"css\",\"bytes\":960,\"path\":\"theme.css\"}\n",
+        "review_limit": 2
+      },
+      "expect": {
+        "decision": "review"
+      }
+    },
+    {
+      "id": "D09",
+      "phase": "change",
+      "app": "decision",
+      "input": {
+        "minimum": 2048,
+        "jsonl": "{\"extension\":\"js\",\"bytes\":8192,\"path\":\"app.js\"}\n{\"extension\":\"css\",\"bytes\":1024,\"path\":\"app.css\"}\n{\"extension\":\"svg\",\"bytes\":380,\"path\":\"mark.svg\"}\n{\"extension\":\"js\",\"bytes\":2048,\"path\":\"vendor.js\"}\n{\"extension\":\"map\",\"bytes\":8192,\"path\":\"app.js.map\"}\n{\"extension\":\"css\",\"bytes\":960,\"path\":\"theme.css\"}\n{\"extension\":\"js\",\"bytes\":2048,\"path\":\"third.js\"}\n",
+        "review_limit": 2
+      },
+      "expect": {
+        "decision": "split"
+      }
+    },
+    {
+      "id": "D10",
+      "phase": "change",
+      "app": "decision",
+      "input": {
+        "minimum": 8192,
+        "jsonl": "{\"extension\":\"js\",\"bytes\":4096,\"path\":\"app.js\"}\n{\"extension\":\"css\",\"bytes\":1024,\"path\":\"app.css\"}\n{\"extension\":\"svg\",\"bytes\":380,\"path\":\"mark.svg\"}\n{\"extension\":\"js\",\"bytes\":2048,\"path\":\"vendor.js\"}\n{\"extension\":\"map\",\"bytes\":8192,\"path\":\"app.js.map\"}\n{\"extension\":\"css\",\"bytes\":960,\"path\":\"theme.css\"}\n",
+        "review_limit": 2
+      },
+      "expect": {
+        "decision": "clear"
+      }
+    },
+    {
+      "id": "D11",
+      "phase": "change",
+      "app": "decision",
+      "input": {
+        "minimum": 2048,
+        "jsonl": "{\"extension\":\"js\",\"bytes\":4096,\"path\":\"app.js\"}\n{\"extension\":\"css\",\"bytes\":1024,\"path\":\"app.css\"}\n{\"extension\":\"svg\",\"bytes\":380,\"path\":\"mark.svg\"}\n{\"extension\":\"js\",\"bytes\":2048,\"path\":\"vendor.js\"}\n{\"extension\":\"map\",\"bytes\":8192,\"path\":\"app.js.map\"}\n{\"extension\":\"css\",\"bytes\":960,\"path\":\"theme.css\"}\n",
+        "review_limit": 0
+      },
+      "error": true
+    },
+    {
+      "id": "B01",
+      "phase": "base",
+      "app": "booking",
+      "input": {
+        "ops": []
+      },
+      "expect": {
+        "events": [],
+        "active": []
+      }
+    },
+    {
+      "id": "B02",
+      "phase": "base",
+      "app": "booking",
+      "input": {
+        "ops": [
+          {
+            "op": "book",
+            "id": "a",
+            "room": "A",
+            "start": 60,
+            "end": 90
+          },
+          {
+            "op": "book",
+            "id": "b",
+            "room": "A",
+            "start": 90,
+            "end": 120
+          },
+          {
+            "op": "book",
+            "id": "c",
+            "room": "A",
+            "start": 89,
+            "end": 119
+          }
+        ]
+      },
+      "expect": {
+        "events": [
+          "booked",
+          "booked",
+          "conflict"
+        ],
+        "active": [
+          "a",
+          "b"
+        ]
+      }
+    },
+    {
+      "id": "B03",
+      "phase": "base",
+      "app": "booking",
+      "input": {
+        "ops": [
+          {
+            "op": "book",
+            "id": "b",
+            "room": "A",
+            "start": 90,
+            "end": 120
+          },
+          {
+            "op": "book",
+            "id": "a",
+            "room": "B",
+            "start": 90,
+            "end": 120
+          },
+          {
+            "op": "book",
+            "id": "b",
+            "room": "C",
+            "start": 120,
+            "end": 140
+          }
+        ]
+      },
+      "expect": {
+        "events": [
+          "booked",
+          "booked",
+          "duplicate"
+        ],
+        "active": [
+          "a",
+          "b"
+        ]
+      }
+    },
+    {
+      "id": "B04",
+      "phase": "base",
+      "app": "booking",
+      "input": {
+        "ops": [
+          {
+            "op": "book",
+            "id": "a",
+            "room": "A",
+            "start": 60,
+            "end": 90
+          },
+          {
+            "op": "book",
+            "id": "c",
+            "room": "A",
+            "start": 89,
+            "end": 119
+          },
+          {
+            "op": "cancel",
+            "id": "a"
+          },
+          {
+            "op": "book",
+            "id": "c",
+            "room": "A",
+            "start": 89,
+            "end": 119
+          },
+          {
+            "op": "get",
+            "id": "a"
+          },
+          {
+            "op": "get",
+            "id": "c"
+          },
+          {
+            "op": "cancel",
+            "id": "a"
+          }
+        ]
+      },
+      "expect": {
+        "events": [
+          "booked",
+          "conflict",
+          "cancelled",
+          "booked",
+          "missing",
+          "present",
+          "missing"
+        ],
+        "active": [
+          "c"
+        ]
+      }
+    },
+    {
+      "id": "B05",
+      "phase": "base",
+      "app": "booking",
+      "input": {
+        "ops": [
+          {
+            "op": "book",
+            "id": "x",
+            "room": "A",
+            "start": 120,
+            "end": 120
+          },
+          {
+            "op": "book",
+            "id": "y",
+            "room": "A",
+            "start": 55,
+            "end": 44
+          },
+          {
+            "op": "book",
+            "id": "z",
+            "room": "A",
+            "start": -1,
+            "end": 30
+          },
+          {
+            "op": "book",
+            "id": "p",
+            "room": "A",
+            "start": 1410,
+            "end": 1441
+          },
+          {
+            "op": "book",
+            "id": "x",
+            "room": "A",
+            "start": 0,
+            "end": 1440
+          }
+        ]
+      },
+      "expect": {
+        "events": [
+          "invalid",
+          "invalid",
+          "invalid",
+          "invalid",
+          "booked"
+        ],
+        "active": [
+          "x"
+        ]
+      }
+    },
+    {
+      "id": "B06",
+      "phase": "base",
+      "app": "booking",
+      "input": {
+        "ops": [
+          {
+            "op": "book",
+            "id": "a",
+            "room": "A",
+            "start": 60,
+            "end": 90
+          },
+          {
+            "op": "book",
+            "id": "n",
+            "room": "A",
+            "start": 70,
+            "end": 80
+          },
+          {
+            "op": "book",
+            "id": "v",
+            "room": "A",
+            "start": 30,
+            "end": 110
+          },
+          {
+            "op": "book",
+            "id": "w",
+            "room": "A",
+            "start": 50,
+            "end": 61
+          },
+          {
+            "op": "book",
+            "id": "y",
+            "room": "A",
+            "start": 45,
+            "end": 60
+          }
+        ]
+      },
+      "expect": {
+        "events": [
+          "booked",
+          "conflict",
+          "conflict",
+          "conflict",
+          "booked"
+        ],
+        "active": [
+          "a",
+          "y"
+        ]
+      }
+    },
+    {
+      "id": "B07",
+      "phase": "base",
+      "app": "booking",
+      "input": {
+        "ops": [
+          {
+            "op": "get",
+            "id": "a"
+          },
+          {
+            "op": "book",
+            "id": "a",
+            "room": "A",
+            "start": 60,
+            "end": 90
+          },
+          {
+            "op": "get",
+            "id": "a"
+          },
+          {
+            "op": "cancel",
+            "id": "a"
+          },
+          {
+            "op": "get",
+            "id": "a"
+          },
+          {
+            "op": "book",
+            "id": "a",
+            "room": "A",
+            "start": 100,
+            "end": 200
+          }
+        ]
+      },
+      "expect": {
+        "events": [
+          "missing",
+          "booked",
+          "present",
+          "cancelled",
+          "missing",
+          "booked"
+        ],
+        "active": [
+          "a"
+        ]
+      }
+    },
+    {
+      "id": "B08",
+      "phase": "change",
+      "app": "booking",
+      "input": {
+        "ops": [
+          {
+            "op": "book",
+            "id": "a",
+            "room": "A",
+            "start": 60,
+            "end": 90
+          },
+          {
+            "op": "book",
+            "id": "b",
+            "room": "A",
+            "start": 104,
+            "end": 149
+          },
+          {
+            "op": "book",
+            "id": "c",
+            "room": "A",
+            "start": 105,
+            "end": 150
+          }
+        ],
+        "gap": 15
+      },
+      "expect": {
+        "events": [
+          "booked",
+          "conflict",
+          "booked"
+        ],
+        "active": [
+          "a",
+          "c"
+        ]
+      }
+    },
+    {
+      "id": "B09",
+      "phase": "change",
+      "app": "booking",
+      "input": {
+        "ops": [
+          {
+            "op": "book",
+            "id": "b",
+            "room": "A",
+            "start": 90,
+            "end": 120
+          },
+          {
+            "op": "book",
+            "id": "x",
+            "room": "A",
+            "start": 50,
+            "end": 76
+          },
+          {
+            "op": "book",
+            "id": "y",
+            "room": "A",
+            "start": 40,
+            "end": 75
+          }
+        ],
+        "gap": 15
+      },
+      "expect": {
+        "events": [
+          "booked",
+          "conflict",
+          "booked"
+        ],
+        "active": [
+          "b",
+          "y"
+        ]
+      }
+    },
+    {
+      "id": "B10",
+      "phase": "change",
+      "app": "booking",
+      "input": {
+        "ops": [
+          {
+            "op": "book",
+            "id": "a",
+            "room": "A",
+            "start": 60,
+            "end": 90
+          },
+          {
+            "op": "book",
+            "id": "b",
+            "room": "A",
+            "start": 90,
+            "end": 120
+          },
+          {
+            "op": "cancel",
+            "id": "a"
+          },
+          {
+            "op": "book",
+            "id": "b",
+            "room": "A",
+            "start": 90,
+            "end": 120
+          }
+        ],
+        "gap": 15
+      },
+      "expect": {
+        "events": [
+          "booked",
+          "conflict",
+          "cancelled",
+          "booked"
+        ],
+        "active": [
+          "b"
+        ]
+      }
+    },
+    {
+      "id": "B11",
+      "phase": "change",
+      "app": "booking",
+      "input": {
+        "ops": [
+          {
+            "op": "book",
+            "id": "a",
+            "room": "A",
+            "start": 60,
+            "end": 90
+          },
+          {
+            "op": "book",
+            "id": "b",
+            "room": "B",
+            "start": 90,
+            "end": 120
+          }
+        ],
+        "gap": 30
+      },
+      "expect": {
+        "events": [
+          "booked",
+          "booked"
+        ],
+        "active": [
+          "a",
+          "b"
+        ]
+      }
+    },
+    {
+      "id": "B12",
+      "phase": "change",
+      "app": "booking",
+      "input": {
+        "ops": [
+          {
+            "op": "book",
+            "id": "a",
+            "room": "A",
+            "start": 60,
+            "end": 90
+          },
+          {
+            "op": "book",
+            "id": "b",
+            "room": "A",
+            "start": 90,
+            "end": 120
+          }
+        ],
+        "gap": 0
+      },
+      "expect": {
+        "events": [
+          "booked",
+          "booked"
+        ],
+        "active": [
+          "a",
+          "b"
+        ]
+      }
+    }
+  ]
+}

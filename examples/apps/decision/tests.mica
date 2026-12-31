@@ -1,0 +1,14 @@
+import main;
+
+test empty {
+    return main(Request { minimum: 0, jsonl: "" }).decision == "clear";
+}
+
+test inclusive {
+    let req: Request = Request { minimum: 4, jsonl: "{\"extension\":\"js\",\"bytes\":4}\n" };
+    return main(req).decision == "review";
+}
+
+test many {
+    return classify(2) == "split";
+}
