@@ -58,8 +58,44 @@ All limits are inclusive. Count loaded source bytes, input including whitespace 
 
 Replay with the same executable, source tree, input bytes, grants, output encoding and limits. This mode makes no external calls and discards state after each run. Supply independently approved external replies as input if needed. The host owns transactions, deduplication and suppression of repeated writes. The booking example scans active entries for each booking and targets small, single-request workloads.
 
+## One booking across processes
+
+Two fresh calls to [the batch application](../../examples/apps/booking/main.mica) both start empty. To keep one schedule, opt into the [local SQLite host](../../examples/transactions/host.py). The [transaction entry](../../examples/transactions/main.mica) calls the same `apply` and `conflicts` functions. Only the host opens the store. Use Python 3.10+ with sqlite3, a private directory, trusted files and the build settings above. Run this in a fresh shell from the repository root.
+
+```sh
+cargo build --offline --locked --release --bin mica
+store=$(mktemp -d)/book.sqlite
+host=examples/transactions/host.py
+set -- examples/transactions/main.mica examples/apps/booking/rules.mica examples/apps/booking/state.mica
+python3 "$host" init "$store" "$@" --config '{"gap":15}'
+a='{"op":"book","id":"a","room":"A","start":60,"end":90}'
+b='{"op":"book","id":"b","room":"A","start":104,"end":120}'
+printf '%s' "$a" | python3 "$host" submit "$store" r1 "$@"
+printf '%s' "$b" | python3 "$host" submit "$store" r2 "$@"
+printf '%s' '{"op":"cancel","id":"a"}' | python3 "$host" submit "$store" r3 "$@"
+printf '%s' "$b" | python3 "$host" submit "$store" r4 "$@"
+printf '%s' "$b" | python3 "$host" submit "$store" r2 "$@"
+```
+
+```jsonl
+{"revision":1,"result":"booked"}
+{"revision":1,"result":"conflict"}
+{"revision":2,"result":"cancelled"}
+{"revision":3,"result":"booked"}
+{"revision":1,"result":"conflict"}
+```
+
+Booking `b` is one minute too close. After cancellation it succeeds under a fresh request ID. Retrying `r2` returns its historical conflict at revision 1. The live schedule still contains `b` at revision 3. Use a new request ID with `{"op":"get","id":"b"}` for a fresh lookup.
+
+- The store pins the CLI digest, module names and contents, and the host supplies fixed configuration at creation. Keep the files and executable immutable. Even a rebuild can change the digest. The example has no upgrade path. Opening a missing store for submission fails. Initialization checks the program and JSON syntax. Mica checks typed configuration and business rules when it evaluates a request.
+- One request ID identifies exact input bytes in this store. Changing whitespace counts as different input. IDs use 1–80 ASCII letters, digits, underscores or hyphens. Preserve the bytes and ID after a lost reply. Each successful evaluation stores a receipt, including a business refusal. Invalid requests and evaluation errors commit nothing. A retry returns the original result without evaluating again. The revision advances only on a change of state.
+- The host passes `{state, config, request}` to the pure program and accepts `{state, result}`. State starts as an empty list. The host evaluates outside the write transaction, then checks the receipt and revision under a SQLite write lock. A stale proposal must be evaluated again. At most three proposals are tried, with a one-second SQLite lock timeout per wait. State and receipt commit together before stdout. A busy store or repeated changes can require another submission.
+- Use for small synthetic data. The envelope fits the normal app input limit, and the complete app result including state must fit the output limit. The store retains request and response bytes with no automatic expiry. Read integer output with an exact parser. The transaction covers this local database only. It grants no HTTP access, model calls or writes to other systems. External effects require separate authorization and deduplication.
+
+Run `python3 tests/apps/e2e.py` for process restarts, deterministic interleavings, receipt replay, refusals and an independent integer accumulator. See the [verification record](report.md).
+
 ## Evaluation and next steps
 
 `python3 tests/apps/replay.py` runs both versions with their Mica tests and Python controls. Run `python3 tests/apps/e2e.py` for negative checks and `python3 tests/apps/score.py` for the current unmeasured Agent metrics. The [evaluation protocol](evaluation.md) separates application regression from complete change cost.
 
-First reproduce two independent requests for the same room and time. A future transactional host must serialize the decisions and replay without a duplicate write. Subsequent milestones include local services, capability-scoped versioned packages, ten blind multi-module changes and autonomous language selection.
+Open questions include upgrades, receipt retention, local services, capability-scoped versioned packages, ten blind multi-module changes and autonomous language selection.

@@ -1,12 +1,18 @@
 """Exercise the installed Rust CLI, independently of the public Python oracle."""
+from contextlib import closing
 import json
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "examples/transactions"))
+import host
+
 CLI = ROOT / "target/release/mica"
 APPS = ROOT / "examples/apps"
 GRANT = ["--allow", "stdin"]
@@ -154,6 +160,152 @@ class Applications(unittest.TestCase):
                          {"active": [], "events": ["missing"]})
         self.refused("E_REJECT", "runtime", "run", data=raw.replace(b'"get"', b'"unknown"'))
         self.refused("E_INPUT", "runtime", "run", data=raw.replace(b'"get"', b'false'))
+
+
+class Transactions(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.folder = Path(directory.name)
+        self.store = self.folder / "book.sqlite"
+        self.sources = [ROOT / "examples/transactions/main.mica",
+                        APPS / "booking/rules.mica", APPS / "booking/state.mica"]
+        self.first, self.second = [row["input"]["ops"][0] for row in json.loads(
+            (ROOT / "docs/apps/results/independent.json").read_bytes())]
+
+    def call(self, *args, data=b"", error=False):
+        cmd = [sys.executable, host.__file__, args[0], self.store, *args[1:], *self.sources]
+        p = subprocess.run(cmd, input=data, capture_output=True, cwd=self.folder, timeout=10)
+        if error:
+            self.assertEqual((p.returncode, p.stdout), (1, b""))
+            self.assertEqual(json.loads(p.stderr)["code"], "E_TRANSACTION")
+            return json.loads(p.stderr)["message"]
+        self.assertEqual((p.returncode, p.stderr), (0, b""))
+        return p.stdout
+
+    def request(self, key, op, event, revision):
+        result = self.call("submit", key, data=host.encode(op))
+        self.assertEqual(json.loads(result), {"revision": revision, "result": event})
+        return result
+
+    def saved(self):
+        with closing(host.connect(self.store)) as db:
+            state = db.execute("SELECT revision,state FROM snapshot").fetchone()
+            rows = db.execute("SELECT id,request,response FROM receipts ORDER BY id").fetchall()
+            return state[0], json.loads(state[1]), rows
+
+    def test_restart_replay_and_release(self):
+        raw = host.encode(self.first)
+        self.call("submit", "r1", data=raw, error=True)
+        self.assertFalse(self.store.exists())
+        self.call("init")
+        first = self.request("r1", self.first, "booked", 1)
+        rejected = self.request("r2", self.second, "conflict", 1)
+        self.request("r3", {"op": "cancel", "id": "first"}, "cancelled", 2)
+        self.request("r4", self.second, "booked", 3)
+        self.request("r5", {"op": "get", "id": "first"}, "missing", 3)
+        self.request("r6", {"op": "get", "id": "second"}, "present", 3)
+        saved = self.saved()
+        self.assertEqual(saved[:2], (3, [self.second]))
+        self.assertEqual(len(saved[2]), 6)
+        self.assertEqual(self.call("submit", "r1", data=raw), first)
+        self.assertEqual(self.call("submit", "r2", data=host.encode(self.second)), rejected)
+        for data in [host.encode(self.second), raw + b" "]:
+            message = self.call("submit", "r1", data=data, error=True)
+            self.assertIn("different bytes", message)
+        self.call("init", error=True)
+        self.assertEqual(self.saved(), saved)
+
+
+    def test_same_host_preserves_exact_totals_and_rejects_overflow(self):
+        entry = self.folder / "main.mica"
+        entry.write_text("""needs stdin;
+record Config { }
+record Input { state: [int], config: Config, request: int }
+record Commit { state: [int], result: int }
+fn main(input: Input) -> Commit {
+    let total: int = input.request;
+    for prior in input.state { total = total + prior; }
+    return Commit { state: [total], result: total };
+}
+""")
+        self.sources = [entry]
+        self.call("init")
+        amount = 9007199254740993
+        initial = self.request("p1", amount, amount, 1)
+        before = self.saved()
+        error = self.call("submit", "p2", data=b"9223372036854775807", error=True)
+        self.assertIn("E_ARITH", error)
+        self.assertEqual(self.saved(), before)
+        self.request("p2", -1, amount - 1, 2)
+        self.assertEqual(self.call("submit", "p1", data=host.encode(amount)), initial)
+        self.assertEqual(self.saved()[:2], (2, [amount - 1]))
+
+    def test_rejections_and_deployment(self):
+        self.call("init", "--config", '{"gap":10}')
+        self.request("r1", self.first, "booked", 1)
+        self.request("r2", dict(self.second, start=24, end=30), "conflict", 1)
+        self.request("r3", dict(self.second, start=25, end=30), "booked", 2)
+        self.request("r4", dict(self.second, start=30, end=30), "invalid", 2)
+        saved = self.saved()
+        self.assertEqual(saved[:2], (2, [self.first, dict(self.second, start=25, end=30)]))
+        for raw, reason in [(b'{"op":"other","id":"x"}', "E_REJECT"),
+                            (b'{"op":"get","id":"x","id":"first"}', "duplicate field"),
+                            (b'{"op":"get","id":"x"},"state":[]', "Extra data")]:
+            self.assertIn(reason, self.call("submit", "r5", data=raw, error=True))
+        changed = self.folder / "main.mica"
+        changed.write_bytes(self.sources[0].read_bytes() + b"\n// different deployment\n")
+        self.sources[0] = changed
+        self.assertIn("deployment mismatch", self.call("submit", "r5", data=b'{}', error=True))
+        self.assertEqual(self.saved(), saved)
+
+    def interleave(self, contender, key="later"):
+        """Finish an independent process between a real evaluation and its commit."""
+        evaluated = []
+        original = host.evaluate
+
+        def delayed(*args):
+            proposal = original(*args)
+            evaluated.append(proposal[1])
+            if len(evaluated) == 1:
+                self.request("winner", self.first, "booked", 1)
+            return proposal
+
+        self.call("init")
+        with host.application(self.sources) as app, closing(host.connect(self.store)) as db:
+            with patch.object(host, "evaluate", delayed):
+                reply = host.submit(db, app, key, host.encode(contender))
+                writes = db.total_changes
+                self.assertEqual(host.submit(db, app, key, host.encode(contender)), reply)
+                self.assertEqual(db.total_changes, writes)
+        return evaluated, json.loads(reply), writes
+
+    def test_stale_booking_is_rechecked(self):
+        proposals, reply, writes = self.interleave(self.second)
+        self.assertEqual(proposals, ["booked", "conflict"])
+        self.assertEqual(reply, {"revision": 1, "result": "conflict"})
+        revision, state, rows = self.saved()
+        self.assertEqual((revision, state, len(rows), writes), (1, [self.first], 2, 1))
+
+    def test_recheck_keeps_independent_changes(self):
+        other = dict(self.second, room="B")
+        proposals, reply, writes = self.interleave(other)
+        self.assertEqual(proposals, ["booked", "booked"])
+        self.assertEqual(reply, {"revision": 2, "result": "booked"})
+        revision, state, rows = self.saved()
+        self.assertEqual((revision, state, len(rows), writes), (2, [self.first, other], 2, 2))
+
+    def test_same_request_wins_during_evaluation(self):
+        proposals, reply, writes = self.interleave(self.first, "winner")
+        self.assertEqual(proposals, ["booked"])
+        self.assertEqual(reply, {"revision": 1, "result": "booked"})
+        self.assertEqual((writes, len(self.saved()[2])), (0, 1))
+
+    def test_conflicting_request_id_during_evaluation(self):
+        with self.assertRaisesRegex(ValueError, "different bytes"):
+            self.interleave(self.second, "winner")
+        revision, state, rows = self.saved()
+        self.assertEqual((revision, state, len(rows)), (1, [self.first], 1))
 
 
 if __name__ == "__main__":

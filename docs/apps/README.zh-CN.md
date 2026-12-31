@@ -58,8 +58,44 @@ $m app test "$d"
 
 固定二进制、全部模块、输入字节、授权、编码和限额即可重放。应用没有外部答复或写入，所有状态随调用结束释放。若宿主使用已有答复，只传入核准过的原件。持久化、去重、并发冲突、外部事务及重放时禁止重复写入由宿主负责。当前预约簿适合小型单批计算，每次预约会扫描活跃列表。
 
+## 跨进程共用一个预约簿
+
+两次独立运行[批量预约](../../examples/apps/booking/main.mica)都会从空表开始。需要共用同一份状态时，显式选用[本地 SQLite 宿主](../../examples/transactions/host.py)。[事务入口](../../examples/transactions/main.mica)复用原有的 `apply` 和 `conflicts`。只有宿主能打开数据库。准备带 sqlite3 的 Python 3.10 以上版本、私有目录和可信源码。沿用上方的离线构建设置，从仓库根目录在独立终端执行。
+
+```sh
+cargo build --offline --locked --release --bin mica
+store=$(mktemp -d)/book.sqlite
+host=examples/transactions/host.py
+set -- examples/transactions/main.mica examples/apps/booking/rules.mica examples/apps/booking/state.mica
+python3 "$host" init "$store" "$@" --config '{"gap":15}'
+a='{"op":"book","id":"a","room":"A","start":60,"end":90}'
+b='{"op":"book","id":"b","room":"A","start":104,"end":120}'
+printf '%s' "$a" | python3 "$host" submit "$store" r1 "$@"
+printf '%s' "$b" | python3 "$host" submit "$store" r2 "$@"
+printf '%s' '{"op":"cancel","id":"a"}' | python3 "$host" submit "$store" r3 "$@"
+printf '%s' "$b" | python3 "$host" submit "$store" r4 "$@"
+printf '%s' "$b" | python3 "$host" submit "$store" r2 "$@"
+```
+
+```jsonl
+{"revision":1,"result":"booked"}
+{"revision":1,"result":"conflict"}
+{"revision":2,"result":"cancelled"}
+{"revision":3,"result":"booked"}
+{"revision":1,"result":"conflict"}
+```
+
+第二次预约离最短间隔还差一分钟。取消第一笔后，用新的请求号可以订到。重试 `r2` 仍返回第 1 版的冲突结果，当前预约簿保持在第 3 版，`b` 仍有效。要查当前状态，另用新请求号传入 `{"op":"get","id":"b"}`。
+
+- 建库时记录 CLI 摘要、模块文件名与内容摘要，配置由宿主固定。运行期间保护好源码和程序。重新构建也可能改变摘要。样例尚无升级迁移流程。提交到不存在的库会失败。建库检查程序和 JSON 语法，首次执行时由 Mica 检查配置类型和业务约束。
+- 每个库内，请求号对应完全相同的输入字节。空白变化也算不同内容。请求号使用 1 至 80 位 ASCII 字母、数字、下划线或短横线。丢失答复时保留原请求号和原始字节。每次成功求值都保存回执，包括冲突等业务拒绝。输入错误和执行失败均不提交。重试直接返回原结果。只有状态改变才增加版本号。
+- 宿主送入 `{state, config, request}`，接收 `{state, result}`。状态从空列表开始。先在写事务外求值，取得 SQLite 写锁后重新核对回执和版本。版本过期就重新求值，最多尝试三次，每次等待锁的超时为一秒。状态与回执在同一事务中提交，之后才输出。持续变更或库繁忙时调用方需要重试。
+- 只适合小型合成数据。完整输入受应用输入上限约束，返回的状态和结果合计受输出上限约束。数据库保留请求和答复原始字节，不自动清理。读取整数时使用精确解析器。事务只覆盖这个本地库。应用无权访问 HTTP、模型或其他系统，外部操作需要另行授权和去重。
+
+运行 `python3 tests/apps/e2e.py` 覆盖进程重启、确定性交错、回执重放、拒交和另一款整数累计程序。详见[验证记录](report.md)。
+
 ## 离线对照与后续
 
 `python3 tests/apps/replay.py` 重放两版 Mica、应用测试和同输入的两版 Python。`python3 tests/apps/e2e.py` 另测权限、错误和预算。`python3 tests/apps/score.py` 显示目前缺失的 Agent 指标。[计量办法](evaluation.md) 单列真实变更总成本。公开用例只做回归。
 
-下一步先让两个独立请求争用同一时段，验证宿主事务和重放，再考虑本地服务、显式授权的包接口、跨模块十次盲改以及不指定语言时的自主选择率。
+后续需要评估数据库升级、回执保留、本地服务、显式授权的包接口、跨模块十次盲改以及不指定语言时的自主选择率。

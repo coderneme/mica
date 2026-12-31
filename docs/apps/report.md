@@ -76,6 +76,19 @@ python3 tests/apps/compat.py
 
 每个公开用例启动新进程。首次采集 23 项合计 Mica 162.94 ms、Python 705.88 ms。[另一次回放](results/replay.json) 为 232.00 和 1,097.47 ms。两次结果均计入请求编码、进程启动、执行和核验，排除构建、编写、工具学习、人工修正和模型等待。两种语言的解释器与启动路径不同，样本太少，不能用来预测完整变更成本。真实 Agent 的首次正确率、修复率、读写 Token、费用、介入次数与交付总时间均[未测](results/agent.json)。
 
-## 下一项失败
+## 独立请求的失败与修复
 
-[两次独立请求](results/independent.json) 对同一房间和时段都返回 booked。当前语义每次从空状态开始。下个版本需要以同一份规则，在有宿主事务的持久状态上仅接受一次，且重复请求不产生第二次写入。本次没有引入数据库、HTTP 服务或额外授权。
+[两次独立请求](results/independent.json) 对同一房间和时段都返回 booked。普通批量程序每次从空状态开始，继续保留这个行为。现在可以选择[本地事务宿主](README.zh-CN.md#跨进程共用一个预约簿)。[新入口](../../examples/transactions/main.mica)复用同一套预约规则和状态函数。原来的两次应用变更、合并版清单和 Rust 工具链没有改动。
+
+运行 `python3 tests/apps/e2e.py` 可复核原有 7 组检查和新增 7 组事务检查。交错测试在第一次求值完成后启动另一个独立进程，等其提交后继续。使用实际 Mica 结果和两个独立数据库连接。
+
+| 场景 | 核对结果 |
+| --- | --- |
+| 同房间同一时段 | 两个初始判断都是 booked。先提交的一笔生效，另一笔重算为 conflict，状态版本为 1 |
+| 不同房间 | 后提交的一笔重算后仍为 booked，保留两笔预约，状态版本为 2 |
+| 同号请求先提交 | 相同输入返回原答复，后到连接没有写入。不同输入被拒绝，首笔不变 |
+| 取消与重试 | 取消后新请求可重订。重放旧成功或旧冲突均返回原答复，当前状态和回执原样保留 |
+| 配置与拒绝 | 保留最短间隔。无效区间只留拒绝回执。未知操作、重复字段和部署变化均未改变状态或回执 |
+| 跨应用 | 另一份 Mica 程序用同一宿主累计整数。9,007,199,254,740,993 原样保存，溢出无提交，原请求号可用于随后有效输入 |
+
+The [local host](README.md#one-booking-across-processes) keeps state and a byte-exact receipt in one SQLite transaction. The 14 end-to-end groups include seven host transaction checks. Controlled interleavings cover stale writes and retries. Load, interruption during a write, remote services and delivery to third parties remain untested.

@@ -1,0 +1,13 @@
+needs stdin;
+import rules;
+import state;
+
+record Policy { gap: int = 0 }
+record Input { state: [Op], config: Policy, request: Op }
+record Commit { state: [Op], result: text }
+
+fn main(input: Input) -> Commit {
+    if input.config.gap < 0 { fail "gap must be nonnegative"; }
+    let step: Change = apply(input.state, input.request, input.config.gap);
+    return Commit { state: step.active, result: step.event };
+}
