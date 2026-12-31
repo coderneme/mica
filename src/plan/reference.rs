@@ -560,6 +560,9 @@ impl CountIf {
 // Compile the prior report's row constraints once. Fixed value limits
 // apply to all groups. Only tests that depend on the key need replay.
 struct RowChecks {
+    // A partially filtered report may still force a required row into
+    // the ranking. Keep predicates only until that implication is checked.
+    terms: Option<Box<RowRequirement>>,
     fixed_hit: Option<bool>,
     left: IntegerBounds,
     right: IntegerBounds,
@@ -577,6 +580,16 @@ enum KeyTest {
 }
 
 const BAD_KEY: &str = "reference key contradicts a row filter or input range";
+
+// Coverage looks up operands by field. Preserve that ordering even
+// if the host forwarded a conjunction in a different order.
+fn remember<T>(terms: &mut Vec<T>, item: T, field: fn(&T) -> &str) {
+    let mut index = terms.len();
+    while index > 0 && field(&terms[index - 1]) > field(&item) {
+        index -= 1;
+    }
+    terms.insert(index, item);
+}
 
 impl RowChecks {
     fn group_bounds(
@@ -690,6 +703,7 @@ impl Report<'_> {
         ranges: Option<&RawValue>,
     ) -> Result<RowChecks> {
         let mut checks = RowChecks {
+            terms: (self.matched < self.rows && self.require_rows.is_some()).then(Box::default),
             limits: UNBOUNDED,
             left: UNBOUNDED,
             right: UNBOUNDED,
@@ -776,6 +790,14 @@ impl Report<'_> {
                         },
                     },
                 );
+                if let Some(row) = &mut checks.terms {
+                    let target = match op {
+                        ColumnOp::Equals => &mut row.equals_int,
+                        ColumnOp::Above => &mut row.above,
+                        ColumnOp::AtLeast => &mut row.at_least,
+                    };
+                    remember(target, c, |c| &c.field);
+                }
                 true
             })?;
         }
@@ -793,7 +815,12 @@ impl Report<'_> {
                         checks.fixed_hit = Some(t.value == c.value);
                     }
                 }
-                if let Some(i) = group.position(&c.field) {
+                if let Some(row) = &mut checks.terms {
+                    if let Some(i) = group.position(&c.field) {
+                        checks.tests.push(KeyTest::Text(i, c.value.clone()));
+                    }
+                    remember(&mut row.equals, c, |c| &c.field);
+                } else if let Some(i) = group.position(&c.field) {
                     checks.tests.push(KeyTest::Text(i, c.value));
                 }
                 true
@@ -809,6 +836,9 @@ impl Report<'_> {
                     return false;
                 }
                 compare(&mut checks, &c.field, c.op, &c.other);
+                if let Some(row) = &mut checks.terms {
+                    remember(&mut row.compare_int, c, |c| &c.field);
+                }
                 true
             },
         )?;
@@ -860,10 +890,13 @@ impl Report<'_> {
         Ok(checks)
     }
 
-    // Each declaration needs a possible witness. Different declarations can
-    // share a row, or be satisfied by different rows. A discarded input row
-    // can also be a witness, so only search a complete set of matches.
-    fn required(&self, group: &GroupColumns) -> Result<Vec<(usize, RowChecks)>> {
+    // A discarded row may satisfy a declaration unless the declaration
+    // itself implies every historical filter. Check each one independently.
+    fn required(
+        &self,
+        group: &GroupColumns,
+        filters: Option<&RowRequirement>,
+    ) -> Result<Vec<(usize, RowChecks)>> {
         let mut pending = Vec::new();
         if let Some(rows) = &self.require_rows {
             ensure!(
@@ -873,8 +906,12 @@ impl Report<'_> {
             for (i, raw) in rows.iter().enumerate() {
                 let Named(row) = serde_json::from_str::<Named<Predicates>>(raw.get())?;
                 ensure!(!row.is_empty(), "empty reference require_row {}", i + 1);
-                let checks = self.row_checks(group, &row, None, None)?;
-                if self.matched == self.rows {
+                let mut checks = self.row_checks(group, &row, None, None)?;
+                if self.rows == self.matched
+                    || filters
+                        .zip(checks.terms.take())
+                        .is_some_and(|(filters, terms)| filters.uncovered(&terms, None).is_none())
+                {
                     pending.push((i + 1, checks));
                 }
             }
@@ -884,7 +921,7 @@ impl Report<'_> {
 
     fn bind(
         self,
-        checks: RowChecks,
+        mut checks: RowChecks,
         cols: &Columns,
         name: &str,
         arg: &params::Argument<'_>,
@@ -905,7 +942,7 @@ impl Report<'_> {
         // A reference must keep every group, including zero-hit groups.
         let original = cols.original_metric();
         let group = original.map_or(cols.aggregate.fields().0, |m| &m.group_by);
-        let mut pending = self.required(group)?;
+        let mut pending = self.required(group, checks.terms.take().as_deref())?;
         if let Some(Named(bounds)) = self.require_groups {
             bounds.check_groups(self.groups)?;
         }

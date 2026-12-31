@@ -37,6 +37,11 @@ pub(super) fn reaches(tests: &[ColumnTest], from: &str, to: &str, strict: bool) 
     false
 }
 
+pub(super) enum Uncovered<'a> {
+    Filter(&'static str, &'a str),
+    Comparison(&'a ColumnTest),
+}
+
 impl RowRequirement {
     pub(super) fn unrestricted(&self) -> bool {
         self.equals.is_empty()
@@ -115,50 +120,52 @@ impl RowRequirement {
     // A named aggregate selects a single text key before counting matches.
     // An indicator's misses contribute to its denominator. No group
     // condition (count_if, indicator or minimum) can narrow these rows.
+    pub(super) fn uncovered(
+        &self,
+        downstream: &Self,
+        key: Option<(&str, &str)>,
+    ) -> Option<Uncovered<'_>> {
+        for c in &self.equals {
+            if value(&downstream.equals, &c.field) != Some(&c.value)
+                && key != Some((&c.field, &c.value))
+            {
+                return Some(Uncovered::Filter("equals", &c.field));
+            }
+        }
+        for (name, op, terms) in [
+            ("equals", ColumnOp::Equals, &self.equals_int),
+            ("at_least", ColumnOp::AtLeast, &self.at_least),
+            ("above", ColumnOp::Above, &self.above),
+        ] {
+            for c in terms {
+                if !downstream.implies_value(&c.field, op, c.value) {
+                    return Some(Uncovered::Filter(name, &c.field));
+                }
+            }
+        }
+        self.compare_int
+            .iter()
+            .find(|c| !downstream.implies_pair(c))
+            .map(Uncovered::Comparison)
+    }
+
     fn covers(
         &self,
         downstream: &Self,
         key: Option<(&str, &str)>,
         needed: impl std::fmt::Display,
     ) -> Result<()> {
-        for c in &self.equals {
-            ensure!(
-                value(&downstream.equals, &c.field) == Some(&c.value)
-                    || key == Some((&c.field, &c.value)),
-                "upstream jsonl.equals on .{} may discard {needed}",
-                c.field
-            );
-        }
-        for c in &self.equals_int {
-            ensure!(
-                downstream.implies_value(&c.field, ColumnOp::Equals, c.value),
-                "upstream jsonl.equals on .{} may discard {needed}",
-                c.field
-            );
-        }
-        for c in &self.at_least {
-            ensure!(
-                downstream.implies_value(&c.field, ColumnOp::AtLeast, c.value),
-                "upstream jsonl.at_least on .{} may discard {needed}",
-                c.field
-            );
-        }
-        for c in &self.above {
-            ensure!(
-                downstream.implies_value(&c.field, ColumnOp::Above, c.value),
-                "upstream jsonl.above on .{} may discard {needed}",
-                c.field
-            );
-        }
-        for c in &self.compare_int {
-            ensure!(
-                downstream.implies_pair(c),
+        match self.uncovered(downstream, key) {
+            None => Ok(()),
+            Some(Uncovered::Filter(op, field)) => {
+                bail!("upstream jsonl.{op} on .{field} may discard {needed}")
+            }
+            Some(Uncovered::Comparison(c)) => bail!(
                 "upstream comparison of .{} and .{} may discard {needed}",
                 c.field,
                 c.other
-            );
+            ),
         }
-        Ok(())
     }
 }
 

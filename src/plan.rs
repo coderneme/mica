@@ -1215,16 +1215,20 @@ impl GroupColumns {
 
     #[inline]
     pub fn position(&self, name: &str) -> Option<usize> {
-        match self {
-            Self::Single(col) => (col.field.as_ref() == name).then_some(0),
-            Self::Many(index) if index.columns.len() <= Self::INLINE => {
-                index.columns.iter().position(|c| c.field.as_ref() == name)
+        Self::lookup(self.columns(), self.by_name(), name)
+    }
+
+    #[inline]
+    pub(crate) fn lookup(columns: &[Selected], by_name: &[usize], name: &str) -> Option<usize> {
+        match columns {
+            [col] => (col.field.as_ref() == name).then_some(0),
+            _ if columns.len() <= Self::INLINE => {
+                columns.iter().position(|c| c.field.as_ref() == name)
             }
-            Self::Many(index) => index
-                .by_name
-                .binary_search_by(|&i| index.columns[i].field.as_ref().cmp(name))
+            _ => by_name
+                .binary_search_by(|&i| columns[i].field.as_ref().cmp(name))
                 .ok()
-                .map(|i| index.by_name[i]),
+                .map(|i| by_name[i]),
         }
     }
 

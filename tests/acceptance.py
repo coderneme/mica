@@ -3043,18 +3043,22 @@ return report(run, review, reply)"""
         self.assertEqual(m.tool("check", script=source, args=[arg(original)], pin=True), pin)
         self.assertEqual(m.tool("submit", **job, program_sha256=pin["program_sha256"])["summary"]["top"], [])
 
-        # Swapping the two keys preserves the inventory, order by total,
-        # counts and grand total. A required row still puts 100 in build.
-        old = baseline('jsonl.require_row(.tool == "build",.units == 100)\n' + group,
-                       b'{"tool":"build","units":100}\n{"tool":"test","units":300}')
-        first, second = old["top"]
-        swapped = dict(old, top=[dict(first, key=second["key"]), dict(second, key=first["key"])])
+        # A required payment of 100 must be visible even if the report
+        # excludes free calls. Swapping the keys preserves the grand total.
+        paid = 'jsonl.require_row(.tool == "build",.units == 100)\n'
+        payments = b'{"tool":"build","units":100}\n{"tool":"test","units":300}'
         rule = group + "\njsonl.above(.sum,per_group($prior))\nawait llm.analyze()"
-        pin = m.tool("check", script=rule, args=[arg(old)], pin=True)
-        why = "reference require_row 1"
-        self.assertIn(why, self.cli("check", "-e", rule, "--arg", arg(swapped), code=1)["error"])
-        with self.assertRaisesRegex(ValueError, why):
-            m.tool("check", script=rule, args=[arg(swapped)], pin=True)
+        for old in [baseline(paid + group, payments),
+                    baseline(paid + "jsonl.above(.units,0)\n" + group,
+                             payments + b'\n{"tool":"other","units":0}')]:
+            first, second = old["top"]
+            swapped = dict(old, top=[dict(first, key=second["key"]), dict(second, key=first["key"])])
+            pin = m.tool("check", script=rule, args=[arg(old)], pin=True)
+            why = "reference require_row 1"
+            self.assertIn(why, self.cli("check", "-e", rule, "--arg", arg(swapped), code=1)["error"])
+            with self.assertRaisesRegex(ValueError, why):
+                m.tool("check", script=rule, args=[arg(swapped)], pin=True)
+        self.assertEqual((old["matched"], old["rows"]), (2, 3))
         (self.inputs / "cost.jsonl").write_bytes(
             b'{"tool":"test","units":80}\n{"tool":"build","units":200}')
         submit = dict(id="cost", input="cost.jsonl", program_sha256=pin["program_sha256"])

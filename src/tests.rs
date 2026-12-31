@@ -4524,6 +4524,33 @@ jsonl.require_row(.ms == 1)"#;
     Template::compile("jsonl.sum_by(.k,.ms,all)\njsonl.above(.sum,per_group($old))")?
         .bind(&[&format!("old={report}")])?;
 
+    // Only the second required row must be in a visible group. Its
+    // exact build satisfies the filter even when another row is hidden.
+    check(
+        r#"jsonl.require_row(.build == 6)
+jsonl.require_row(.ext == "js",.bytes == 40,.build == 7)
+jsonl.equals(.build,7)
+jsonl.max_by(.ext,.bytes,all)"#,
+        r#"{"ext":"js","bytes":40,"build":7}
+{"ext":"txt","bytes":1,"build":6}"#,
+        "max",
+        json!(60),
+    )?;
+    // The chain forces the strict filter. The weaker direction can
+    // be satisfied at equality by the omitted record alone.
+    let filtered = r#"jsonl.require_row(.a >= .b,.b > .c,.fee == 4)
+jsonl.above(.a,.c)
+jsonl.sum_by(.k,.fee,all)"#;
+    let rows = r#"{"k":"x","a":2,"b":2,"c":1,"fee":4}
+{"k":"x","a":1,"b":1,"c":1,"fee":0}"#;
+    check(filtered, rows, "sum", json!(0))?;
+    let weaker = filtered.replace(".b > .c,.fee == 4", ".b >= .c,.fee == 0");
+    let producer = Program::compile(&format!("{weaker}\njsonl.report(\"quote_wide\")"))?;
+    let report = String::from_utf8(producer.run(rows.as_bytes())?)?;
+    // The current report has no row filter. Only the historical one applies.
+    Template::compile("jsonl.sum_by(.k,.fee,all)\njsonl.above(.sum,per_group($old))")?
+        .bind(&[&format!("old={report}")])?;
+
     // Reserve one known contribution, allowing the other to cancel it.
     let source = r#"jsonl.require_row(.fee == 1)
 jsonl.require_range(.fee,-1,1)

@@ -138,7 +138,8 @@ impl<'a, T> Checks<'a, T> {
 struct Fields<'a> {
     integers: JsonIntegers,
     required: RequiredRows<'a>,
-    group: &'a GroupColumns,
+    columns: &'a [crate::plan::Selected],
+    by_name: &'a [usize],
     value: Option<&'a str>,
     numbers: Checks<'a, IntTest>,
     targets: Checks<'a, &'a str>,
@@ -217,7 +218,8 @@ impl<'a> Fields<'a> {
         let fields = Self {
             integers: cols.filters.input_integers,
             required,
-            group,
+            columns: group.columns(),
+            by_name: group.by_name(),
             value,
             numbers,
             targets,
@@ -286,7 +288,7 @@ impl<'de> Visitor<'de> for Row<'_, '_, 'de> {
 
     fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
         let Self { fields, key } = self;
-        let columns = fields.group.columns();
+        let columns = fields.columns;
         let mut amount = None;
         let mut population = Population {
             period: Period::Current,
@@ -296,7 +298,7 @@ impl<'de> Visitor<'de> for Row<'_, '_, 'de> {
         // partial supplies the number of observations behind its sum.
         let mut contribution = 1;
         while let Some(Text(name)) = map.next_key()? {
-            let group = fields.group.position(&name);
+            let group = GroupColumns::lookup(columns, fields.by_name, &name);
             if group.is_some_and(|i| !matches!(key[i], Part::Missing)) {
                 return Err(M::Error::custom(format_args!(
                     "duplicate grouping field .{name}"
@@ -1803,7 +1805,7 @@ fn reduce<T: Default + Copy>(
     // The compiled requirements also include cross-column filters and hits.
     let has_requirements = cols.filters.has_requirements();
     let has_bounds = !cols.per_group.is_empty();
-    let width = fields.group.columns().len();
+    let width = fields.columns.len();
     let mut scratch = String::new();
     let input = visit(reader, cols.filters.input_counted, |line, n| {
         let mut de = serde_json::Deserializer::from_str(line);
