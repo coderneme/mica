@@ -31,6 +31,8 @@ struct Fault {
     details: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     input_path: Option<Vec<Value>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output_path: Option<Vec<Value>>,
 }
 
 impl Fault {
@@ -67,6 +69,9 @@ pub(crate) struct Args {
     /// The only grant available in this development build is stdin.
     #[arg(long)]
     allow: Option<String>,
+    /// Check that this output field can be read as the same field of the next input.
+    #[arg(long, value_name = "FIELD")]
+    reuse_field: Option<String>,
     /// Include the selected symbol body in context.
     #[arg(long)]
     expand: bool,
@@ -124,6 +129,11 @@ impl Args {
         }
         if self.allow.as_deref().is_some_and(|s| s != "stdin") {
             return Err(start.error("E_CAP", "only stdin may be granted"));
+        }
+        if self.reuse_field.is_some()
+            && !matches!(self.action, Mode::Check | Mode::Run | Mode::Profile)
+        {
+            return Err(start.error("E_NAME", "--reuse-field requires check, run or profile"));
         }
         let inspect = matches!(self.action, Mode::Impact | Mode::Context);
         if inspect != self.symbol.is_some() || (self.expand && !inspect) {
@@ -204,7 +214,38 @@ impl Args {
         Ok(project)
     }
 
-    fn execute(&self, project: &Project) -> Result<Value> {
+    // Identical declared types already prove the round trip with numeric JSON.
+    // Otherwise test the actual value. Even different element types can share [].
+    fn reuse_check<'p>(
+        &self,
+        project: &'p Project,
+        integers: JsonIntegers,
+    ) -> Result<Option<&'p Field>> {
+        let Some(name) = &self.reuse_field else {
+            return Ok(None);
+        };
+        let main = &project.defs["main"];
+        let field = |ty: &str| {
+            project
+                .defs
+                .get(ty)
+                .and_then(|d| d.fields.iter().find(|f| f.name == *name))
+                .ok_or_else(|| {
+                    main.pos
+                        .error("E_TYPE", "reuse requires the field on both entry records")
+                })
+        };
+        let input = field(&main.fields[0].ty)?;
+        let output = field(&main.result)?;
+        Ok((input.ty != output.ty || integers != JsonIntegers::Numbers).then_some(input))
+    }
+
+    fn execute(
+        &self,
+        project: &Project,
+        reuse: Option<&Field>,
+        integers: JsonIntegers,
+    ) -> Result<Value> {
         let pos = &project.defs["main"].pos;
         let mut vm = eval::Machine::new(project, self);
         if self.action == Mode::Test {
@@ -236,6 +277,23 @@ impl Args {
         let raw = std::str::from_utf8(&buf).map_err(|_| pos.error("E_INPUT", "invalid UTF-8"))?;
         let arg = vm.input(pos, raw, &project.defs["main"].fields[0].ty, 0)?;
         let result = vm.call(pos, "main", vec![arg])?;
+        if let Some(field) = reuse {
+            let encoded = integers
+                .encode(&result[&field.name])
+                .map_err(|e| pos.error("E_TYPE", e.to_string()))?;
+            if encoded.len() >= self.output_bytes {
+                return Err(pos.error("E_LIMIT", "output byte limit exceeded"));
+            }
+            if let Err(e) = vm.input(pos, &encoded, &field.ty, 1) {
+                if e.code != "E_INPUT" {
+                    return Err(e);
+                }
+                let mut fault =
+                    e.at.error("E_OUTPUT", format!("cannot reuse output as {}", field.ty));
+                fault.output_path = e.at_input(field.name.as_str()).input_path;
+                return Err(fault);
+            }
+        }
         if self.action == Mode::Profile {
             Ok(
                 json!({"result":result,"steps":vm.steps,"depth":vm.depth,"source_bytes":project.bytes,"input_bytes":buf.len()}),
@@ -244,7 +302,7 @@ impl Args {
             Ok(result)
         }
     }
-    fn value(&self) -> Result<Value> {
+    fn value(&self, integers: JsonIntegers) -> Result<Value> {
         let project = self.load()?;
         let checked = project.check();
         if let Some(name) = &self.symbol {
@@ -263,6 +321,7 @@ impl Args {
                 project.needs["stdin"].error("E_CAP", "stdin has not been granted by the host")
             );
         }
+        let reuse = self.reuse_check(&project, integers)?;
         if self.action == Mode::Check {
             return Ok(json!({
                 "checked": true,
@@ -272,7 +331,7 @@ impl Args {
                 "modules": project.imports.keys().collect::<Vec<_>>(),
             }));
         }
-        self.execute(&project).map_err(|mut e| {
+        self.execute(&project, reuse, integers).map_err(|mut e| {
             e.phase = "runtime";
             e
         })
@@ -280,7 +339,7 @@ impl Args {
 
     fn process(&self, integers: JsonIntegers) -> Result<Vec<u8>> {
         let p = Pos::start("main.mica");
-        let value = self.value().map_err(|mut e| {
+        let value = self.value(integers).map_err(|mut e| {
             if matches!(self.action, Mode::Impact | Mode::Context) && e.impact.is_none() {
                 e.impact = Some(json!({"incomplete":true,"check_all":true}));
             }

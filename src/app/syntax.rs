@@ -26,6 +26,7 @@ impl Pos {
             "E_CAP" => "Check the entry declaration and the host's grant. External effects are unavailable.",
             "E_LIMIT" => "Reduce the workload or ask the host to review the budget.",
             "E_INPUT" => "Supply one JSON value matching the entry record.",
+            "E_OUTPUT" => "Return a value readable by the input field under the selected encoding.",
             "E_SCAN" => "Check every JSONL row and the bound query parameters.",
             "E_REJECT" => "Correct the rejected value or handle this rejection with recover.",
             "E_TEST" => "Inspect this test and the functions it calls.",
@@ -42,6 +43,7 @@ impl Pos {
             impact: None,
             details: None,
             input_path: (code == "E_INPUT").then(Vec::new),
+            output_path: None,
         })
     }
 }

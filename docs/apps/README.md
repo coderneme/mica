@@ -206,6 +206,25 @@ Use `--quote-wide-ints` on both `submit` and `receipt`, or pass `quote_wide_ints
 
 The option changes delivery only. Omitting it returns the original numeric response. Switching formats on retry preserves the stored receipt and typed state. Both the original and the requested response must fit 65,536 bytes including the newline before a new submission can commit. If an old receipt exceeds the limit after quoting, retrieve the original with an exact parser.
 
+## Check a field before saving it
+
+An application may read orders with an ID and a quantity but return only the ID. A successful first request would then prevent the next one from opening its saved orders. Ask Mica to check a field you plan to send back.
+
+```sh
+printf '%s' '{"state":[4503599627370496],"config":{},"request":4503599627370497}' |
+  ./target/release/mica app run examples/transactions/total/main.mica --allow stdin --reuse-field state
+```
+
+This returns `{"result":9007199254740993,"state":[9007199254740993]}` with numeric JSON. Add `--quote-wide-ints` to this command and it fails with `E_OUTPUT` at `["state",0]`. The encoded string would fail the next integer read. The [transaction host](../../examples/transactions/host.py) checks numeric state first and can [quote the separate receipt](#deliver-exact-totals) for the client.
+
+- Supply one top-level field to `--reuse-field`. With `app check`, both entry records must declare it. No values are tested. With `app run` and `app profile`, Mica also checks whether the returned field fits the corresponding input type under the selected encoding. Use the same option at execution.
+- Equal types with numeric JSON need no second decode. Otherwise the input reader checks that field, including nested records, defaults and list items. The application runs once. The check leaves the output unchanged and counts toward the work limit.
+- A mismatch returns no result. Read `output_path` on the runtime `E_OUTPUT` diagnostic. For example, `["state",0,"units"]` points to a missing quantity in the first saved order. Fix the returned record. Errors in the original request still use `E_INPUT` and `input_path`.
+
+The local host selects `state` at initialization and on each evaluation, including upgrade review. It forwards `output_path` on `E_TRANSACTION` and stores neither a state change nor a receipt on failure. Use the host with its matching build. For an older database follow the reviewed deployment change process. Existing receipts remain readable without running the application.
+
+This checks one field against the current program. Budget the entire next request, review application rules and verify migrations separately. It cannot repair a previously stored bad value.
+
 ## Review the initial configuration
 
 A deployment digest alone cannot tell whether a five-minute interval is valid. If the entry supports upgrade reviews, pass its review request to `init --check`. In a trusted checkout the [checked booking entry](../../examples/transactions/checked/main.mica) can validate the proposed policy before the store exists.

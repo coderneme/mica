@@ -22,18 +22,23 @@ class ApplicationError(ValueError):
     def __init__(self, message):
         super().__init__(message)
         self.input_path = None
+        self.output_path = None
         try:
             issue = json.loads(message)
         except (ValueError, RecursionError):
             return
-        if (isinstance(issue, dict) and issue.get("code") == "E_INPUT"
-                and issue.get("phase") == "runtime"):
-            path = issue.get("input_path")
-            if isinstance(path, list) and all(
-                (isinstance(p, str) and FIELD.fullmatch(p)) or (type(p) is int and p >= 0)
-                for p in path
-            ):
-                self.input_path = path
+        if not isinstance(issue, dict) or issue.get("phase") != "runtime":
+            return
+        code = issue.get("code")
+        if code not in ("E_INPUT", "E_OUTPUT"):
+            return
+        key = "input_path" if code == "E_INPUT" else "output_path"
+        path = issue.get(key)
+        if isinstance(path, list) and all(
+            (isinstance(p, str) and FIELD.fullmatch(p)) or (type(p) is int and p >= 0)
+            for p in path
+        ):
+            setattr(self, key, path)
 
 
 class ReviewError(ValueError):
@@ -41,6 +46,7 @@ class ReviewError(ValueError):
     def __init__(self, error, revision, state):
         super().__init__(str(error))
         self.input_path = error.input_path if isinstance(error, ApplicationError) else None
+        self.output_path = error.output_path if isinstance(error, ApplicationError) else None
         self.review = {"revision": revision, "state": sha256(state).hexdigest()}
 
 
@@ -94,10 +100,11 @@ def application(paths, *, context=False):
         yield entry, identity
 
 
-def invoke(entry, mode, data=b""):
+def invoke(entry, mode, data=b"", reuse_field=None):
     import subprocess
 
-    proc = subprocess.run([CLI, "app", mode, entry, "--allow", "stdin"],
+    options = [] if reuse_field is None else ["--reuse-field", reuse_field]
+    proc = subprocess.run([CLI, "app", mode, entry, "--allow", "stdin", *options],
                           input=data, capture_output=True)
     if proc.returncode:
         raise ApplicationError(proc.stderr.decode().strip())
@@ -133,7 +140,7 @@ def initialize(path, app, config, *, check=None):
     config = json_input(config, "configuration", 65536)
     if check is not None:
         check = json_input(check, "check", INPUT_LIMIT)
-    invoke(entry, "check")
+    invoke(entry, "check", b"", "state")
     if check is not None:
         # Use the upgrade review protocol before issuing a contract or reserving a file.
         contract = "" if uses_context(identity) else None
@@ -235,7 +242,7 @@ def evaluate(entry, state, config, raw, contract=None, reviewing=False):
     data = b'{"state":' + state + b',"config":' + config + b',"request":' + raw + extra + b'}'
     if len(data) > INPUT_LIMIT:
         raise ValueError("combined input exceeds app budget")
-    value = invoke(entry, "run", data)
+    value = invoke(entry, "run", data, "state")
     fields = {"state", "result"} if contract is None else {"state", "result", "review"}
     if not isinstance(value, dict) or set(value) != fields or not isinstance(value["state"], list):
         raise ValueError("expected a state list and a result")
@@ -589,8 +596,11 @@ if __name__ == "__main__":
         main()
     except (OSError, ValueError, sqlite3.Error, RecursionError) as error:
         problem = {"code": "E_TRANSACTION", "message": str(error)}
-        if isinstance(error, (ApplicationError, ReviewError)) and error.input_path is not None:
-            problem["input_path"] = error.input_path
+        if isinstance(error, (ApplicationError, ReviewError)):
+            if error.input_path is not None:
+                problem["input_path"] = error.input_path
+            if error.output_path is not None:
+                problem["output_path"] = error.output_path
         if isinstance(error, ReviewError):
             problem["review"] = error.review
         print(json.dumps(problem), file=sys.stderr)

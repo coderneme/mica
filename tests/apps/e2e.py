@@ -346,6 +346,29 @@ fn main(x: Request) -> int { return x.order.amount + identity(x.order).amount; }
         self.refused("E_INPUT", "runtime", "run", data=b'{"jsonl":"","minimum":0,"minimum":1}')
         self.refused("E_REJECT", "runtime", "run", data=b'{"jsonl":"","minimum":-1}')
 
+    def test_reuse_field_checks_the_encoded_answer(self):
+        self.entry.write_text("""needs stdin;
+record Page { cursor: int }
+fn main(p: Page) -> Page { return p; }
+""")
+        opts = ("--reuse-field", "cursor")
+        self.ok("check", *opts)
+        self.refused("E_TYPE", "static", "check", "--reuse-field", "missing")
+        self.refused("E_CAP", "static", "run", *opts, grant=False)
+        self.refused("E_NAME", "static", "test", *opts)
+        raw = b'{"cursor":9007199254740993}'
+        self.assertEqual(self.ok("run", *opts, data=raw), {"cursor": 2**53 + 1})
+        self.assertEqual(self.ok("run", "--quote-wide-ints", data=raw), {"cursor": "9007199254740993"})
+        self.assertEqual(self.ok("run", *opts, "--quote-wide-ints", data=b'{"cursor":0}'), {"cursor": 0})
+        for mode in ("run", "profile"):
+            issue = self.refused("E_OUTPUT", "runtime", mode, *opts, "--quote-wide-ints", data=raw)
+            self.assertEqual(issue["output_path"], ["cursor"])
+            self.assertNotIn("input_path", issue)
+            self.assertNotIn("9007199254740993", issue["message"])
+        issue = self.refused("E_INPUT", "runtime", "run", *opts, data=b'{"cursor":"wrong"}')
+        self.assertEqual(issue["input_path"], ["cursor"])
+        self.assertNotIn("output_path", issue)
+
     def test_deterministic_request_and_state(self):
         self.entry = APPS / "booking/main.mica"
         raw = b'{"ops":[{"id":"x","op":"book","room":"A","start":1,"end":2},{"id":"x","op":"get"}]}'
@@ -757,6 +780,52 @@ class Transactions(StoreCase):
         self.request("p2", -1, amount - 1, 2)
         self.assertEqual(self.call("submit", "p1", data=host.encode(amount)), initial)
         self.assertEqual(self.saved()[:2], (2, [amount - 1]))
+
+    def test_unreadable_state_cannot_spend_a_request_id(self):
+        entry = self.folder / "main.mica"
+        entry.write_text("""needs stdin;
+record Order { id: int, units: int }
+record Saved { id: int }
+record Input { state: [Order], config: int, request: Order }
+record Commit { state: [Saved], result: text }
+fn main(input: Input) -> Commit {
+    if input.request.units == 0 { return Commit { state: [], result: "empty" }; }
+    let line: Saved = Saved { id: input.request.id };
+    return Commit { state: [line], result: "accepted" };
+}
+""")
+        self.sources = [entry]
+        self.call("init", "--config", "0")
+        before = self.store.read_bytes()
+        issue = self.call("submit", "first", data=b'{"id":1,"units":3}', full_error=True)
+        self.assertEqual(json.loads(issue["message"])["code"], "E_OUTPUT")
+        self.assertEqual(issue["output_path"], ["state", 0, "units"])
+        self.assertNotIn("input_path", issue)
+        self.assertEqual(self.store.read_bytes(), before)
+        self.assertEqual(self.saved(), (0, [], []))
+        data = {"id": 1, "units": 0}
+        response = self.request("first", data, "empty", 0)
+        self.assertEqual(self.call("receipt", "first", data=host.encode(data)), response)
+
+    def test_state_can_use_a_different_record_with_defaults(self):
+        entry = self.folder / "main.mica"
+        entry.write_text("""needs stdin;
+record Order { id: int, units: int = 1 }
+record Saved { id: int }
+record Input { state: [Order], config: int, request: int }
+record Commit { state: [Saved], result: int }
+fn main(input: Input) -> Commit {
+    let units: int = 0;
+    for item in input.state { units = units + item.units; }
+    return Commit { state: [Saved { id: input.request }], result: units };
+}
+""")
+        self.sources = [entry]
+        self.call("init", "--config", "0")
+        self.request("one", 11, 0, 1)
+        self.assertEqual(self.saved()[1], [{"id": 11}])
+        self.request("two", 12, 1, 2)
+        self.assertEqual(self.saved()[1], [{"id": 12}])
 
     def test_quoted_total_and_original_receipt_survive_restart(self):
         self.sources = [ROOT / "examples/transactions/total/main.mica"]
