@@ -16,6 +16,16 @@ The application work started at `f57a14c` and was integrated with `34c08ad`. Its
 
 The integrated CLI replayed both policies on one build. Each implementation passed 14 baseline and 23 final cases. Replay checks the source manifest, application files, test names, case IDs, failure codes and binary stability within the run. Different machines can produce different binary digests. Historical timings below describe the development branch.
 
+## 同一路径换库 / A different store at the same path
+
+两个普通库的预约、版本和回执数量相同，请求号不同。先关闭并保留原件，在原路径新建另一库。旧核准误把最短间隔改成 15 分钟，拒绝相邻预约。反向回退又误放行。现在两次均在写入前停止，原库和异路径四次对照仍正确。用旧宿主建的六个库重新预览后可切换，历史回执可读。另有六次迁移和六次反向回退均读回预期状态，八次误用其他库核准均被拒绝。
+
+With matching bookings, revisions and receipt counts, an approval once crossed between independent stores at the same path. This wrongly refused an adjacent booking on upgrade and accepted one on rollback. Both attempts now stop before writing. Four controls also passed. Six legacy stores changed after fresh reviews and retained receipts. Six migrations and six reversals reproduced the expected state. All eight attempts to use another store's approval failed.
+
+同一 Python 进程中交替测量新建、首订、重开、升级、回退和重放，每种模式八对。普通库多占 4 KiB，配对耗时中位增加约 0.18 毫秒。上下文库大小不变，耗时中位差约 −0.01 毫秒。恢复同份备份到原路径仍可能带回同一标识。
+
+We alternated hosts for creation, first booking, reopening, upgrade, rollback and replay in one Python process. Across eight pairs per mode, plain stores used 4 KiB more with a median paired increase of about 0.18 ms. Context stores had the same size and a median paired change of about −0.01 ms. Restoring a backup at its old path can still restore the same identity.
+
 ## 建库前核对事务模式 / Check the transaction mode before creation
 
 把预约、带序号预约和额度入口各按两种模式建库，分别提供或省略核验请求。原先六次模式错误中，三次在核验时停止，三次在建库后首次提交时才失败。现在六次都在创建文件前停止。六次正确选择均能提交、重新打开并取回原回执。另用 32 组声明对照旧版实际执行，10 组可用，22 组不匹配。旧库切换时，原预览失效，重新核准、回退后原回执仍一致。

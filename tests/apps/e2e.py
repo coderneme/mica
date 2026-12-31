@@ -2241,7 +2241,8 @@ fn main(x: Input) -> Commit {
         self.assertEqual(self.store.read_bytes(), before)
 
     def test_approval_binds_store_and_actual_rule_module(self):
-        self.request("booking", dict(self.first, start=750, end=780), "booked", 1)
+        booking = dict(self.first, start=750, end=780)
+        self.request("booking", booking, "booked", 1)
         self.sources = self.target
         approval = self.preview(*self.proposal)
         original = self.store
@@ -2258,6 +2259,51 @@ fn main(x: Input) -> Commit {
         rules.write_text(code.replace("entry.end > 1440", "entry.end > 720"))
         self.assertIn("invalid", self.call(*self.proposal, error=True))
         self.assertEqual(self.store.read_bytes(), raw)
+
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy):
+                self.store = self.folder / ("legacy.sqlite" if legacy else "plain.sqlite")
+                self.check_recreated_store(booking, legacy)
+
+    def check_recreated_store(self, booking, legacy):
+        def create(key):
+            self.sources = self.old
+            if legacy:
+                # Original two-table layout, before plain stores had an instance ID.
+                self.store.touch(exist_ok=False)
+                with host.application(self.old) as (_, identity), closing(host.connect(self.store)) as db:
+                    db.execute("CREATE TABLE snapshot (id INTEGER PRIMARY KEY, deployment BLOB, "
+                               "config BLOB, revision INTEGER, state BLOB)")
+                    db.execute("CREATE TABLE receipts (id TEXT PRIMARY KEY, request BLOB, response BLOB)")
+                    db.execute("INSERT INTO snapshot VALUES(1,?,?,0,?)", (identity, b"{}", b"[]"))
+            else:
+                self.call("init")
+            first = self.request(key, booking, "booked", 1)
+            self.sources = self.target
+            return first
+
+        # Same path, state, revision and receipt count, but a different history.
+        create("first")
+        approval = self.preview(*self.proposal)
+        self.activate(approval)
+        self.sources = self.old
+        undo = self.preview("rollback")
+        self.store.rename(self.store.with_suffix(".retired"))
+        first = create("different")
+        before = self.store.read_bytes()
+        self.assertIn("approval", self.call(*self.proposal, "--approve", approval, error=True))
+        self.assertEqual(self.store.read_bytes(), before)
+        self.activate(self.preview(*self.proposal))
+        with closing(host.connect(self.store, readonly=True)) as db:
+            identity = host.store_id(db, required=True)
+        self.sources = self.old
+        before = self.store.read_bytes()
+        self.assertIn("approval", self.call("rollback", "--approve", undo, error=True))
+        self.assertEqual(self.store.read_bytes(), before)
+        self.call("rollback", "--approve", self.preview("rollback"))
+        self.assertEqual(self.request("different", booking, "booked", 1), first)
+        with closing(host.connect(self.store, readonly=True)) as db:
+            self.assertEqual(host.store_id(db, required=True), identity)
 
     def test_policy_guard_outlives_other_rooms_but_follows_the_original_receipt(self):
         self.request("first", self.first, "booked", 1)

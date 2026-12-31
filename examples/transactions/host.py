@@ -194,8 +194,7 @@ def initialize(path, app, config, *, check=None):
         db.execute("CREATE TABLE receipts (id TEXT PRIMARY KEY NOT NULL, "
                    "request BLOB NOT NULL, response BLOB NOT NULL)")
         db.execute("INSERT INTO snapshot VALUES(1,?,?,0,?)", (identity, config, b"[]"))
-        if context:
-            identify_store(db)
+        identify_store(db)
 
 
 def _delivery(response, quote_wide_ints):
@@ -273,8 +272,8 @@ def uses_context(identity):
 
 
 def identify_store(db):
-    # Allocate once, in the transaction that first enables context. A rollback
-    # keeps this identity. Copies of the same file still share its history.
+    # Allocate once at creation or on the first approved transition of a
+    # legacy store. Rollback and copies of the file keep the same identity.
     db.execute("CREATE TABLE IF NOT EXISTS mica_store (id INTEGER PRIMARY KEY CHECK(id=1), "
                "instance BLOB NOT NULL)")
     db.execute("INSERT OR IGNORE INTO mica_store VALUES(1,randomblob(16))")
@@ -287,7 +286,11 @@ def store_id(db, *, required=False):
     encoded = os.fsencode(path)
     if not required and not db.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='mica_store'").fetchone():
-        return digest(encoded)
+        # A preview must stay read-only even on a store without an ID.
+        # Bind its first transition to this local file, never just the path.
+        info = os.stat(path)
+        stamp = encode([info.st_dev, info.st_ino, info.st_ctime_ns])
+        return digest(encoded + b"\0legacy\0" + stamp)
     row = db.execute("SELECT instance FROM mica_store WHERE id=1").fetchone()
     if not row or not isinstance(row[0], bytes) or len(row[0]) != 16:
         raise ValueError("missing store identity")
@@ -562,11 +565,10 @@ def change(db, app, approval, *, check=None, config=None, state_change=None, set
         raise ValueError("approval does not match this transition")
     with db:
         db.execute("BEGIN IMMEDIATE")
-        if snapshot(db) != before:
+        if snapshot(db) != before or store_id(db) != report["store"]:
             raise ValueError("store changed during review, obtain a new approval")
+        identify_store(db)
         if action == "upgrade":
-            if uses_context(target):
-                identify_store(db)
             db.execute("CREATE TABLE IF NOT EXISTS mica_previous "
                        "(id INTEGER PRIMARY KEY CHECK(id=1), deployment BLOB, config BLOB, "
                        "revision INTEGER, state BLOB, last_receipt INTEGER)")
