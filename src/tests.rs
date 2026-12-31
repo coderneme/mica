@@ -5024,6 +5024,62 @@ jsonl.sum_by(.k,.fee,all)"#;
         .expect("no zero row");
     assert!(format!("{error:#}").contains("count_if needs at least 4 matched rows"));
 
+    // Both groups could consume more rows, but neither can take
+    // exactly one extra nonzero contribution without changing its sum.
+    summary["top"][1]["sum"] = json!(1);
+    summary["rows"] = json!(4);
+    summary["matched"] = json!(4);
+    for min in [-1, -2] {
+        summary["require_ranges"][0]["min"] = json!(min);
+        let error = rule
+            .bind(&[&format!("old={summary}")])
+            .err()
+            .expect("one spare row");
+        assert!(format!("{error:#}").contains("cannot fit 4 matched rows"));
+    }
+    // With -2 available, three extra misses can cancel (-2, 1, 1).
+    // With only -1 and 1, extra misses still have to come in pairs.
+    summary["rows"] = json!(6);
+    summary["matched"] = json!(6);
+    rule.bind(&[&format!("old={summary}")])?;
+    summary["require_ranges"][0]["min"] = json!(-1);
+    assert!(rule.bind(&[&format!("old={summary}")]).is_err());
+
+    // One flexible group can absorb a spare row. Its zero is a miss.
+    let mixed = "jsonl.group_by([.k,.t:int],.n,.sum,all,count_if(.t == .n))";
+    let prior = history(
+        "jsonl.require_range(.n,-1,1)",
+        mixed,
+        br#"{"k":"a","n":-1,"t":0}
+{"k":"a","n":1,"t":0}
+{"k":"b","n":0,"t":1}
+{"k":"b","n":0,"t":1}"#,
+    )?;
+    Template::compile(&format!("{mixed}\njsonl.above(.count,per_group($old))"))?
+        .bind(&[&format!("old={prior}")])?;
+
+    // With no ones, zero or at least two is possible. Padding a
+    // group with zero-valued rows can never rescue a total of one.
+    let ones = "jsonl.group_by(.k,.n,.sum,all,count_if(.n == 1))";
+    let rule = Template::compile(&format!("{ones}\njsonl.above(.count,same_metric($old))"))?;
+    for max in [2, 3] {
+        let mut prior = history(
+            &format!("jsonl.require_range(.n,0,{max})"),
+            ones,
+            br#"{"k":"a","n":1}
+{"k":"a","n":0}
+{"k":"b","n":0}
+{"k":"b","n":0}"#,
+        )?;
+        rule.bind(&[&format!("old={prior}")])?;
+        prior["top"][0]["count"] = json!(0);
+        let err = rule
+            .bind(&[&format!("old={prior}")])
+            .err()
+            .expect("missing one");
+        assert!(format!("{err:#}").contains("inconsistent with the group sum"));
+    }
+
     // One operand outside the key allows a partial hit. A different
     // current summand must not constrain the prior report.
     let rows = b"{\"ms\":7,\"limit\":5,\"fee\":3}\n{\"ms\":7,\"limit\":9,\"fee\":4}";

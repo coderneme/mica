@@ -423,6 +423,23 @@ impl HitAmounts {
     }
 }
 
+// A fixed equality leaves a single excluded amount. The outer
+// bounds already constrain the total for this many misses.
+#[inline(never)]
+fn misses_fit(low: i128, high: i128, skip: i128, residual: i128, misses: i128) -> bool {
+    if high - low == 2 {
+        return (residual - misses * low) % 2 == 0;
+    }
+    if misses == 1 {
+        return residual != skip;
+    }
+    // Start with endpoints and at most one intermediate amount.
+    // If it is excluded, shift a unit to or from another endpoint.
+    // Only a total one unit from an edge can prevent both shifts.
+    !(skip == low + 1 && residual == misses * low + 1
+        || skip == high - 1 && residual == misses * high - 1)
+}
+
 // The number of rows is missing from sum_by and from conditional counts.
 // Reserve the known hits before bounding the number of remaining rows.
 fn rows_for_sum(
@@ -431,7 +448,7 @@ fn rows_for_sum(
     bounds: IntegerBounds,
     hit: Option<HitAmounts>,
     group_size: Option<u32>,
-) -> Result<(i128, i128)> {
+) -> Result<(i128, i128, i128)> {
     let mut low = i128::from(bounds.min);
     let mut high = i128::from(bounds.max);
     let mut excluded = None;
@@ -475,6 +492,8 @@ fn rows_for_sum(
             std::cmp::Ordering::Equal => ensure!(limit >= 0, error),
         }
     }
+    // A lower bound on the smallest odd increase from the minimum.
+    let mut odd_step = 1;
     if let Some(skip) = excluded {
         // A known population must work exactly. Otherwise tighten the
         // row bounds shared by all groups, without enumerating rows.
@@ -484,19 +503,26 @@ fn rows_for_sum(
             most = most.min(misses);
         }
         ensure!(least <= most, error);
-        let fits = |misses: i128| {
-            // Place as many misses above the excluded value as the
-            // total permits. Can even that split reach the total?
-            let above = (residual_max - misses * low)
-                .div_euclid(skip + 1 - low)
-                .min(misses);
-            above >= 0 && residual_min <= above * high + (misses - above) * (skip - 1)
-        };
+        let fits = |n| misses_fit(low, high, skip, residual_max, n);
+        // With only two even endpoints, every residual must be even.
+        if high - low == 2 && low & 1 == 0 {
+            ensure!(residual_max & 1 == 0, error);
+        }
         least += i128::from(!fits(least));
-        most -= i128::from(!fits(most));
+        if !fits(most) {
+            // If zero is a miss, any shorter solution could be padded.
+            ensure!(low > 0 || high < 0 || skip == 0, error);
+            most -= 1;
+        }
+        if least < most && !fits(least + 1) {
+            // Two remaining values differ by two. If an extra row
+            // fails, every odd increase fails. With a wider range,
+            // only rule out an increase of one.
+            odd_step = if high - low == 2 { i128::MAX } else { 3 };
+        }
     }
     ensure!(least <= most, error);
-    Ok((hits + least, hits + most))
+    Ok((hits + least, hits + most, odd_step))
 }
 
 const UNBOUNDED: IntegerBounds = IntegerBounds {
@@ -1318,6 +1344,7 @@ impl Report<'_> {
             None
         };
         let (mut minimum_rows, mut maximum_rows) = (0i128, 0i128);
+        let mut min_odd_step = i128::MAX;
         let mut values = BTreeMap::new();
         for Named(Item {
             key,
@@ -1371,7 +1398,7 @@ impl Report<'_> {
             }
             // If every row hits, the conditional count is the exact group size.
             let population = count.filter(|_| !conditional || hit == Some(true));
-            let (least, most) = if let Some(n) = population {
+            let (least, most, odd_step) = if let Some(n) = population {
                 ensure!(n > 0, "an ordinary group count must be positive");
                 if indicator {
                     ensure!(
@@ -1389,7 +1416,7 @@ impl Report<'_> {
                     let max = i128::from(n) * i128::from(bounds.max);
                     ensure!((min..=max).contains(&i128::from(s)), BAD_SUM);
                 }
-                (i128::from(n), i128::from(n))
+                (i128::from(n), i128::from(n), 1)
             } else if let Some(s) = sum {
                 let n = count.unwrap_or(0);
                 let hit_range = match (&self.count_if, self.value.as_deref()) {
@@ -1399,12 +1426,15 @@ impl Report<'_> {
                 if restricted || hit_range.is_some() {
                     rows_for_sum(n, s, bounds, hit_range, group_size)?
                 } else {
-                    (i128::from(n.max(1)), i128::from(MAX_ROWS))
+                    (i128::from(n.max(1)), i128::from(MAX_ROWS), 1)
                 }
             } else {
                 // Even a maximum without a count needs a witness.
-                (1, i128::from(MAX_ROWS))
+                (1, i128::from(MAX_ROWS), 1)
             };
+            if least < most {
+                min_odd_step = min_odd_step.min(odd_step);
+            }
             minimum_rows += least;
             maximum_rows += most;
             if !pending.is_empty() {
@@ -1508,6 +1538,12 @@ impl Report<'_> {
             ensure!(
                 matched <= maximum_rows,
                 "reference count_if permits at most {maximum_rows} matched rows, found {matched}"
+            );
+            // An odd surplus requires at least one group to absorb an odd increase.
+            let spare = matched - minimum_rows;
+            ensure!(
+                spare % 2 == 0 || spare >= min_odd_step,
+                "reference count_if group sums and counts cannot fit {matched} matched rows"
             );
         } else if has_count {
             ensure!(

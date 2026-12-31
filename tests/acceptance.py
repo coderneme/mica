@@ -3230,6 +3230,20 @@ return report(run, review, reply)"""
         self.assertEqual([r["key"] for r in job["summary"]["top"]], ["app"])
         self.assertTrue(m.tool("resolve", id="over", request=job["request"], answer="review app")["committed"])
 
+        # Four adjustments in {-1,0,1} cannot add to one without a zero.
+        units = "jsonl.group_by(.team,.adjust,.sum,all,count_if(.adjust == 0))"
+        adjustments = baseline("jsonl.require_range(.adjust,-1,1)\n" + units,
+                         b'{"team":"a","adjust":-1}\n{"team":"a","adjust":1}\n'
+                         b'{"team":"b","adjust":1}\n{"team":"b","adjust":0}')
+        rule = units + "\njsonl.above(.count,same_metric($prior))"
+        bad = dict(adjustments, top=[dict(adjustments["top"][0], count=0), adjustments["top"][1]])
+        why = "reference count_if group sums and counts cannot fit 4 matched rows"
+        self.assertIn(why, self.cli("check", "-e", rule, "--pin", "--arg", arg(bad), code=1)["error"])
+        with self.assertRaisesRegex(ValueError, why):
+            m.tool("check", script=rule, args=[arg(bad)], pin=True)
+        self.assertEqual(self.cli("check", "-e", rule, "--pin", "--arg", arg(adjustments)),
+                         m.tool("check", script=rule, args=[arg(adjustments)], pin=True))
+
         # A host attached counts in key order to groups still ranked by sum.
         # The roster, hit total and all sums survive, but lint has net 9 with no charges.
         charges = "jsonl.group_by(.tool,.units,.sum,all,count_if(.units > 0))"
