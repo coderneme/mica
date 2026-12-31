@@ -1012,47 +1012,82 @@ fn execute(cli: Cli, integers: JsonIntegers) -> Result<Option<Value>> {
 }
 
 impl Run {
-    // A file or inline program can be approved once for all inputs.
-    // For --scripts each item carries its own program approval. Let clap
-    // handle conflicts, duplicates and anything outside these common forms.
-    fn plain(
-        script: Script,
-        values: Values,
-        mode: Option<&OsString>,
-        flags: &[OsString],
-    ) -> Option<Self> {
-        let mut run = Self {
-            script,
-            values,
-            ..Default::default()
-        };
-        let mut flags = mode.into_iter().chain(flags);
-        while let Some(flag) = flags.next() {
+    // Walk the arguments in order. A fixed script may carry its own
+    // approval. With --scripts the approvals belong to the individual
+    // entries. Leave ambiguous invocations and diagnostics to clap.
+    fn plain(args: &[OsString], quote: &mut bool) -> Option<Self> {
+        let mut run = Self::default();
+        let mut source = false;
+        let mut args = args.iter();
+        while let Some(flag) = args.next() {
+            if !source && plain_value(flag) {
+                run.script.script = Some(flag.into());
+                source = true;
+                continue;
+            }
+            let mut value = || args.next().filter(|s| plain_value(s));
             let slot = match flag.to_str()? {
-                "--inputs" if !run.script.scripts => &mut run.inputs,
-                "--session" => &mut run.session,
-                "--program-sha256" if !run.script.scripts && run.program_sha256.is_none() => {
-                    let pin = flags.next()?.to_str()?;
+                "--quote-wide-ints" => &mut *quote,
+                "--scripts" if !source => {
+                    run.script.scripts = true;
+                    source = true;
+                    continue;
+                }
+                "-e" | "--code" if !source => {
+                    run.script.code = Some(value()?.to_str()?.to_owned());
+                    source = true;
+                    continue;
+                }
+                "--arg" => {
+                    run.values.pairs.push(value()?.to_str()?.to_owned());
+                    continue;
+                }
+                "--parts" if run.parts.is_none() => {
+                    run.parts = Some(value()?.into());
+                    continue;
+                }
+                "--manifest" if run.manifest.is_none() => {
+                    run.manifest = Some(value()?.into());
+                    continue;
+                }
+                "--program-sha256" if run.program_sha256.is_none() => {
+                    let pin = value()?.to_str()?;
                     plan::Local::validate_program_id(pin).ok()?;
                     run.program_sha256 = Some(pin.to_owned());
                     continue;
                 }
                 "--input-sha256" if run.input_sha256.is_none() => {
-                    run.input_sha256 = Some(flags.next()?.to_str()?.parse().ok()?);
+                    run.input_sha256 = Some(value()?.to_str()?.parse().ok()?);
                     continue;
                 }
+                "--top-only" => &mut run.top_only,
+                "--inputs" => &mut run.inputs,
+                "--session" => &mut run.session,
                 "--receipts" => &mut run.receipts,
-                "--allow-select" if run.session => &mut run.allow_select,
-                "--summary-text" if run.session => &mut run.summary_text,
-                "--rankings" if run.session => &mut run.rankings,
+                "--allow-select" => &mut run.allow_select,
+                "--summary-text" => &mut run.summary_text,
+                "--rankings" => &mut run.rankings,
                 _ => return None,
             };
             if std::mem::replace(slot, true) {
                 return None;
             }
         }
-        if (run.session && (run.inputs || run.input_sha256.is_some()))
-            || (run.receipts && !run.session && run.input_sha256.is_none())
+        let scripts = run.script.scripts;
+        let manifest = run.manifest.is_some();
+        let parts = run.parts.is_some();
+        let digest = run.input_sha256.is_some();
+        // Independent arrays, a manifest and a list of parts are
+        // alternative sources. Only a single report can use --top-only.
+        let many = scripts || run.inputs || manifest;
+        if !source
+            || (scripts
+                && (!run.values.pairs.is_empty() || run.program_sha256.is_some() || run.inputs))
+            || (manifest && (scripts || run.inputs || digest))
+            || (many && (parts || run.top_only))
+            || (run.session && (manifest || parts || run.inputs || run.top_only || digest))
+            || (!run.session && (run.summary_text || run.allow_select || run.rankings))
+            || (run.receipts && !run.session && !digest)
             || (run.rankings && (run.allow_select || run.summary_text))
         {
             return None;
@@ -1147,7 +1182,7 @@ impl Cli {
             }
             tail => (OsStr::new(DEFAULT_HOME), tail),
         };
-        let (name, args, quote_wide_ints) = match tail {
+        let (name, args, mut quote_wide_ints) = match tail {
             [flag, name, args @ ..] | [name, flag, args @ ..] | [name, args @ .., flag]
                 if flag == "--quote-wide-ints" =>
             {
@@ -1156,84 +1191,36 @@ impl Cli {
             [name, args @ ..] => (name, args, false),
             [] => return None,
         };
-        let cli = |command| Self {
+        let command = match name.to_str()? {
+            "serve" if args.is_empty() => Command::Serve,
+            "show" if args.len() == 1 && plain_value(&args[0]) => Command::Stored(Stored::Show {
+                id: args[0].to_str()?.to_owned(),
+                request: None,
+            }),
+            "check" => {
+                let mut check = Check::default();
+                match args {
+                    [flag] if flag == "--scripts" => check.script.scripts = true,
+                    [left, right]
+                        if (left == "--scripts" && right == "--pin")
+                            || (left == "--pin" && right == "--scripts") =>
+                    {
+                        check.script.scripts = true;
+                        check.pin = true;
+                    }
+                    _ => check.single(args)?,
+                }
+                Command::Check(check)
+            }
+            "run" => Command::Run(Run::plain(args, &mut quote_wide_ints)?),
+            _ => return None,
+        };
+        Some(Self {
             home: home.into(),
             slot_wait_ms: DEFAULT_WAIT_MS,
             quote_wide_ints,
             command,
-        };
-        let flag = match name.to_str()? {
-            "serve" if args.is_empty() => return Some(cli(Command::Serve)),
-            "show" if args.len() == 1 && plain_value(&args[0]) => {
-                return Some(cli(Command::Stored(Stored::Show {
-                    id: args[0].to_str()?.to_owned(),
-                    request: None,
-                })));
-            }
-            "check" => "--pin",
-            "run" => "--top-only",
-            _ => return None,
-        };
-        let (project, args) = match args {
-            [key, rest @ ..] if key == flag => (true, rest),
-            [rest @ .., key] if key == flag => (true, rest),
-            _ => (false, args),
-        };
-        if name == "check" {
-            let mut check = Check {
-                pin: project,
-                ..Check::default()
-            };
-            if matches!(args, [flag] if flag == "--scripts") {
-                check.script.scripts = true;
-            } else {
-                check.single(args)?;
-            }
-            return Some(cli(Command::Check(check)));
-        }
-        let (mode, args) = match args {
-            [mode, rest @ ..] if mode == "--inputs" || mode == "--session" => (Some(mode), rest),
-            _ => (None, args),
-        };
-        let mut script = Script::default();
-        let rest = match args {
-            [key, rest @ ..] if key == "--scripts" => {
-                script.scripts = true;
-                rest
-            }
-            [path, rest @ ..] if plain_value(path) => {
-                script.script = Some(path.into());
-                rest
-            }
-            [key, code, rest @ ..] if (key == "-e" || key == "--code") && plain_value(code) => {
-                script.code = Some(code.to_str()?.to_owned());
-                rest
-            }
-            _ => return None,
-        };
-        let mut values = Values::default();
-        let mut rest = rest;
-        while let [key, arg, tail @ ..] = rest {
-            if script.scripts || key != "--arg" || !plain_value(arg) {
-                break;
-            }
-            values.pairs.push(arg.to_str()?.to_owned());
-            rest = tail;
-        }
-        let command = if project {
-            if !rest.is_empty() || mode.is_some() || script.scripts {
-                return None;
-            }
-            Command::Run(Run {
-                script,
-                values,
-                top_only: true,
-                ..Default::default()
-            })
-        } else {
-            Command::Run(Run::plain(script, values, mode, rest)?)
-        };
-        Some(cli(command))
+        })
     }
 }
 

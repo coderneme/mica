@@ -102,6 +102,42 @@ fn plain_invocations_match_clap() {
     };
     for args in [
         run(&["file", "--program-sha256", &digest]),
+        run(&[
+            "--program-sha256",
+            &digest,
+            "--top-only",
+            "--arg",
+            "min=2",
+            "-e",
+            "source",
+            "--input-sha256",
+            &digest,
+        ]),
+        run(&[
+            "--arg",
+            "lo=1",
+            "--parts",
+            "list",
+            "-e",
+            "query",
+            "--input-sha256",
+            &digest,
+            "--top-only",
+            "--arg",
+            "hi=2",
+        ]),
+        run(&["--manifest", "jobs", "--program-sha256", &digest, "file"]),
+        run(&[
+            "--inputs",
+            "--input-sha256",
+            &digest,
+            "-e",
+            "query",
+            "--program-sha256",
+            &digest,
+            "--receipts",
+        ]),
+        run(&["--rankings", "--session", "--scripts", "--receipts"]),
         run(&["file", "--input-sha256", &digest]),
         run(&[
             "file",
@@ -149,6 +185,21 @@ fn plain_invocations_match_clap() {
         run(&["--inputs", "file", "--receipts"]),
         run(&["--inputs", "--scripts"]),
         run(&["--top-only", "--session", "file"]),
+        run(&["--parts", "a", "file", "--parts", "b"]),
+        run(&["--manifest", "a", "file", "--manifest", "b"]),
+        run(&["--parts", "a", "--manifest", "b", "file"]),
+        run(&["--manifest", "a", "--input-sha256", &digest, "file"]),
+        run(&["--manifest", "a", "--top-only", "file"]),
+        run(&["--parts", "a", "--session", "file"]),
+        run(&["--parts", "a", "--inputs", "file"]),
+        run(&["--parts", "a", "--scripts"]),
+        run(&["--manifest", "a", "--scripts"]),
+        run(&["--manifest", "a", "--session", "file"]),
+        run(&["--parts", "--top-only", "file"]),
+        run(&["--arg", "n=2", "--scripts"]),
+        run(&["--rankings", "file"]),
+        run(&["file", "--summary-text", "--inputs"]),
+        run(&["--allow-select", "--session", "--rankings", "file"]),
         run(&["file", "--program-sha256"]),
         run(&["file", "--input-sha256", "xyz"]),
     ] {
@@ -359,6 +410,13 @@ fn plain_invocations_match_clap() {
     ] {
         assert!(Cli::plain(&argv).is_none());
         assert!(parse(&argv).is_ok());
+    }
+    // File paths stay as OS strings even between global flags and inline code.
+    for mode in ["--parts", "--manifest"] {
+        let mut argv = ["mica", "run", mode].map(OsString::from).to_vec();
+        argv.push(path.clone());
+        argv.extend(["--quote-wide-ints", "-e", "query"].map(OsString::from));
+        assert_eq!(Cli::plain(&argv).unwrap(), parse(&argv).unwrap());
     }
     let guarded = ["mica", "show", "one", "--request", "pinned"].map(OsString::from);
     assert!(Cli::plain(&guarded).is_none());
