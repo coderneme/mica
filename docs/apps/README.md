@@ -378,6 +378,12 @@ Use `--quote-wide-ints` on both `submit` and `receipt`, or pass `quote_wide_ints
 
 The option changes delivery only. Omitting it returns the original numeric response. Switching formats on retry preserves the stored receipt and typed state. Both the original and the requested response must fit 65,536 bytes including the newline before a new submission can commit. If an old receipt exceeds the limit after quoting, retrieve the original with an exact parser.
 
+### Read exact amounts in a rejection
+
+Use `--quote-wide-ints` on `submit` and `observe` when the receiving JSON parser uses binary64. If Mica rejects the call, decode the host error on stderr, then decode its `message` as JSON for the Mica diagnostic. In an `E_REJECT` with `details`, a total of `"9007199254740993"` exceeds a limit of `"9007199254740992"` by one. Parse both as exact integers before comparing. A row number of `1` remains a number. A host error can also have a plain text message.
+
+In Python, pass `quote_wide_ints=True` and read `str(error)` on `ApplicationError`. Its `stderr` attribute retains the original numeric diagnostic for exact parsers. A failed call writes no receipt. To preserve a business denial across retries, return a decision as below.
+
 ## Keep a quota denial on retry
 
 A full quota is a business decision. Using `fail` here would leave no receipt. The same request could succeed later after someone released capacity. The [quota application](../../examples/transactions/total/quota/main.mica) returns a decision and the unchanged state on denial. It uses `fail` for an incompatible stored total or an invalid review.

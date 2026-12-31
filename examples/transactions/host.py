@@ -17,18 +17,27 @@ CONTEXT_VERSION = "v3"
 FIELD = re.compile(r"[A-Za-z_][A-Za-z_0-9]{0,79}")
 
 
+def _quoted_integer(token):
+    value = int(token)
+    return token if abs(value) >= 2**53 else value
+
+
 class ApplicationError(ValueError):
     """A failure from the selected Mica executable. Keep the original stderr."""
-    def __init__(self, message):
+    def __init__(self, message, *, quote_wide_ints=False):
+        self.stderr = message
+        try:
+            issue = json.loads(message, parse_int=_quoted_integer if quote_wide_ints else int)
+        except (ValueError, RecursionError):
+            issue = None
+        if (quote_wide_ints and isinstance(issue, dict) and issue.get("code") == "E_REJECT"
+                and "details" in issue):
+            message = encode(issue).decode()
         super().__init__(message)
         self.input_path = None
         self.output_path = None
         self.suite_sha256 = None
         self.migration = None
-        try:
-            issue = json.loads(message)
-        except (ValueError, RecursionError):
-            return
         if not isinstance(issue, dict) or issue.get("phase") != "runtime":
             return
         code = issue.get("code")
@@ -102,7 +111,7 @@ def application(paths, *, context=False):
         yield entry, identity
 
 
-def invoke(entry, mode, data=b"", reuse_field=None, *, suite=None, expand=False):
+def invoke(entry, mode, data=b"", reuse_field=None, *, suite=None, expand=False, quote_errors=False):
     import subprocess
 
     options = [] if reuse_field is None else ["--reuse-field", reuse_field]
@@ -114,7 +123,7 @@ def invoke(entry, mode, data=b"", reuse_field=None, *, suite=None, expand=False)
     proc = subprocess.run([CLI, "app", mode, entry, *grant, *options],
                           input=data, capture_output=True)
     if proc.returncode:
-        raise ApplicationError(proc.stderr.decode().strip())
+        raise ApplicationError(proc.stderr.decode().strip(), quote_wide_ints=quote_errors)
     return json.loads(proc.stdout)
 
 
@@ -212,11 +221,7 @@ def _delivery(response, quote_wide_ints):
     if not quote_wide_ints:
         return response
 
-    def integer(token):
-        value = int(token)
-        return token if abs(value) >= 2**53 else value
-
-    rendered = encode(json.loads(response, parse_int=integer)) + b"\n"
+    rendered = encode(json.loads(response, parse_int=_quoted_integer)) + b"\n"
     if len(rendered) > RESPONSE_LIMIT:
         raise ValueError("quoted response exceeds host budget")
     return rendered
@@ -315,7 +320,7 @@ def contract_id(db, identity, config):
     return digest(encode([store_id(db, required=True), digest(identity), digest(config)]))
 
 
-def evaluate(entry, state, config, raw, contract=None, reviewing=False):
+def evaluate(entry, state, config, raw, contract=None, reviewing=False, quote_errors=False):
     # Embed the original JSON without normalizing duplicate keys or wide integers.
     extra = b""
     if contract is not None:
@@ -323,7 +328,9 @@ def evaluate(entry, state, config, raw, contract=None, reviewing=False):
     data = b'{"state":' + state + b',"config":' + config + b',"request":' + raw + extra + b'}'
     if len(data) > INPUT_LIMIT:
         raise ValueError("combined input exceeds app budget")
-    value = invoke(entry, "run", data, "state")
+    # The successful result includes typed state. Only diagnostics can be
+    # formatted here, before the host separates the reply from the state.
+    value = invoke(entry, "run", data, "state", quote_errors=quote_errors)
     fields = reply_fields(contract is not None)
     if not isinstance(value, dict) or value.keys() != fields.keys() or not isinstance(value["state"], list):
         raise ValueError("expected a state list and a result")
@@ -391,7 +398,7 @@ def observe(db, app, raw, *, if_revision=None, if_policy=None, quote_wide_ints=F
     finally:
         db.rollback()
     # Release the read snapshot before running Mica. The revision can already be stale.
-    updated, result = evaluate(entry, state, config, raw, contract)
+    updated, result = evaluate(entry, state, config, raw, contract, False, quote_wide_ints)
     if updated != state:
         raise ValueError("observation would change state")
     reply = {"revision": revision, "observation": result}
@@ -421,7 +428,7 @@ def submit(db, app, key, raw, *, if_revision=None, if_policy=None, quote_wide_in
             # must match the original receipt even after a policy change.
             _guard(identity, config, revision, policy, if_revision)
         contract = contract_id(db, identity, config)
-        updated, result = evaluate(entry, state, config, raw, contract)
+        updated, result = evaluate(entry, state, config, raw, contract, False, quote_wide_ints)
         with db:
             db.execute("BEGIN IMMEDIATE")
             # A receipt from a different deployment cannot authorize this submission.

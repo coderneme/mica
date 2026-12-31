@@ -16,6 +16,12 @@ The application work started at `f57a14c` and was integrated with `34c08ad`. Its
 
 The integrated CLI replayed both policies on one build. Each implementation passed 14 baseline and 23 final cases. Replay checks the source manifest, application files, test names, case IDs, failure codes and binary stability within the run. Different machines can produce different binary digests. Historical timings below describe the development branch.
 
+## 拒绝详情保留一个单位的差额 / Preserve a one-unit excess
+
+在 `635983e`，示例宿主已能按 `--quote-wide-ints` 交付成功结果。提交和观察失败时，双精度客户端仍可能把总额和限额读成相等。[拒绝详情](README.zh-CN.md#精确读取拒绝详情中的金额)沿用成功回执的整数格式，默认交付保持原样。测试分别核对两种输出以及拒绝前后的数据库字节。
+
+Run `python3 tests/apps/e2e.py Transactions.test_quoted_total_and_original_receipt_survive_restart`. Reading the numeric total and limit as binary64 yields the same value. With [quoted rejection details](README.md#read-exact-amounts-in-a-rejection), both `submit` and `observe` preserve the one-unit difference and the small row number stays numeric. The rejected request leaves no receipt.
+
 ## 区分两份程序的迁移拒绝 / Identify a failed migration call
 
 在 `7fe64c7` 上，两份同名程序都能对 `9007199254740993` 报出相同位置、相同消息的 `E_REJECT`。分别把转换或核验上限调低 1，原始错误仍然相同。[定位迁移失败](README.zh-CN.md#定位迁移失败)用宿主记录的阶段、部署和状态摘要区分两次调用。两次拒绝都没有交付结果，原库逐字节不变。

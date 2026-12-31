@@ -1311,6 +1311,40 @@ fn main(input: Input) -> Commit {
                                    data=raw, program=reader), shown)
         self.call("receipt", "second", flag, "--if-revision", "2", data=raw, program=reader, error=True)
         self.assertEqual(self.store.read_bytes(), before)
+        self.check_quoted_rejection()
+
+    def check_quoted_rejection(self):
+        entry = self.folder / "main.mica"
+        entry.write_text("""needs stdin;
+record Config {}
+record Input { state: [int], config: Config, request: int }
+record Commit { state: [int], result: int }
+record Excess { total: int, limit: int, row: int }
+fn main(x: Input) -> Commit {
+    let total: int = x.request;
+    for prior in x.state { total = total + prior; }
+    if total > 9007199254740992 {
+        fail "over limit", Excess { total: total, limit: 9007199254740992, row: 1 };
+    }
+    return Commit { state: [total], result: total };
+}
+""")
+        self.sources = [entry]
+        self.store = self.folder / "audit.sqlite"
+        self.call("init")
+        self.request("initial", 2**53, 2**53, 1)
+        before = self.store.read_bytes()
+        for args in [("submit", "over"), ("observe",)]:
+            raw = self.call(*args, data=b"1", error=True)
+            issue = json.loads(raw)
+            self.assertEqual(issue["code"], "E_REJECT")
+            self.assertEqual(issue["details"], {"total": 2**53 + 1, "limit": 2**53, "row": 1})
+            rounded = json.loads(raw, parse_int=float)["details"]
+            self.assertEqual(rounded["total"], rounded["limit"])
+            shown = self.call(*args, "--quote-wide-ints", data=b"1", error=True)
+            issue["details"] = {"total": "9007199254740993", "limit": "9007199254740992", "row": 1}
+            self.assertEqual(json.loads(shown), issue)
+            self.assertEqual(self.store.read_bytes(), before)
 
     @contextmanager
     def echo_store(self):
