@@ -186,6 +186,26 @@ printf '%s' "$b" | python3 "$host" receipt "$store" r2
 
 运行 `python3 tests/apps/e2e.py` 覆盖进程重启、确定性交错、回执重放、拒交和另一款整数累计程序。详见[验证记录](report.md)。
 
+## 精确交付累计金额
+
+当客户端用双精度浮点数读取 JSON 数字时，超支金额可能被舍入到限额以内。用两笔各自可以精确读取的金额试一下[累计求和](../../examples/transactions/total/main.mica)。
+
+```sh
+host=examples/transactions/host.py
+entry=examples/transactions/total/main.mica
+totals=$(mktemp -d)/totals.sqlite
+python3 "$host" init "$totals" "$entry"
+printf '%s' 4503599627370496 | python3 "$host" submit "$totals" part1 "$entry" --quote-wide-ints
+printf '%s' 4503599627370497 | python3 "$host" submit "$totals" part2 "$entry" --quote-wide-ints
+printf '%s' 4503599627370497 | python3 "$host" receipt "$totals" part2 --quote-wide-ints
+```
+
+第一笔返回的结果是数字 `4503599627370496`。第二次提交和只读查询均返回 `{"revision":2,"result":"9007199254740993"}`。直接把未加引号的合计读成双精度浮点数会少一。
+
+在 `submit` 和 `receipt` 上都加 `--quote-wide-ints`，或给对应的 Python 函数传入 `quote_wide_ints=True`。响应里任何超出 ±9,007,199,254,740,991 的整数都会写成十进制字符串。按字段类型把它们读成精确整数。文本、布尔值和较小的整数保留原类型。请求仍须使用精确的数字并保留原始字节。
+
+此选项只改变交付格式。省略它就能读到原始数字响应。重试时切换格式不会改写回执或状态。新请求提交前，原始响应和所选格式的响应都须在 65,536 字节以内，包含换行。如果旧回执加引号后超限，可取回原件并用精确整数解析器读取。
+
 ## 建库前核对初始配置
 
 核准程序后，仍需确认五分钟间隔这类配置是否有效。支持升级核验的应用可以在 `init --check` 时先接收核验请求。以下示例从可信检出目录运行[预约核验入口](../../examples/transactions/checked/main.mica)，在数据库创建前检查配置。

@@ -1,5 +1,5 @@
 """Exercise the installed Rust CLI, independently of the public Python oracle."""
-from contextlib import closing, ExitStack
+from contextlib import closing, contextmanager, ExitStack
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -746,18 +746,7 @@ class Transactions(StoreCase):
         self.assertEqual(self.saved()[:2], (2, []))
 
     def test_same_host_preserves_exact_totals_and_rejects_overflow(self):
-        entry = self.folder / "main.mica"
-        entry.write_text("""needs stdin;
-record Config { }
-record Input { state: [int], config: Config, request: int }
-record Commit { state: [int], result: int }
-fn main(input: Input) -> Commit {
-    let total: int = input.request;
-    for prior in input.state { total = total + prior; }
-    return Commit { state: [total], result: total };
-}
-""")
-        self.sources = [entry]
+        self.sources = [ROOT / "examples/transactions/total/main.mica"]
         self.call("init")
         amount = 9007199254740993
         initial = self.request("p1", amount, amount, 1)
@@ -768,6 +757,85 @@ fn main(input: Input) -> Commit {
         self.request("p2", -1, amount - 1, 2)
         self.assertEqual(self.call("submit", "p1", data=host.encode(amount)), initial)
         self.assertEqual(self.saved()[:2], (2, [amount - 1]))
+
+    def test_quoted_total_and_original_receipt_survive_restart(self):
+        self.sources = [ROOT / "examples/transactions/total/main.mica"]
+        self.call("init")
+        self.request("first", 2**52, 2**52, 1)
+        raw = host.encode(2**52 + 1)
+        args = ("submit", "second", "--if-revision", "1")
+        flag = "--quote-wide-ints"
+        shown = self.call(*args, flag, data=raw)
+        self.assertEqual(json.loads(shown), {"revision": 2, "if_revision": 1, "result": "9007199254740993"})
+        original = self.call("receipt", "second", data=raw)
+        self.assertEqual(json.loads(original)["result"], 2**53 + 1)
+        self.assertEqual(json.loads(original, parse_int=float)["result"], 2**53)
+        self.request("third", -2, 2**53 - 1, 3)
+        before = self.store.read_bytes()
+        self.assertEqual(self.call(*args, data=raw), original)
+        self.assertEqual(self.call(*args, flag, data=raw), shown)
+        self.call("submit", "second", flag, data=raw, error=True)
+        self.call("receipt", "second", flag, data=raw + b" ", error=True)
+        reader = self.folder / "reader/examples/transactions/host.py"
+        reader.parent.mkdir(parents=True)
+        shutil.copyfile(host.__file__, reader)
+        self.assertEqual(self.call("receipt", "second", flag, data=raw, program=reader), shown)
+        self.assertEqual(self.store.read_bytes(), before)
+
+    @contextmanager
+    def echo_store(self):
+        entry = self.folder / "main.mica"
+        entry.write_text("""needs stdin;
+record Data { values: [int], flag: bool, note: text }
+record Input { state: [int], config: int, request: Data }
+record Commit { state: [int], result: Data }
+fn main(x: Input) -> Commit {
+    return Commit { state: x.request.values, result: x.request };
+}
+""")
+        with host.application([entry]) as app:
+            host.initialize(self.store, app, b"0")
+            with closing(host.connect(self.store)) as db:
+                yield app, db
+
+    def test_quoted_nested_values_leave_typed_state_and_receipt_intact(self):
+        values = [-(2**63), -(2**53), 1 - 2**53, 0, 2**53 - 1, 2**53, 2**53 + 1, 2**63 - 1]
+        data = {"values": values, "flag": True, "note": "9007199254740993"}
+        raw = host.encode(data)
+        expected = dict(data, values=["-9223372036854775808", "-9007199254740992", 1 - 2**53, 0,
+                                      2**53 - 1, "9007199254740992", "9007199254740993", "9223372036854775807"])
+        with self.echo_store() as (app, db):
+            shown = host.submit(db, app, "event", raw, quote_wide_ints=True)
+            self.assertEqual(json.loads(shown), {"revision": 1, "result": expected})
+            self.assertEqual(host.receipt(db, "event", raw, quote_wide_ints=True), shown)
+            self.assertEqual(json.loads(host.receipt(db, "event", raw))["result"], data)
+        self.assertEqual(self.saved()[1], values)
+
+    def test_quoted_response_limit_precedes_commit(self):
+        wide = 2**53 + 1
+
+        def message(size):
+            return {"values": [wide], "flag": False, "note": "x" * size}
+
+        # Keep the app result (including state) below its own limit. The host
+        # adds the revision guard, then quoting needs two more bytes.
+        empty = {"revision": 1, "result": dict(message(0), values=[str(wide)]), "if_revision": 0}
+        overhead = len(host.encode(empty)) + 1
+        exact = host.encode(message(65536 - overhead))
+        too_big = host.encode(message(65537 - overhead))
+        with self.echo_store() as (app, db):
+            with self.assertRaisesRegex(ValueError, "budget"):
+                host.submit(db, app, "one", too_big, if_revision=0, quote_wide_ints=True)
+            self.assertEqual(db.total_changes, 0)
+            self.assertEqual(self.saved(), (0, [], []))
+            reply = host.submit(db, app, "one", exact, if_revision=0, quote_wide_ints=True)
+            self.assertEqual(len(reply), 65536)
+            original = host.submit(db, app, "two", too_big, if_revision=1)
+            before = db.total_changes
+            with self.assertRaisesRegex(ValueError, "budget"):
+                host.receipt(db, "two", too_big, quote_wide_ints=True)
+            self.assertEqual(host.receipt(db, "two", too_big), original)
+            self.assertEqual(db.total_changes, before)
 
     def test_rejections_and_deployment(self):
         self.call("init", "--config", '{"gap":10}')

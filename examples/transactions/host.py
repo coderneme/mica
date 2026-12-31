@@ -11,6 +11,7 @@ import sys
 
 CLI = Path(__file__).resolve().parents[2] / "target/release/mica"
 INPUT_LIMIT = 1 << 20
+RESPONSE_LIMIT = 65536
 SOURCE_LIMIT = 65536
 CONTEXT_VERSION = "v3"
 FIELD = re.compile(r"[A-Za-z_][A-Za-z_0-9]{0,79}")
@@ -152,14 +153,29 @@ def initialize(path, app, config, *, check=None):
             identify_store(db)
 
 
-def receipt(db, key, raw):
+def _delivery(response, quote_wide_ints):
+    """Render the stored answer without changing the receipt or typed state."""
+    if not quote_wide_ints:
+        return response
+
+    def integer(token):
+        value = int(token)
+        return token if abs(value) >= 2**53 else value
+
+    rendered = encode(json.loads(response, parse_int=integer)) + b"\n"
+    if len(rendered) > RESPONSE_LIMIT:
+        raise ValueError("quoted response exceeds host budget")
+    return rendered
+
+
+def receipt(db, key, raw, *, quote_wide_ints=False):
     raw = input_bytes(raw, "request", INPUT_LIMIT)
     found = db.execute("SELECT request,response FROM receipts WHERE id=?", (key,)).fetchone()
     if found is None:
         return None
     if found[0] != raw:
         raise ValueError("request ID already used with different bytes")
-    return found[1]
+    return _delivery(found[1], quote_wide_ints)
 
 
 def change_receipt(db, approval):
@@ -248,7 +264,7 @@ def replay(db, key, raw, if_revision):
     return saved
 
 
-def submit(db, app, key, raw, *, if_revision=None):
+def submit(db, app, key, raw, *, if_revision=None, quote_wide_ints=False):
     entry, identity = app
     validate(key, raw)
     if if_revision is not None and (type(if_revision) is not int or not 0 <= if_revision < 2**63):
@@ -267,7 +283,7 @@ def submit(db, app, key, raw, *, if_revision=None):
             # A completed request may itself have advanced the revision.
             saved = replay(db, key, raw, if_revision)
             if saved is not None:
-                return saved
+                return _delivery(saved, quote_wide_ints)
             if if_revision is not None and if_revision != revision:
                 raise ValueError("state revision changed, review the current state")
         contract = contract_id(db, identity, config)
@@ -281,20 +297,24 @@ def submit(db, app, key, raw, *, if_revision=None):
                 continue
             saved = replay(db, key, raw, if_revision)
             if saved is not None:
-                return saved
-            if updated != state:
+                return _delivery(saved, quote_wide_ints)
+            changed = updated != state
+            if changed:
                 revision += 1
-                db.execute("UPDATE snapshot SET revision=?,state=? WHERE id=1", (revision, updated))
             reply = {"revision": revision, "result": result}
             if contract is not None:
                 reply["contract"] = contract
             if if_revision is not None:
                 reply["if_revision"] = if_revision
             response = encode(reply) + b"\n"
-            if len(response) > 65536:
+            if len(response) > RESPONSE_LIMIT:
                 raise ValueError("response exceeds host budget")
+            # Both representations must fit before we write anything.
+            delivered = _delivery(response, quote_wide_ints)
+            if changed:
+                db.execute("UPDATE snapshot SET revision=?,state=? WHERE id=1", (revision, updated))
             db.execute("INSERT INTO receipts VALUES(?,?,?)", (key, raw, response))
-            return response
+            return delivered
     raise ValueError("state changed repeatedly, retry the same request ID and bytes")
 
 
@@ -466,7 +486,6 @@ def main():
     review.add_argument("sources", nargs="+", type=Path)
     run = sub.add_parser("run", help="send stdin to a reviewed stateless application")
     run.add_argument("sources", nargs="+", type=Path)
-    run.add_argument("--quote-wide-ints", action="store_true")
     run.set_defaults(context=False)
     for action in ("init", "submit"):
         cmd = sub.add_parser(action)
@@ -496,6 +515,9 @@ def main():
     changes = sub.add_parser("change-receipt", help="read a committed upgrade or rollback by approval")
     changes.add_argument("store", type=Path)
     changes.add_argument("approval")
+    for command in ("run", "submit", "receipt"):
+        sub.choices[command].add_argument("--quote-wide-ints", action="store_true",
+                                          help="deliver integers outside the safe range as decimal strings")
     for command in ("run", "init"):
         sub.choices[command].add_argument("--deployment", action="append", required=command == "run",
                                           help="require the exact deployment digest reviewed with check")
@@ -514,7 +536,7 @@ def main():
         raw = sys.stdin.buffer.read(INPUT_LIMIT + 1)
         validate(args.request_id, raw)
         with closing(connect(args.store, readonly=True)) as db:
-            saved = receipt(db, args.request_id, raw)
+            saved = receipt(db, args.request_id, raw, quote_wide_ints=args.quote_wide_ints)
         if saved is None:
             raise ValueError("no committed receipt for this request ID")
         sys.stdout.buffer.write(saved)
@@ -557,7 +579,8 @@ def main():
         else:
             raw = sys.stdin.buffer.read(INPUT_LIMIT + 1)
             with closing(connect(args.store)) as db:
-                response = submit(db, app, args.request_id, raw, if_revision=args.if_revision)
+                response = submit(db, app, args.request_id, raw, if_revision=args.if_revision,
+                                  quote_wide_ints=args.quote_wide_ints)
             sys.stdout.buffer.write(response)
 
 

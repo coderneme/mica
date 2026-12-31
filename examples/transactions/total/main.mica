@@ -1,0 +1,9 @@
+needs stdin;
+record Config { }
+record Input { state: [int], config: Config, request: int }
+record Commit { state: [int], result: int }
+fn main(input: Input) -> Commit {
+    let total: int = input.request;
+    for prior in input.state { total = total + prior; }
+    return Commit { state: [total], result: total };
+}

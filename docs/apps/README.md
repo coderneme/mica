@@ -186,6 +186,26 @@ This returns the original conflict at revision 1. An unknown ID or different byt
 
 Run `python3 tests/apps/e2e.py` for process restarts, deterministic interleavings, receipt replay, refusals and an independent integer accumulator. See the [verification record](report.md).
 
+## Deliver exact totals
+
+A client that reads JSON numbers as binary64 can round a total down to a spending limit. Try this [running total](../../examples/transactions/total/main.mica) with two individually safe amounts.
+
+```sh
+host=examples/transactions/host.py
+entry=examples/transactions/total/main.mica
+totals=$(mktemp -d)/totals.sqlite
+python3 "$host" init "$totals" "$entry"
+printf '%s' 4503599627370496 | python3 "$host" submit "$totals" part1 "$entry" --quote-wide-ints
+printf '%s' 4503599627370497 | python3 "$host" submit "$totals" part2 "$entry" --quote-wide-ints
+printf '%s' 4503599627370497 | python3 "$host" receipt "$totals" part2 --quote-wide-ints
+```
+
+The first result is the number `4503599627370496`. The second submission and the read-only lookup both return `{"revision":2,"result":"9007199254740993"}`. Reading the unquoted sum as binary64 would lose one unit.
+
+Use `--quote-wide-ints` on both `submit` and `receipt`, or pass `quote_wide_ints=True` to the corresponding Python functions. Integers outside ±9,007,199,254,740,991 anywhere in the response become decimal strings. Use the field type to parse them as exact integers. Text, booleans and smaller integers keep their types. Supply exact input numbers in the original request bytes.
+
+The option changes delivery only. Omitting it returns the original numeric response. Switching formats on retry preserves the stored receipt and typed state. Both the original and the requested response must fit 65,536 bytes including the newline before a new submission can commit. If an old receipt exceeds the limit after quoting, retrieve the original with an exact parser.
+
 ## Review the initial configuration
 
 A deployment digest alone cannot tell whether a five-minute interval is valid. If the entry supports upgrade reviews, pass its review request to `init --check`. In a trusted checkout the [checked booking entry](../../examples/transactions/checked/main.mica) can validate the proposed policy before the store exists.

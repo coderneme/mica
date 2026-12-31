@@ -16,6 +16,16 @@ The application work started at `f57a14c` and was integrated with `34c08ad`. Its
 
 The integrated CLI replayed both policies on one build. Each implementation passed 14 baseline and 23 final cases. Replay checks the source manifest, application files, test names, case IDs, failure codes and binary stability within the run. Different machines can produce different binary digests. Historical timings below describe the development branch.
 
+## 事务回执的整数精度 / Integer precision in receipts
+
+用 Python 将 JSON 整数读成双精度浮点数，模拟只支持这种数字的客户端。两笔各自安全的金额合计为 9007199254740993，读回时少一，恰好落到限额上。相邻的两个大序号也被读成了同一个数。[按字段读取精确整数](README.zh-CN.md#精确交付累计金额)后，两次判断都与独立整数计算一致。额外 45 次核对包括 11 组与 Rust 输出的对照和 4 次交错核对。新请求的响应加引号后恰好 65,536 字节可提交，多一字节会拒绝，状态和回执均不写入。
+
+每种输入交替六组，比较同一 Python 宿主开启和关闭转换。单笔超宽结果和含 65 个超宽整数的结果分别增加 2 和 130 字节。保持连接读回回执，配对中位分别多用 12 和 24 微秒。首次提交含启动 Mica、提交和解码，配对中位分别多用 33.5 和少用 3 微秒。未测真实客户端或 Agent 成本。
+
+A simulated binary64 reader missed an overrun by one unit and merged two consecutive sequence numbers. With [quoted delivery](README.md#deliver-exact-totals) and exact decoding, both decisions matched an independent reference. The 45 additional checks included 11 comparisons with Rust output and four interleaving checks. A 65,536-byte quoted response committed. One more byte prevented both writes.
+
+Across six alternating sets per input, quoting one or 65 wide integers added 2 or 130 bytes. Median paired overhead for receipt lookup on an open connection was 12 or 24 µs. First submission including Mica startup, commit and decoding took 33.5 µs more or 3 µs less. These small samples establish no general speed advantage. Real clients and Agent costs remain unmeasured.
+
 ## 输入错误的位置 / Input error locations
 
 同样把整数写成布尔值时，原有报告无法区分审核程序的两个字段，也无法区分两笔预约的四个时间位置。[输入路径](README.zh-CN.md#定位无效输入)在错误返回时由已知字段和下标组成。对照[上一份工具链清单](https://github.com/coderneme/mica/blob/7327d3437834580a68658b42aa736b53b28bf680/docs/apps/results/current-freeze.json)，36 项输入错误保留了原诊断并补充路径，另外 17 项成功、拒绝和预算检查的输出与退出状态不变。
@@ -122,9 +132,9 @@ python3 tests/apps/compat.py
 
 [两次独立请求](results/independent.json) 对同一房间和时段都返回 booked。普通批量程序每次从空状态开始，继续保留这个行为。现在可以选择[本地事务宿主](README.zh-CN.md#跨进程共用一个预约簿)。[新入口](../../examples/transactions/main.mica)复用同一套预约规则和状态函数。原来的两次应用变更、合并版清单和 Rust 工具链没有改动。
 
-运行 `python3 tests/apps/e2e.py` 可复核 16 组应用检查、9 组部署、输入诊断与初始配置检查、14 组事务检查、13 组预约序号和核验检查、20 组部署切换与迁移检查。交错测试在选定步骤启动另一个独立进程，等其提交后继续。使用实际 Mica 结果和两个独立数据库连接。
+运行 `python3 tests/apps/e2e.py` 可复核 16 组应用检查、9 组部署、输入诊断与初始配置检查、17 组事务检查、13 组预约序号和核验检查、20 组部署切换与迁移检查。交错测试在选定步骤启动另一个独立进程，等其提交后继续。使用实际 Mica 结果和两个独立数据库连接。
 
-全量检查可选 `python3 tests/apps/e2e.py --parallel`。按发现顺序轮流分给三个进程，当前各 24 项。单项内部的进程重启、交错步骤和临时数据库保持独立。与串行逐项核对测试名和结果，72 项无缺漏或重复。下列计时和反例采集时是 57 项，每个进程 19 项。用当时的测试检查 `e0023b0` 的预约应用，保留了两条缺少冲突详情的错误和一条应用测试名单不符的失败，整组非零退出。
+全量检查可选 `python3 tests/apps/e2e.py --parallel`。按发现顺序轮流分给三个进程，当前各 25 项。单项内部的进程重启、交错步骤和临时数据库保持独立。与串行逐项核对测试名和结果，75 项无缺漏或重复。下列计时和反例采集时是 57 项，每个进程 19 项。用当时的测试检查 `e0023b0` 的预约应用，保留了两条缺少冲突详情的错误和一条应用测试名单不符的失败，整组非零退出。
 
 用已构建的工作树交替执行两对。整轮从日常 `verify.sh source` 开始，接着运行端到端检查和 `replay.py`，包括核对结果的时间。没有计入打包、干净重建、手册和远端核对。
 
@@ -147,7 +157,7 @@ The optional `--parallel` run saved about 16.7 seconds per local verification cy
 
 另用没有 CLI 和应用源码的独立目录运行只读 `receipt` 查询。取消后能按原请求号和字节读回预约时的答复，未知号或不同字节被拒绝，数据库内容逐字节不变。跨构建复核中，`submit` 仍拒绝不同部署，`receipt` 返回原结果。这一步只读回历史决定。
 
-The [local host](README.md#one-booking-across-processes) keeps state and a byte-exact receipt in one SQLite transaction. The 72 end-to-end groups include 16 application checks, 9 deployment, input diagnostic and initialization checks, 14 transaction and receipt checks, 13 booking ticket and review checks and 20 deployment and migration checks. Controlled interleavings cover stale writes and retries. Load, interruption during a write, remote services and delivery to third parties remain untested.
+The [local host](README.md#one-booking-across-processes) keeps state and a byte-exact receipt in one SQLite transaction. The 75 end-to-end groups include 16 application checks, 9 deployment, input diagnostic and initialization checks, 17 transaction and receipt checks, 13 booking ticket and review checks and 20 deployment and migration checks. Controlled interleavings cover stale writes and retries. Load, interruption during a write, remote services and delivery to third parties remain untested.
 
 ## 保留状态的部署切换 / State-preserving upgrades
 
