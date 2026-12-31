@@ -319,7 +319,7 @@ impl Args {
         }
         let raw = std::str::from_utf8(&buf).map_err(|_| pos.error("E_INPUT", "invalid UTF-8"))?;
         let arg = vm.input(pos, raw, &project.defs["main"].fields[0].ty, 0)?;
-        let result = vm.call(pos, "main", vec![arg])?;
+        let result = vm.call(pos, "main", vec![std::borrow::Cow::Owned(arg)])?;
         if let Some(field) = reuse {
             let encoded = integers
                 .encode(&result[&field.name])

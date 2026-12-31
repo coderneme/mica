@@ -16,6 +16,16 @@ The application work started at `f57a14c` and was integrated with `34c08ad`. Its
 
 The integrated CLI replayed both policies on one build. Each implementation passed 14 baseline and 23 final cases. Replay checks the source manifest, application files, test names, case IDs, failure codes and binary stability within the run. Different machines can produce different binary digests. Historical timings below describe the development branch.
 
+## 调用函数时复用参数 / Reuse values across calls
+
+预约规则会把整个预约簿交给辅助函数。现在传入局部变量时，函数可直接读取该值。重新赋值只替换局部绑定。`test_rebinding_one_argument_keeps_its_alias_and_the_caller` 将同一列表传两次，先排序，再给第一个参数追加元素。另一个参数和调用方仍看到原列表。执行仍需 26 步、调用深度 3。预算少一个单位仍拒绝。
+
+同机对照 `4a089a9` 与候选实现，按不同顺序运行 26 笔和 52 笔互不冲突的预约，从启动 `app run` 到宿主核对完整结果。每种规模两批，每批六对。26 笔的配对中位耗时分别减少 0.39、0.42 毫秒，52 笔减少 1.69、1.88 毫秒。空列表两批均慢约 0.08 毫秒。构建审核的另一批慢 0.055 毫秒。小样本仅说明这些任务。
+
+The booking rules pass the whole calendar to helpers. Functions can now read a local argument directly. Assignment replaces a local binding. The regression passes one list twice, sorts it and appends to the first parameter. The other parameter and the caller retain the original list. It still takes 26 steps at depth 3. Reducing either budget by one still fails.
+
+We varied the run order on one machine, comparing the candidate with `4a089a9` from `app run` startup through verification of the full result. In two sets of six pairs per size, the median paired savings for 26 nonoverlapping bookings were 0.39 and 0.42 ms. For 52 bookings they were 1.69 and 1.88 ms. Empty lists took about 0.08 ms longer in both sets. A separate build review sample took 0.055 ms longer. These small samples cover only the tasks measured.
+
 ## 测试中哪一项为假 / Locate a false test condition
 
 在同一份预约测试中，忽略间隔与取消后仍占用时段都指向 `reject_until_cancelled`。现在分别指向 `denied` 和 `freed` 的比较。六个错误候选原有三种诊断，补充位置后可区分五种。两处同时写错时，首个失败仍可能一样。无需重跑表达式。原测试成功时仍用 2,503 步。改动涉及[工具链清单](results/current-freeze.json)。更换可执行程序仍需重新核准部署。

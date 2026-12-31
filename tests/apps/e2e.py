@@ -130,6 +130,27 @@ fn main(x: Item) -> int {
         self.entry.write_text(SMALL.replace("x + x", "twice(x)"))
         self.refused("E_LIMIT", "runtime", "run", "--depth", "3")
 
+    def test_rebinding_one_argument_keeps_its_alias_and_the_caller(self):
+        self.entry.write_text("""needs stdin;
+record View { edited: [text], other: [text], ordered: [text] }
+fn edit(x: [text], y: [text]) -> View {
+    let ordered: [text] = sorted(x);
+    x = append(x, "c");
+    return View { edited: x, other: y, ordered: ordered };
+}
+fn both(xs: [text]) -> View { return edit(xs, xs); }
+fn main(xs: [text]) -> View {
+    let v: View = both(xs);
+    if v.other != xs { fail "caller changed"; }
+    return v;
+}
+""")
+        data = b'["b","a"]'
+        expected = {"edited": ["b", "a", "c"], "other": ["b", "a"], "ordered": ["a", "b"]}
+        self.assertEqual(self.ok("run", "--steps", "26", "--depth", "3", data=data), expected)
+        for limit, value in [("--steps", "25"), ("--depth", "2")]:
+            self.refused("E_LIMIT", "runtime", "run", limit, value, data=data)
+
     def test_field_reads_preserve_value_and_step_boundaries(self):
         self.entry.write_text("""needs stdin;
 record Order { amount: int, notes: [text] }

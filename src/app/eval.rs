@@ -2,10 +2,12 @@
 use super::*;
 use serde::de::{self, Deserialize, MapAccess, Visitor};
 use serde_json::value::RawValue;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
 
-type Env = BTreeMap<String, Value>;
+// A call never outlives the checked program that owns its binding names.
+type Env<'a, 'v> = BTreeMap<&'a str, Cow<'v, Value>>;
 
 // Do not let a JSON map silently discard an earlier ID, parameter or operation.
 struct Object<'a>(BTreeMap<String, &'a RawValue>);
@@ -144,7 +146,7 @@ impl<'a> Machine<'a> {
         self.charge(p, 32)?;
         Ok(val)
     }
-    pub fn call(&mut self, p: &Pos, name: &str, args: Vec<Value>) -> Result<Value> {
+    pub fn call(&mut self, p: &Pos, name: &str, args: Vec<Cow<'_, Value>>) -> Result<Value> {
         if self.calls >= self.limits.depth {
             return Err(p.error("E_LIMIT", "call depth exceeded"));
         }
@@ -155,13 +157,13 @@ impl<'a> Machine<'a> {
             .fields
             .iter()
             .zip(args)
-            .map(|(f, v)| (f.name.clone(), v))
+            .map(|(f, v)| (f.name.as_str(), v))
             .collect();
         let result = self.block(&mut env, &def.body);
         self.calls -= 1;
         result?.ok_or_else(|| p.error("E_TYPE", "no return value"))
     }
-    fn block(&mut self, env: &mut Env, body: &'a [Stmt]) -> Result<Option<Value>> {
+    fn block(&mut self, env: &mut Env<'a, '_>, body: &'a [Stmt]) -> Result<Option<Value>> {
         if let Some(Stmt(p, _)) = body.first() {
             if self.frames >= 80 {
                 return Err(p.error("E_LIMIT", "block stack exhausted"));
@@ -172,13 +174,13 @@ impl<'a> Machine<'a> {
         self.frames -= 1;
         result
     }
-    fn statements(&mut self, env: &mut Env, body: &'a [Stmt]) -> Result<Option<Value>> {
+    fn statements(&mut self, env: &mut Env<'a, '_>, body: &'a [Stmt]) -> Result<Option<Value>> {
         for Stmt(p, s) in body {
             self.tick(p)?;
             match s {
                 Action::Bind(name, _, x) => {
                     let v = self.expr(env, x)?;
-                    env.insert(name.clone(), v);
+                    env.insert(name, Cow::Owned(v));
                 }
                 Action::Return(x) => return self.expr(env, x).map(Some),
                 Action::Fail(x, details) => {
@@ -202,18 +204,18 @@ impl<'a> Machine<'a> {
                     };
                     for v in xs {
                         self.tick(p)?;
-                        env.insert(name.clone(), v);
+                        env.insert(name, Cow::Owned(v));
                         if let Some(v) = self.block(env, body)? {
                             return Ok(Some(v));
                         }
                     }
-                    env.remove(name);
+                    env.remove(name.as_str());
                 }
             }
         }
         for stmt in body {
             if let Action::Bind(n, Some(_), _) = &stmt.1 {
-                env.remove(n);
+                env.remove(n.as_str());
             }
         }
         Ok(None)
@@ -225,7 +227,19 @@ impl<'a> Machine<'a> {
         }
         Ok(())
     }
-    fn expr(&mut self, env: &Env, x: &'a Expr) -> Result<Value> {
+    // The caller cannot mutate its locals during a call. Rebinding a parameter
+    // replaces only the callee's slot. Charge the same read even when borrowing.
+    fn argument<'v>(&mut self, env: &'v Env<'_, '_>, x: &'a Expr) -> Result<Cow<'v, Value>> {
+        if let Kind::Var(name) = &x.1 {
+            self.check_expr(&x.0)?;
+            let value = env[name.as_str()].as_ref();
+            self.account(&x.0, value, 0)?;
+            Ok(Cow::Borrowed(value))
+        } else {
+            self.expr(env, x).map(Cow::Owned)
+        }
+    }
+    fn expr(&mut self, env: &Env<'_, '_>, x: &'a Expr) -> Result<Value> {
         self.check_expr(&x.0)?;
         self.frames += 1;
         let result = self.eval(env, x);
@@ -241,27 +255,21 @@ impl<'a> Machine<'a> {
         }
         result
     }
-    fn eval(&mut self, env: &Env, Expr(p, k): &'a Expr) -> Result<Value> {
+    fn eval(&mut self, env: &Env<'_, '_>, Expr(p, k): &'a Expr) -> Result<Value> {
         Ok(match k {
             Kind::Lit(v) => {
                 self.account(p, v, 0)?;
                 v.clone()
             }
             Kind::Var(n) => {
-                self.account(p, &env[n], 0)?;
-                env[n].clone()
+                let value = env[n.as_str()].as_ref();
+                self.account(p, value, 0)?;
+                value.clone()
             }
-            Kind::Get(x, f) => {
-                if let Kind::Var(n) = &x.1 {
-                    // Charge the same variable read, but copy only the selected field.
-                    self.check_expr(&x.0)?;
-                    let record = &env[n];
-                    self.account(&x.0, record, 0)?;
-                    record[f].clone()
-                } else {
-                    self.expr(env, x)?[f].take()
-                }
-            }
+            Kind::Get(x, f) => match self.argument(env, x)? {
+                Cow::Borrowed(record) => record[f].clone(),
+                Cow::Owned(mut record) => record[f].take(),
+            },
             Kind::Not(x) => Value::Bool(self.expr(env, x)? == false),
             Kind::List(xs) => Value::Array(
                 xs.iter()
@@ -349,19 +357,19 @@ impl<'a> Machine<'a> {
             Kind::Call(n, xs) => {
                 let mut args = xs
                     .iter()
-                    .map(|x| self.expr(env, x))
+                    .map(|x| self.argument(env, x))
                     .collect::<Result<Vec<_>>>()?;
                 match n.as_str() {
                     "append" => {
-                        let v = args.pop().unwrap();
-                        let mut list = args.pop().unwrap();
+                        let v = args.pop().unwrap().into_owned();
+                        let mut list = args.pop().unwrap().into_owned();
                         list.as_array_mut().unwrap().push(v);
                         self.account(p, &list, 0)?;
                         list
                     }
                     "ascii" => Value::Bool(args[0].as_str().unwrap().is_ascii()),
                     "sorted" => {
-                        let mut list = args.pop().unwrap();
+                        let mut list = args.pop().unwrap().into_owned();
                         list.as_array_mut()
                             .unwrap()
                             .sort_by(|a, b| a.as_str().cmp(&b.as_str()));
