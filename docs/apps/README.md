@@ -126,6 +126,27 @@ The condition covers the entire store, starting at revision 0. A different room 
 
 A guarded response includes `if_revision`. Retry with the original request ID, bytes and condition. The host checks for a committed receipt first, so even an operation that advanced the revision can replay its original response. Read-only `receipt` still retrieves history using the request ID and original bytes.
 
+## Cancel the booking you reviewed
+
+If a change in another room should leave a cancellation valid, start a **fresh store** with the [ticket entry](../../examples/transactions/tickets/main.mica). It uses the existing host and [admission rules](../../examples/apps/booking/rules.mica). Run this independent example from the repository root after building the CLI.
+
+```sh
+(
+  store=$(mktemp -d)/tickets.sqlite
+  host=examples/transactions/host.py
+  set -- examples/transactions/tickets/main.mica examples/apps/booking/rules.mica
+  python3 "$host" init "$store" "$@"
+  printf '%s' '{"action":{"op":"book","id":"a","room":"A","start":0,"end":15}}' | python3 "$host" submit "$store" r1 "$@"
+  printf '%s' '{"action":{"op":"get","id":"a"}}' | python3 "$host" submit "$store" r2 "$@"
+  printf '%s' '{"action":{"op":"book","id":"b","room":"B","start":0,"end":15}}' | python3 "$host" submit "$store" r3 "$@"
+  printf '%s' '{"action":{"op":"cancel","id":"a"},"ticket":1}' | python3 "$host" submit "$store" r4 "$@"
+)
+```
+
+The lookup returns `present`, ticket 1, room A and minutes 0–15 at revision 1. After room B gets ticket 2, cancelling A still succeeds at revision 3. Only a successful booking issues a ticket. Even if the calendar becomes empty, a replacement gets a different ticket. A missing, expired or mismatched ticket fails cancellation without a receipt. Retrying a committed request with its original ID and bytes returns its original result.
+
+Use a fresh lookup ID and send the ticket you actually reviewed. Never guess it or refresh it automatically. The ticket identifies one booking within an uninterrupted store history. The host still controls access. Do not carry tickets across stores, restored copies or changes of rules. This entry has its own state format and no upgrade check. Use [the revision condition](#act-on-the-revision-you-reviewed) when the decision depends on the whole store. Run `python3 tests/apps/e2e.py BookingTickets` to include the [Mica tests](../../examples/transactions/tickets/tests.mica).
+
 ## Change a policy without losing bookings
 
 Continue from the example above, with only `b` active at revision 3. A lookup can say two adjacent bookings are present even when a new 20-minute gap would forbid them. The [checked entry](../../examples/transactions/checked/main.mica) replays every active booking through the proposed `apply` function in one Mica run. If a booking becomes invalid, duplicated or conflicting, the old rules and data stay in effect.

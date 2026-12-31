@@ -519,6 +519,77 @@ fn main(input: Input) -> Commit {
         self.assertEqual((revision, state, len(rows)), (1, [self.first], 1))
 
 
+class BookingTickets(StoreCase):
+    def setUp(self):
+        super().setUp()
+        self.sources = [ROOT / "examples/transactions/tickets/main.mica", APPS / "booking/rules.mica"]
+        self.call("init")
+        self.cancel = {"action": {"op": "cancel", "id": "first"}, "ticket": 1}
+        self.other = dict(self.second, room="B")
+        self.expected = {"event": "booked", "ticket": 1, "room": "A", "start": 0, "end": 15}
+        self.request("book", {"action": self.first}, self.expected, 1)
+
+    def test_other_room_does_not_invalidate_a_reviewed_booking(self):
+        lookup = {"action": {"op": "get", "id": "first"}}
+        self.request("review", lookup, dict(self.expected, event="present"), 1)
+        self.request("other", {"action": self.other}, dict(self.expected, ticket=2, room="B"), 2)
+        before = self.saved()
+        for request in [{"action": self.cancel["action"]}, dict(self.cancel, ticket=-1),
+                        dict(self.cancel, ticket=2), dict(lookup, ticket=1)]:
+            raw = host.encode(request)
+            self.assertIn("ticket", self.call("submit", "wrong", data=raw, error=True))
+        self.assertEqual(self.saved(), before)
+        result = self.request("ok", self.cancel, dict(self.expected, event="cancelled"), 3)
+        self.request("again", {"action": self.first}, dict(self.expected, ticket=3), 4)
+        after = self.saved()
+        self.assertEqual(self.call("submit", "ok", data=host.encode(self.cancel)), result)
+        self.assertEqual(self.call("receipt", "ok", data=host.encode(self.cancel)), result)
+        self.call("submit", "ok", data=host.encode(dict(self.cancel, ticket=3)), error=True)
+        self.assertIn("ticket", self.call("submit", "late", data=host.encode(self.cancel), error=True))
+        self.assertEqual(self.saved(), after)
+        self.request("check", lookup, dict(self.expected, event="present", ticket=3), 4)
+
+    def test_recheck_cannot_cancel_an_identical_replacement(self):
+        original = host.evaluate
+        seen = []
+
+        def before_commit(*args):
+            seen.append(args[1])
+            result = original(*args)
+            if len(seen) == 1:
+                self.request("released", self.cancel, dict(self.expected, event="cancelled"), 2)
+                self.request("again", {"action": self.first}, dict(self.expected, ticket=2), 3)
+            return result
+
+        raw = host.encode(self.cancel)
+        with host.application(self.sources) as app, closing(host.connect(self.store)) as db:
+            with patch.object(host, "evaluate", before_commit):
+                with self.assertRaisesRegex(ValueError, "ticket"):
+                    host.submit(db, app, "late", raw)
+            self.assertEqual(db.total_changes, 0)
+        self.assertEqual(len(seen), 2)
+        self.call("receipt", "late", data=raw, error=True)
+        self.request("check", {"action": {"op": "get", "id": "first"}},
+                     dict(self.expected, event="present", ticket=2), 3)
+
+    def test_ticket_contract_and_policy_are_store_specific(self):
+        with host.application([*self.sources, self.sources[0].with_name("tests.mica")]) as app:
+            tests = host.invoke(app[0], "test")
+            self.assertCountEqual(tests["passed"], ["empty_calendar_keeps_last_ticket",
+                                                    "only_successful_bookings_issue_tickets",
+                                                    "last_exact_ticket"])
+        before = self.store.read_bytes()
+        lookup = host.encode({"action": {"op": "get", "id": "first"}})
+        # A successful lookup cannot authorize a deployment change.
+        error = self.call("upgrade", "--config", '{"gap":5}', "--check", lookup.decode(), error=True)
+        self.assertIn("compatible", error)
+        self.sources = [ROOT / "examples/transactions/checked/main.mica",
+                        APPS / "booking/rules.mica", APPS / "booking/state.mica"]
+        self.assertIn("deployment", self.call("submit", "old", data=host.encode(self.first), error=True))
+        self.call("upgrade", "--check", '{"op":"verify","id":"all"}', error=True)
+        self.assertEqual(self.store.read_bytes(), before)
+
+
 class Upgrades(StoreCase):
     proposal = ('upgrade', '--check', '{"op":"verify","id":"all"}', '--config', '{"gap":15}')
 

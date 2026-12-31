@@ -1,0 +1,38 @@
+import main;
+import rules;
+
+fn step(state: [Calendar], op: Op, ticket: int) -> Commit {
+    return main(Input { state: state, config: Policy { gap: 5 },
+                        request: Request { action: op, ticket: ticket } });
+}
+
+test empty_calendar_keeps_last_ticket {
+    let a: Op = Op { op: "book", id: "a", room: "A", start: 0, end: 15 };
+    let cancel: Op = Op { op: "cancel", id: "a" };
+    let first: Commit = step([], a, 0);
+    let empty: Commit = step(first.state, cancel, first.result.ticket);
+    let again: Commit = step(empty.state, a, 0);
+    return again.result.ticket == 2
+        && recover(step(again.state, cancel, first.result.ticket).result.event, "stale") == "stale";
+}
+
+test only_successful_bookings_issue_tickets {
+    let a: Op = Op { op: "book", id: "a", room: "A", start: 0, end: 15 };
+    let near: Op = Op { op: "book", id: "b", room: "A", start: 19, end: 30 };
+    let far: Op = Op { op: "book", id: "b", room: "A", start: 20, end: 30 };
+    let first: Commit = step([], a, 0);
+    let duplicate: Commit = step(first.state, a, 0);
+    let conflict: Commit = step(duplicate.state, near, 0);
+    return duplicate.result.event == "duplicate" && conflict.result.event == "conflict"
+        && conflict.state == first.state && step(conflict.state, far, 0).result.ticket == 2;
+}
+
+test last_exact_ticket {
+    let state: [Calendar] = [Calendar { issued: 9007199254740990, live: [] }];
+    let a: Op = Op { op: "book", id: "a", room: "A", start: 0, end: 15 };
+    let b: Op = Op { op: "book", id: "b", room: "B", start: 0, end: 15 };
+    let last: Commit = step(state, a, 0);
+    return last.result.ticket == 9007199254740991
+        && recover(step(last.state, b, 0).result.ticket, -1) == -1
+        && step(last.state, Op { op: "cancel", id: "a" }, last.result.ticket).result.event == "cancelled";
+}

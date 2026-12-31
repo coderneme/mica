@@ -1,0 +1,64 @@
+needs stdin;
+import rules;
+
+record Policy { gap: int = 0 }
+record Request { action: Op, ticket: int = 0 }
+record Slot { ticket: int, booking: Op }
+record Calendar { issued: int, live: [Slot] }
+record Input { state: [Calendar], config: Policy, request: Request }
+record Reply { event: text, ticket: int = 0, room: text = "", start: int = -1, end: int = -1 }
+record Commit { state: [Calendar], result: Reply }
+
+fn describe(event: text, slot: Slot) -> Reply {
+    let b: Op = slot.booking;
+    return Reply { event: event, ticket: slot.ticket, room: b.room, start: b.start, end: b.end };
+}
+
+// The host starts with []. Keep the counter even after the last cancellation.
+fn calendar(state: [Calendar]) -> Calendar {
+    let current: Calendar = Calendar { issued: 0, live: [] };
+    for saved in state {
+        if current.issued != 0 || saved.issued <= 0 { fail "invalid calendar"; }
+        current = saved;
+    }
+    return current;
+}
+
+fn main(input: Input) -> Commit {
+    let action: Op = input.request.action;
+    let ticket: int = input.request.ticket;
+    if input.config.gap < 0 { fail "gap must be nonnegative"; }
+    if action.id == "" || !ascii(action.id) { fail "invalid ID"; }
+    if action.op != "cancel" && ticket != 0 { fail "unexpected ticket"; }
+    let book: Calendar = calendar(input.state);
+    if action.op == "book" {
+        let active: [Op] = [];
+        for slot in book.live { active = append(active, slot.booking); }
+        let event: text = recover(admit(active, action, input.config.gap), "invalid");
+        if event != "booked" { return Commit { state: input.state, result: Reply { event: event } }; }
+        // Keep the ticket exact even for clients that decode JSON numbers as doubles.
+        if book.issued >= 9007199254740991 { fail "ticket limit"; }
+        let next: Slot = Slot { ticket: book.issued + 1, booking: action };
+        let updated: Calendar = Calendar { issued: next.ticket, live: append(book.live, next) };
+        return Commit { state: [updated], result: describe(event, next) };
+    }
+    if action.op == "get" {
+        for slot in book.live {
+            if slot.booking.id == action.id {
+                return Commit { state: input.state, result: describe("present", slot) };
+            }
+        }
+        return Commit { state: input.state, result: Reply { event: "missing" } };
+    }
+    if action.op != "cancel" { fail "unknown operation"; }
+    if ticket <= 0 { fail "ticket required"; }
+    let kept: [Slot] = [];
+    let result: Reply = Reply { event: "missing" };
+    for slot in book.live {
+        if slot.booking.id == action.id && slot.ticket == ticket {
+            result = describe("cancelled", slot);
+        } else { kept = append(kept, slot); }
+    }
+    if result.event != "cancelled" { fail "stale booking ticket"; }
+    return Commit { state: [Calendar { issued: book.issued, live: kept }], result: result };
+}

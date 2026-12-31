@@ -90,7 +90,7 @@ python3 tests/apps/compat.py
 
 [两次独立请求](results/independent.json) 对同一房间和时段都返回 booked。普通批量程序每次从空状态开始，继续保留这个行为。现在可以选择[本地事务宿主](README.zh-CN.md#跨进程共用一个预约簿)。[新入口](../../examples/transactions/main.mica)复用同一套预约规则和状态函数。原来的两次应用变更、合并版清单和 Rust 工具链没有改动。
 
-运行 `python3 tests/apps/e2e.py` 可复核 10 组应用检查、14 组事务检查和 16 组部署切换与迁移检查。交错测试在选定步骤启动另一个独立进程，等其提交后继续。使用实际 Mica 结果和两个独立数据库连接。
+运行 `python3 tests/apps/e2e.py` 可复核 10 组应用检查、14 组事务检查、3 组预约序号检查和 16 组部署切换与迁移检查。交错测试在选定步骤启动另一个独立进程，等其提交后继续。使用实际 Mica 结果和两个独立数据库连接。
 
 | 场景 | 核对结果 |
 | --- | --- |
@@ -103,7 +103,7 @@ python3 tests/apps/compat.py
 
 另用没有 CLI 和应用源码的独立目录运行只读 `receipt` 查询。取消后能按原请求号和字节读回预约时的答复，未知号或不同字节被拒绝，数据库内容逐字节不变。跨构建复核中，`submit` 仍拒绝不同部署，`receipt` 返回原结果。这一步只读回历史决定。
 
-The [local host](README.md#one-booking-across-processes) keeps state and a byte-exact receipt in one SQLite transaction. The 40 end-to-end groups include 14 transaction and receipt checks plus 16 deployment and migration checks. Controlled interleavings cover stale writes and retries. Load, interruption during a write, remote services and delivery to third parties remain untested.
+The [local host](README.md#one-booking-across-processes) keeps state and a byte-exact receipt in one SQLite transaction. The 43 end-to-end groups include 14 transaction and receipt checks, 3 booking ticket checks and 16 deployment and migration checks. Controlled interleavings cover stale writes and retries. Load, interruption during a write, remote services and delivery to third parties remain untested.
 
 ## 保留状态的部署切换 / State-preserving upgrades
 
@@ -124,6 +124,22 @@ The [walkthrough](README.md#change-a-policy-without-losing-bookings) uses one li
 [指定已查看的版本](README.zh-CN.md#只修改刚刚查看的版本)后，两种交错均保留第 3 版，旧请求不写回执。使用当前版本核准取消后，即使 ID 再次被复用，用相同条件重试仍返回原答复。并发提交两份第 0 版的同号同内容请求，只有一份落库。省略或替换已提交的版本条件会失败。
 
 [Conditional submission](README.md#act-on-the-revision-you-reviewed) checks the whole store revision before evaluating a new request. Matching retries return the original receipt. A write elsewhere in the same store can require another review.
+
+## 区分两次相同的预约 / Distinguishing identical bookings
+
+第 1 版查到 A 的预约后，分别执行两种操作。第一种订下 B 再取消 B。第二种取消 A，再用完全相同的内容重订 A。原入口两次都到第 3 版，状态字节和查询答复相同。按版本拦截会要求两者都重新确认，按 ID 取消则会误删第二种情况的新预约。
+
+[按笔发号](README.zh-CN.md#只取消核对过的那笔预约)只改变 Mica 应用。有效预约和已发最大序号一起保存，最后一笔取消后仍保留序号。发到 9,007,199,254,740,991 后拒绝新预约。宿主、引擎和原有入口不变。独立 Python 对照在 3 种间隔下逐次核对 84 次操作的状态、版本和回执，包含 15 次过期或不匹配的序号和 9 次重放。
+
+两批各 6 对合成工作流，第二批反转顺序。每轮用一个 Python 进程，从首次预约到最终状态核对，逐次打开连接、核验部署并调用 CLI。记录配对耗时差的中位数，正值表示按笔发号较慢。建库和人的确认时间另计，未测。无关变更后，版本方案用独立预期模拟重新确认，再次查询并提交。只看到 `present` 不能自动批准。
+
+| 场景 | 提交次数，版本 → 序号 | 第一批 | 第二批 |
+| --- | --- | --- | --- |
+| 无干扰 | 3 → 3 | +0.58 ms | +1.25 ms |
+| 其他房间订后取消 | 7 → 5 | −11.49 ms | −10.44 ms |
+| 原样重订，拒绝旧取消 | 5 → 5 | +6.59 ms | +4.55 ms |
+
+The [ticket example](README.md#cancel-the-booking-you-reviewed) saves two calls after unrelated changes. It also stores more data. In the three cases above, request and response bytes in receipts grew by 181, 257 and 259 bytes respectively. The whole-store check can reject a stale request before starting Mica. Tickets require application evaluation. The example assumes one continuous store with fixed rules. It does not migrate existing calendars or provide access control.
 
 ## 显式状态迁移 / Explicit state migration
 

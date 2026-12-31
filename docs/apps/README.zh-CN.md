@@ -126,6 +126,27 @@ printf '%s' '{"op":"cancel","id":"b"}' | python3 "$host" submit "$store" late --
 
 带条件的回执额外包含 `if_revision`。重试必须保留原请求号、原字节和原条件。宿主先核对已提交的回执，即使成功操作本身推进了版本，也会返回原答复。只读 `receipt` 仍按请求号和原字节取回历史结果。
 
+## 只取消核对过的那笔预约
+
+如果其他房间的变化不影响取消决定，可在**新库**中使用[按笔发号的入口](../../examples/transactions/tickets/main.mica)。它沿用现有宿主和[预约准入规则](../../examples/apps/booking/rules.mica)。构建 CLI 后，在仓库根目录单独运行下面的例子。
+
+```sh
+(
+  store=$(mktemp -d)/tickets.sqlite
+  host=examples/transactions/host.py
+  set -- examples/transactions/tickets/main.mica examples/apps/booking/rules.mica
+  python3 "$host" init "$store" "$@"
+  printf '%s' '{"action":{"op":"book","id":"a","room":"A","start":0,"end":15}}' | python3 "$host" submit "$store" r1 "$@"
+  printf '%s' '{"action":{"op":"get","id":"a"}}' | python3 "$host" submit "$store" r2 "$@"
+  printf '%s' '{"action":{"op":"book","id":"b","room":"B","start":0,"end":15}}' | python3 "$host" submit "$store" r3 "$@"
+  printf '%s' '{"action":{"op":"cancel","id":"a"},"ticket":1}' | python3 "$host" submit "$store" r4 "$@"
+)
+```
+
+第 1 版查询返回 `present`、序号 1、房间 A 和起止分钟 0、15。房间 B 获得序号 2 后，仍可在第 3 版取消 A 的原预约。只有预约成功才发号。即使预约簿一度清空，原样重订也会获得新号。取消时缺号、过期或与预约 ID 不符会失败，不写回执。已提交的取消用原请求号、原字节重试，仍返回原答复。
+
+查询用新请求号。提交时带上实际核对过的 `ticket`，不要猜号或自动换成最新序号。序号只在同一库的连续历史中标识一笔预约，访问权限仍由宿主决定。不可跨库、跨备份恢复或跨规则沿用。此入口有独立状态格式，尚无升级核验。决定依赖整个库时仍应使用[版本条件](#只修改刚刚查看的版本)。运行 `python3 tests/apps/e2e.py BookingTickets` 可连同 [Mica 测试](../../examples/transactions/tickets/tests.mica)一起复核。
+
 ## 保留预约并更换规则
 
 接上面的例子，第 3 版只剩预约 `b`。两笔相邻预约即使都能查到，也可能违反新的 20 分钟间隔。[带核对的入口](../../examples/transactions/checked/main.mica)在一次 Mica 执行中，用候选规则的 `apply` 逐笔重放所有有效预约。出现无效记录、重复 ID 或冲突就停止，保留原规则和数据。
