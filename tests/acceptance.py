@@ -2939,8 +2939,7 @@ return report(run,g,a,"quote_wide")"""
         from hashlib import sha256
 
         def baseline(source, data):
-            return json.loads(sp.check_output([*self.args, "run", "-e",
-                              source + '\njsonl.report("quote_wide")'], input=data))
+            return json.loads(self.inline(source + '\njsonl.report("quote_wide")', data))
 
         usage = (ROOT / "examples/usage.jsonl").read_bytes()
         group = "jsonl.group_by(.tool,.units,.sum,all)"

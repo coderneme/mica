@@ -1440,7 +1440,7 @@ return report(run, tools)'
 | 检查阶段耗时至少 50 毫秒的事件 | 4 | 5 | 3 |
 | 耗时至少 100 毫秒的失败测试 | 4 | 4 | 3 |
 
-运行 `python3 examples/filters.py` 可将[两种顺序与 Python 对照](examples/filters.py)。测试数据在 [ci.jsonl](examples/ci.jsonl) 上追加了一次耗时 9,000 毫秒的通过记录。[这三组结果](evidence/filters.json)单独记录，不计入 30 道练习。三份输入各试四种条件组合，12 次运行都通过参数传入源码，省去了对同一个临时脚本文件的 12 次写入。
+运行 `python3 examples/filters.py` 可将[两种顺序与 Python 对照](examples/filters.py)。测试数据在 [ci.jsonl](examples/ci.jsonl) 上追加了一次耗时 9,000 毫秒的通过记录。[这三组结果](evidence/filters.json)单独记录，不计入 30 道练习。每份输入只启动一个 Mica 进程，批量运行四段脚本。每段脚本独立扫描输入。宿主核对输入摘要、脚本编号和顺序，再把两种筛选顺序的结果与 Python 对照。
 
 **已经在用 Python 进程？** 处理这几份输入时，直接调用[这个函数](examples/count_filtered.py)更快。如果每次都要启动一条命令，可以[比较两种启动方式](#启动命令还是调用函数)。
 

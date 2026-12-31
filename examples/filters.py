@@ -4,12 +4,12 @@ from pathlib import Path
 import subprocess as sp
 import tempfile
 
-from contrasts import EXTRA, extend
+from contrasts import EXTRA, extend, run_fixed
 from peak_batch import BIN, HERE
 from tasks import rank
 
 
-def compare(folder, source, text, word, number, lower, key):
+def compare(folder, source, text, word, number, lower, key, *, batch=True):
     data = (HERE / source).read_bytes()
     # Include a slow passing attempt so the time condition alone gives a wrong answer.
     if source == "ci.jsonl":
@@ -28,14 +28,19 @@ def compare(folder, source, text, word, number, lower, key):
         lines.extend([f"out = jsonl.count_by({stream}, .{key}, 5)", "return report(run, out)"])
         return "\n".join(lines) + "\n"
 
-    def run(code):
-        return json.loads(sp.check_output([BIN, "--home", folder, "run", "-e", code], input=data))
-
-    text_only = run(script(exact))
-    number_only = run(script(minimum))
     code = script(exact, minimum)
-    both = run(code)
-    reverse = run(script(minimum, exact))
+    # Four independent scans of one fixture. Keep a separate-process
+    # comparison for the serial walkthrough.
+    cases = [("text", script(exact), data), ("number", script(minimum), data),
+             ("both", code, data), ("reverse", script(minimum, exact), data)]
+    if batch:
+        reports = run_fixed(folder, cases)
+    else:
+        cmd = [BIN, "--home", folder, "run", "-e"]
+        reports = {name: json.loads(sp.check_output([*cmd, rule], input=raw))
+                   for name, rule, raw in cases}
+    text_only, number_only = reports["text"], reports["number"]
+    both, reverse = reports["both"], reports["reverse"]
     if both != reverse or any(both[k] != v for k, v in expected.items()):
         raise ValueError(f"filter order or Python mismatch on {source}")
     if any(x["top"] == both["top"] for x in (text_only, number_only)):
@@ -44,11 +49,11 @@ def compare(folder, source, text, word, number, lower, key):
                 at_least_only=number_only["matched"], both=both)
 
 
-def report(folder):
+def report(folder, *, batch=True):
     return dict(added_test_rows=EXTRA["test"], cases=[
-        compare(folder, "files.jsonl", "extension", "js", "bytes", 4096, "path"),
-        compare(folder, "usage.jsonl", "stage", "check", "duration_ms", 50, "tool"),
-        compare(folder, "ci.jsonl", "status", "failed", "duration_ms", 100, "signature"),
+        compare(folder, "files.jsonl", "extension", "js", "bytes", 4096, "path", batch=batch),
+        compare(folder, "usage.jsonl", "stage", "check", "duration_ms", 50, "tool", batch=batch),
+        compare(folder, "ci.jsonl", "status", "failed", "duration_ms", 100, "signature", batch=batch),
     ])
 
 

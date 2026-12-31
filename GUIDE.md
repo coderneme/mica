@@ -1440,7 +1440,7 @@ The [reader](src/stream/records.rs) checks every selected column, even when the 
 | Check stage events of at least 50 ms | 4 | 5 | 3 |
 | Failed tests of at least 100 ms | 4 | 4 | 3 |
 
-Run `python3 examples/filters.py` to [compare both orders with Python](examples/filters.py). The test input adds one passing 9,000 ms attempt to [ci.jsonl](examples/ci.jsonl). The [three comparisons](evidence/filters.json) are separate from the 30 practice questions. Four variants on each input now pass the source directly, removing 12 writes to one temporary script file.
+Run `python3 examples/filters.py` to [compare both orders with Python](examples/filters.py). The test input adds one passing 9,000 ms attempt to [ci.jsonl](examples/ci.jsonl). The [three comparisons](evidence/filters.json) are separate from the 30 practice questions. For each input, one Mica process runs four scripts in a batch. Each script scans the input independently. The host checks the input digests, script IDs and order, then compares both filter orders with the Python result.
 
 **Already inside Python?** Keep the [function](examples/count_filtered.py) in that process for these inputs. If each query starts a command, [compare the two launch costs](#one-command-or-a-function-call).
 

@@ -736,7 +736,8 @@ jsonl.sum_by(.suite,.saved,all)"""
 
         data = json.loads(read("evidence/filters.json"))
         with tempfile.TemporaryDirectory() as tmp:
-            self.assertEqual(report(Path(tmp)), data)
+            batch = os.environ.get("MICA_TEST_SERIAL") != "1"
+            self.assertEqual(report(Path(tmp), batch=batch), data)
             self.assertEqual({p.name for p in Path(tmp).iterdir()}, {".scan-0.lock"})
             script = Path(tmp) / "filter.mica"
             for case in data["cases"]:
@@ -773,7 +774,7 @@ jsonl.sum_by(.suite,.saved,all)"""
             self.assertIn(f'python3 {data["driver"]}', doc)
             self.assertIn(f"jq -nc '{query('usage.jsonl')}' < examples/usage.jsonl", doc)
             self.assertIn(query("usage.jsonl", groups=True).split("| to_entries\n")[1], doc)
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, walkthrough_session(tmp) as send:
             for case, row in zip(variants(), rows, strict=True):
                 name, variant, raw, script, args = case
                 self.assertEqual((name, variant), (row["input"], row["variant"]))
@@ -781,7 +782,12 @@ jsonl.sum_by(.suite,.saved,all)"""
                 self.assertEqual(query(name, groups=True), data["with_groups"][name])
                 self.assertEqual(sha256(raw).hexdigest(), row["input_sha256"])
                 expected = answers(raw, args)
-                out = sp.check_output([BIN, "--home", tmp, "run", "-e", script], input=raw)
+                # Keep both measured inputs on the standalone path. Compare
+                # the exact output bytes for each additional ranking as well.
+                if send is None or variant in ("original", "repeated"):
+                    out = sp.check_output([BIN, "--home", tmp, "run", "-e", script], input=raw)
+                else:
+                    out = send(f"{name}.{variant}", raw, script=script)
                 self.assertEqual(out, expected["mica"])
                 summary = json.loads(out)
                 for key in ("top", "rows", "matched", "groups"):
