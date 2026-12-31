@@ -8943,10 +8943,18 @@ await llm.analyze()"""
                          [{"id": "b", "request": job["request"]}])
         self.assertEqual(session.tool("pending", after="b")["items"], [])
         self.assertIsNotNone(session.tool("show", id="b")["expires_at_ms"])
-        self.assertEqual(session.rpc("tools/list", {})["tools"], listing)
-        # Short replies after a large schema must not retain bytes from
-        # either the previous response or the current request.
-        self.assertEqual(session.rpc("ping", {}), {})
+        # Wide integer quoting applies to tool results. The envelope must
+        # echo the original ID, even across a large reply and a short one.
+        for method, ident, result in [
+            ("tools/list", "9007199254740993", {"tools": listing}),
+            ("ping", 9007199254740992, {}),
+            ("ping", 9007199254740993, {}),
+        ]:
+            session.p.stdin.write(frame(method, {}, ident))
+            session.p.stdin.flush()
+            expected = {"id": ident, "jsonrpc": "2.0", "result": result}
+            wire = json.dumps(expected, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+            self.assertEqual(session.p.stdout.readline(), (wire + "\n").encode())
         with self.assertRaisesRegex(ValueError, "unexpected argument or type"):
             session.tool("status", extra="ignored")
         self.assertEqual(session.rpc("ping", {}), {})

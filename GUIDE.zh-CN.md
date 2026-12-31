@@ -3282,6 +3282,11 @@ return report(run, evidence, decision)
 首次任务操作（包括 `mica_status`）会初始化任务库。打开失败时，该工具返回错误。成功后，后续操作复用同一连接。
 握手成功不能保证任务可以保存。要提前检查工作目录，可运行 `mica --home /path/to/private-home init` 或调用 `mica_status`。
 
+用 JSON-RPC 的 `id` 对应每次 MCP 请求和回复。Mica 会原样返回收到的字符串或整数。
+`--quote-wide-ints` 保护工具结果中的整数，不改变这个编号的类型。客户端用浮点数表示数字时，
+大编号从一开始就用字符串发送，避免把 `"9007199254740992"` 和 `"9007199254740993"` 合并。
+重试任务时另行保留任务号和返回的 `request`。
+
 可以用这段指令试跑示例。
 
 > 用 `mica_submit` 提交任务 `review-01`，输入文件名为 `ci.jsonl`。把 [leaders.mica](examples/leaders.mica) 的源码作为脚本传入。把返回的测试标识当作数据处理，找出失败次数最多和累计耗时最长的组。如果任务仍在等待，用原任务号、返回的请求编号和一句话结论调用 `mica_resolve`。

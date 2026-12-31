@@ -9,7 +9,7 @@ use crate::{
 };
 use anyhow::{bail, ensure, Context, Result};
 use mica_runtime::{JsonIntegers, PartList, PartialList, MAX_PARTS};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{json, Value};
 use std::io::{BufRead, Read, Write};
 use std::os::unix::{
@@ -106,75 +106,114 @@ const TOOLS: &[Tool] = &[
     },
 ];
 
-fn approved_input(mut schema: Value) -> Value {
-    schema["type"] = json!(["string", "array", "object"]);
-    schema["required"] = json!(["partials"]);
-    schema["additionalProperties"] = json!(false);
-    schema["properties"] = json!({"partials":{
-        "type":"array","minItems":1,"maxItems":MAX_PARTS,
-        "description":"Saved all group_by receipts for totals(.sum,.count).",
-        "items":{"type":"object","required":["id","request"],"additionalProperties":false,
-        "properties":{"id":property("id"),"request":property("request")}}
-    },"coverage":{
-        "type":"object","required":["field","first","last"],"additionalProperties":false,
-        "description":"Inclusive range in quote_wide.",
-        "properties":{"field":{"type":"string"},"first":{"type":["integer","string"]},"last":{"type":["integer","string"]}}
-    }});
+// Move completed subtrees into the schema. Passing a Value back through
+// json! would serialize all of its fields again.
+fn object(required: &[&str], properties: Value) -> Value {
+    let mut schema = json!({"type":"object","required":required,"additionalProperties":false});
+    schema["properties"] = properties;
     schema
 }
 
+fn list(items: Value, max: usize) -> Value {
+    let mut schema = json!({"type":"array","minItems":1,"maxItems":max});
+    schema["items"] = items;
+    schema
+}
+
+fn properties(names: &[&str]) -> Value {
+    let mut props = json!({});
+    for &name in names {
+        props[name] = property(name);
+    }
+    props
+}
+
+fn described(mut schema: Value, text: &str) -> Value {
+    schema["description"] = Value::from(text);
+    schema
+}
+
+fn approved_input(part: Value) -> Value {
+    let keys = &["id", "request"];
+    let receipt = object(keys, properties(keys));
+    let partials = described(
+        list(receipt, MAX_PARTS),
+        "Saved all group_by receipts for totals(.sum,.count).",
+    );
+    let coverage = object(
+        &["field", "first", "last"],
+        json!({
+            "field":{"type":"string"},
+            "first":{"type":["integer","string"]},
+            "last":{"type":["integer","string"]}
+        }),
+    );
+
+    let mut schema = list(part, MAX_PARTS);
+    schema["type"] = json!(["string", "array", "object"]);
+    schema["required"] = json!(["partials"]);
+    schema["additionalProperties"] = json!(false);
+    schema["properties"]["partials"] = partials;
+    schema["properties"]["coverage"] = described(coverage, "Inclusive range in quote_wide.");
+    schema
+}
+
+fn flag(description: &str) -> Value {
+    described(json!({"type":"boolean","default":false}), description)
+}
+
+fn bindings(description: &str) -> Value {
+    described(
+        json!({"type":"array","items":{"type":"string"}}),
+        description,
+    )
+}
+
+fn pattern(regex: &str) -> Value {
+    json!({"type":"string","pattern":regex})
+}
+
+const DIGEST_PATTERN: &str = "^[0-9A-Fa-f]{64}$";
+
 fn property(key: &str) -> Value {
     let help = match key {
-        "from_partials" => {
-            // Both locations use the same job objects in mica_check. Keep
-            // the reference local to this one tool's input schema.
-            return json!({
-                "type":"object","description":"Full quote_wide group_by for totals. With pin and requests, merge pins both programs. Pass all request IDs.",
-                "required":["script"],"additionalProperties":false,
-                "properties":{"script":{"type":"string"},"args":{"type":"array","items":{"type":"string"}},
-                  "merge":{"type":"object","required":["id"],"additionalProperties":false,
-                    "properties":{"id":property("id"),"ttl_seconds":property("ttl_seconds")}},
-                  "requests":{"type":"array","minItems":1,"maxItems":MAX_BATCH_JOBS,
-                    "items":{"$ref":"#/properties/requests/items"}}}
+        "from_partials" | "from_select" => {
+            let mut props = json!({
+                "script":{"type":"string"},
+                "args":{"type":"array","items":{"type":"string"}}
             });
+            let description = if key == "from_partials" {
+                props["merge"] = object(&["id"], properties(&["id", "ttl_seconds"]));
+                // Both locations use the same job objects in mica_check.
+                props["requests"] = list(
+                    json!({"$ref":"#/properties/requests/items"}),
+                    MAX_BATCH_JOBS,
+                );
+                "Full quote_wide group_by for totals. With pin and requests, merge pins both programs. Pass all request IDs."
+            } else {
+                props["quote_wide_ints"] = json!({"type":"boolean","default":false});
+                props["preserve_matches"] = flag("Keep downstream matches and required rows.");
+                "Upstream jsonl.select. Fields describe its input."
+            };
+            return described(object(&["script"], props), description);
         }
-        "from_select" => {
-            return json!({
-                "type":"object","description":"Upstream jsonl.select. Fields describe its input.",
-                "required":["script"],"additionalProperties":false,
-                "properties":{"script":{"type":"string"},"args":{"type":"array","items":{"type":"string"}},
-                  "quote_wide_ints":{"type":"boolean","default":false},
-                  "preserve_matches":{"type":"boolean","default":false,
-                    "description":"Keep downstream matches and required rows."}}
-            })
-        }
-        "args" => {
-            return json!({
-                "type":"array","items":{"type":"string"},
-                "description":"k=v, k@sha256=v or k@report=id:request."
-            })
-        }
-        "jobs" => {
-            return json!({
-                "type":"array", "minItems":1, "maxItems":MAX_BATCH_JOBS,
-                "description":"Unique IDs. Independent commits.",
-                "items":{"type":"object","required":["id","input"],"additionalProperties":false,
-                         "properties":{"id":property("id"),"input":property("input"),
-                                       "input_sha256":property("input_sha256"),"request":property("request")}}
-            })
-        }
-        "requests" => {
-            let digest = json!({"type":"string","pattern":"^[0-9A-Fa-f]{64}$"});
-            return json!({
-                "type":"array","minItems":1,"maxItems":MAX_BATCH_JOBS,
-                "description":"Pin and predict IDs from digests or receipts.",
-                "items":{"type":"object","required":["id","input"],"additionalProperties":false,
-                    "properties":{"id":property("id"),"ttl_seconds":property("ttl_seconds"),
-                        "input_sha256":digest,
-                        "input":approved_input(json!({"minItems":1,"maxItems":MAX_PARTS,
-                            "items":{"type":"object","required":["input","input_sha256"],
-                                "additionalProperties":false,"properties":{"input":{"type":"string"},"input_sha256":digest}}}))}}
-            });
+        "args" => return bindings("k=v, k@sha256=v or k@report=id:request."),
+        "jobs" | "requests" => {
+            let (props, description) = if key == "jobs" {
+                (
+                    properties(&["id", "input", "input_sha256", "request"]),
+                    "Unique IDs. Independent commits.",
+                )
+            } else {
+                let mut props = properties(&["id", "ttl_seconds"]);
+                let mut part = json!({"input":{"type":"string"}});
+                part["input_sha256"] = pattern(DIGEST_PATTERN);
+                props["input"] = approved_input(object(&["input", "input_sha256"], part));
+                props["input_sha256"] = pattern(DIGEST_PATTERN);
+                (props, "Pin and predict IDs from digests or receipts.")
+            };
+            let items = object(&["id", "input"], props);
+            return described(list(items, MAX_BATCH_JOBS), description);
         }
         "workers" => {
             return json!({
@@ -182,39 +221,27 @@ fn property(key: &str) -> Value {
             })
         }
         "input" => "File in inputs/.",
-        "pin" => {
-            return json!({"type":"boolean","default":false,
-            "description":"Hold program or merge pair until next check."})
-        }
+        "pin" => return flag("Hold program or merge pair until next check."),
         "program_sha256" => {
-            return json!({"type":"string","pattern":"^[0-9A-Fa-f]{64}$",
-            "description":"Session pin. Omit script and args."})
+            return described(pattern(DIGEST_PATTERN), "Session pin. Omit script and args.")
         }
         "review_sha256" => {
-            return json!({"type":"string","pattern":"^(job:)?[0-9A-Fa-f]{64}$",
-                "description":"Hash [id,request,summary,answer]. job: adds input,expires_at_ms before summary. Compact UTF-8 JSON, sorted keys, quote_wide."})
+            return described(
+                pattern("^(job:)?[0-9A-Fa-f]{64}$"),
+                "Hash [id,request,summary,answer]. job: adds input,expires_at_ms before summary. Compact UTF-8 JSON, sorted keys, quote_wide.",
+            )
         }
-        "confirm_review" => {
-            return json!({"type":"boolean","default":false,
-                "description":"Return the verified review_sha256."})
-        }
-        "input_sha256" => {
-            return json!({"type":"string","pattern":"^[0-9A-Fa-f]{64}$",
-                "description":"Approved bytes."})
-        }
+        "confirm_review" => return flag("Return the verified review_sha256."),
+        "input_sha256" => return described(pattern(DIGEST_PATTERN), "Approved bytes."),
         "script" => "Default waits on the top 5 failure signatures.",
         "fields" => "JSONL fields like .k:text,.n:int",
         "same_plan" => "Trusted source. Handoffs also need from_same_plan.",
         "from_same_plan" => "Trusted producer source.",
         "same_args" | "from_same_args" => {
-            return json!({"type":"array","items":{"type":"string"},
-                "description":"Trusted bindings or NAME@digest=HEX for an inline value."})
+            return bindings("Trusted bindings or NAME@digest=HEX for an inline value.")
         }
-        "request" => return json!({"type":"string","pattern":"^[0-9a-f]{64}$"}),
-        "receipt_only" => {
-            return json!({"type":"boolean","default":false,
-            "description":"Only id, request, state and created."})
-        }
+        "request" => return pattern("^[0-9a-f]{64}$"),
+        "receipt_only" => return flag("Only id, request, state and created."),
         "answer" => "Text or positions like [1,3] with job: review. 1-4096 bytes.",
         "after" => "Exclusive ID.",
         "limit" => {
@@ -222,52 +249,78 @@ fn property(key: &str) -> Value {
                 "type":"integer", "minimum":1, "maximum":100, "default":100
             })
         }
-        "details" => {
-            return json!({
-                "type":"boolean", "default":false,
-                "description":"Full jobs up to 24 KiB. Pass next_after as after until null."
-            })
-        }
+        "details" => return flag("Full jobs up to 24 KiB. Pass next_after as after until null."),
         "ttl_seconds" => {
             return json!({
                 "type":"integer", "minimum":1, "maximum":604800,
                 "description":"From submit."
             })
         }
-        "id" => return json!({"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_.-]{0,79}$"}),
+        "id" => return pattern("^[A-Za-z0-9][A-Za-z0-9_.-]{0,79}$"),
         _ => unreachable!("unknown tool argument"),
     };
-    json!({"type":"string","description":help})
+    described(json!({"type":"string"}), help)
 }
 
-fn tools() -> Value {
-    TOOLS
-        .iter()
-        .map(|tool| {
-            let mut props = json!({});
-            for key in tool.keys() {
-                props[key] = if tool.name == "mica_check" && key == "script" {
-                    json!({"type":"string","description":"Mica source."})
-                } else if tool.name == "mica_submit" && key == "input" {
-                    let mut input = approved_input(json!({"minItems":1,"maxItems":MAX_PARTS,
-                       "description":"File in inputs/, ordered files (format 4) or receipts. input_sha256 covers the list.",
-                       "items":{"type":"object","required":["input"],"additionalProperties":false,
-                         "properties":{"input":property("input"),"input_sha256":property("input_sha256")}}}));
-                    let partials = &mut input["properties"]["partials"];
-                    partials["type"]=json!(["array","string"]);
-                    partials["pattern"]=json!("^checked$");
-                    partials["description"]=json!("Saved receipts or 'checked' with the merge program_sha256 and request.");
-                    input
-                } else {
-                    property(key)
-                };
-            }
-            let mut item = json!({"name":tool.name, "description":tool.description,
-               "inputSchema":{"type":"object", "required":tool.required, "additionalProperties":false}});
-            item["inputSchema"]["properties"] = props;
-            item
-        })
-        .collect()
+// Encode one tool at a time into the existing reply buffer. The session
+// still writes only complete frames, with no cached schema between calls.
+impl Serialize for Tool {
+    #[cold]
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut props = json!({});
+        for key in self.keys() {
+            props[key] = if self.name == "mica_check" && key == "script" {
+                described(json!({"type":"string"}), "Mica source.")
+            } else if self.name == "mica_submit" && key == "input" {
+                let part = object(&["input"], properties(&["input", "input_sha256"]));
+                let mut input = approved_input(part);
+                input["description"] = json!("File in inputs/, ordered files (format 4) or receipts. input_sha256 covers the list.");
+                let partials = &mut input["properties"]["partials"];
+                partials["type"] = json!(["array", "string"]);
+                partials["pattern"] = json!("^checked$");
+                partials["description"] =
+                    json!("Saved receipts or 'checked' with the merge program_sha256 and request.");
+                input
+            } else {
+                property(key)
+            };
+        }
+        let mut item = json!({"name":self.name, "description":self.description});
+        item["inputSchema"] = object(self.required, props);
+        item.serialize(serializer)
+    }
+}
+
+// Field order follows the sorted JSON keys used by the wire format.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Reply {
+    Error(Value),
+    Success {
+        id: Value,
+        jsonrpc: &'static str,
+        result: Output,
+    },
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Output {
+    Json(Value),
+    Listing {
+        tools: &'static [Tool],
+    },
+    Call {
+        content: [Text; 1],
+        #[serde(rename = "isError")]
+        failed: bool,
+    },
+}
+
+#[derive(Serialize)]
+struct Text {
+    text: String,
+    r#type: &'static str,
 }
 
 fn batch_jobs(value: &Value) -> Result<Vec<Job>> {
@@ -558,9 +611,10 @@ fn invoke(
     }?;
     store.integers.encode(&value)
 }
-fn error(id: &Value, code: i32, msg: &str) -> Value {
-    json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":msg}})
+fn error(id: &Value, code: i32, msg: &str) -> Reply {
+    Reply::Error(json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":msg}}))
 }
+
 #[derive(Default, PartialEq)]
 enum Phase {
     #[default]
@@ -573,7 +627,7 @@ fn dispatch(
     req: Value,
     phase: &mut Phase,
     preflight: &mut Preflight,
-) -> Option<Value> {
+) -> Option<Reply> {
     let id = &req["id"];
     let Some(method) = req["method"].as_str() else {
         return Some(error(&Value::Null, -32600, "invalid request"));
@@ -602,17 +656,16 @@ fn dispatch(
             if jobs.integers() == JsonIntegers::QuoteWide {
                 instructions.push_str(" Tool results use decimal strings for integers outside ±(2^53 - 1). Compare integer fields exactly.");
             }
-            json!({"protocolVersion":version,"capabilities":{"tools":{"listChanged":false}},
-             "serverInfo":{"name":"mica","version":env!("CARGO_PKG_VERSION")},
-             "instructions":instructions})
+            Output::Json(json!({
+                "protocolVersion":version,
+                "capabilities":{"tools":{"listChanged":false}},
+                "serverInfo":{"name":"mica","version":env!("CARGO_PKG_VERSION")},
+                "instructions":instructions
+            }))
         }
-        "ping" => json!({}),
+        "ping" => Output::Json(json!({})),
         _ if *phase != Phase::Ready => return Some(error(id, -32002, "initialize first")),
-        "tools/list" => {
-            let mut result = json!({});
-            result["tools"] = tools();
-            result
-        }
+        "tools/list" => Output::Listing { tools: TOOLS },
         "tools/call" => {
             let Some(name) = params["name"].as_str() else {
                 return Some(error(id, -32602, "missing tool name"));
@@ -626,17 +679,21 @@ fn dispatch(
                 Ok(text) => (text, false),
                 Err(e) => (format!("{e:#}"), true),
             };
-            let mut result = json!({"content":[{"type":"text"}],"isError":failed});
-            result["content"][0]["text"] = Value::String(text);
-            result
+            Output::Call {
+                content: [Text {
+                    text,
+                    r#type: "text",
+                }],
+                failed,
+            }
         }
         _ => return Some(error(id, -32601, "method not found")),
     };
-    // Move the completed result into the envelope. Passing it through
-    // json! would copy every property and the full report text again.
-    let mut reply = json!({"jsonrpc":"2.0","id":id});
-    reply["result"] = result;
-    Some(reply)
+    Some(Reply::Success {
+        id: id.clone(),
+        jsonrpc: "2.0",
+        result,
+    })
 }
 
 pub fn stdio(home: &Path, wait: Duration, integers: JsonIntegers) -> Result<()> {

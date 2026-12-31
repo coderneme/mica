@@ -1,6 +1,6 @@
 //! Independent reports in an array or a short stdio session. Only an
 //! explicit session option lets a selection return rows to the host.
-use crate::{parts, plan, stream, InputSha256, JsonIntegers, MAX_PARTS};
+use crate::{input::Inline, parts, plan, stream, InputSha256, JsonIntegers, MAX_PARTS};
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -528,9 +528,10 @@ struct Receipt<'a> {
 impl<'a> Reply<'a> {
     // Full reports go directly into the private reply buffer. Return a
     // projection only when the host needs a different representation.
+    // All three projections can scan the complete, checked frame in place.
     fn run(
         id: &'a str,
-        mut raw: &[u8],
+        raw: &[u8],
         local: &plan::Local,
         options: SessionOptions,
         pins: Option<(&str, &str)>,
@@ -538,7 +539,7 @@ impl<'a> Reply<'a> {
     ) -> Result<Option<Self>> {
         match local {
             plan::Local::Report(plan) if options.rankings => {
-                let (summary, _) = stream::read_counted(&mut raw, plan, options.integers)?;
+                let (summary, _) = stream::summarize(&mut Inline(raw), plan, options.integers)?;
                 let Ranking { groups, top } = serde_json::from_str(&summary)?;
                 return Ok(Some(Self::Ranking { id, groups, top }));
             }
@@ -553,7 +554,7 @@ impl<'a> Reply<'a> {
         }
         // Use the same writer as a standalone run. The relay only parses
         // the envelope. Even a numeric report keeps its exact integers.
-        let bytes = stream::run_local(&mut raw, local, options.integers, None)?;
+        let bytes = stream::run_source(&mut Inline(raw), local, options.integers)?;
         let output_sha256 = options
             .receipts
             .then(|| InputSha256::of(&bytes).to_string());
@@ -789,6 +790,12 @@ mod tests {
         let source = "jsonl.sum_by(.tool,.units,1)";
         let raw = r#"{"tool":"编译 \"X\"","units":9007199254740991}
 {"tool":"编译 \"X\"","units":2}"#;
+        // Put the first multibyte key across a streaming read boundary.
+        // The session sees the complete frame, including the final row
+        // without a newline. Both paths must deliver the same bytes.
+        let pad = r#"{"tool":"other","units":0}"#;
+        let raw = format!("{pad:16383}\n{pad:16373}\n{raw}");
+        assert!(!raw.is_char_boundary(32768));
         let input_sha256 = InputSha256::of(raw.as_bytes()).to_string();
         for integers in [JsonIntegers::Numbers, JsonIntegers::QuoteWide] {
             let (program, digest) = crate::Program::compile_with_digest(source, &[], integers)?;

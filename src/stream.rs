@@ -237,7 +237,11 @@ pub fn run_local(
     }
 }
 
-fn run_source(reader: &mut dyn Source, local: &Local, integers: JsonIntegers) -> Result<Vec<u8>> {
+pub(crate) fn run_source(
+    reader: &mut dyn Source,
+    local: &Local,
+    integers: JsonIntegers,
+) -> Result<Vec<u8>> {
     match local {
         Local::Rows(rows) => select(reader, rows, integers),
         Local::Report(plan) => {
