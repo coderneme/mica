@@ -80,7 +80,7 @@ python3 tests/apps/compat.py
 
 [两次独立请求](results/independent.json) 对同一房间和时段都返回 booked。普通批量程序每次从空状态开始，继续保留这个行为。现在可以选择[本地事务宿主](README.zh-CN.md#跨进程共用一个预约簿)。[新入口](../../examples/transactions/main.mica)复用同一套预约规则和状态函数。原来的两次应用变更、合并版清单和 Rust 工具链没有改动。
 
-运行 `python3 tests/apps/e2e.py` 可复核原有 7 组检查和新增 7 组事务检查。交错测试在第一次求值完成后启动另一个独立进程，等其提交后继续。使用实际 Mica 结果和两个独立数据库连接。
+运行 `python3 tests/apps/e2e.py` 可复核原有 7 组检查和新增 8 组事务检查。交错测试在第一次求值完成后启动另一个独立进程，等其提交后继续。使用实际 Mica 结果和两个独立数据库连接。
 
 | 场景 | 核对结果 |
 | --- | --- |
@@ -91,4 +91,6 @@ python3 tests/apps/compat.py
 | 配置与拒绝 | 保留最短间隔。无效区间只留拒绝回执。未知操作、重复字段和部署变化均未改变状态或回执 |
 | 跨应用 | 另一份 Mica 程序用同一宿主累计整数。9,007,199,254,740,993 原样保存，溢出无提交，原请求号可用于随后有效输入 |
 
-The [local host](README.md#one-booking-across-processes) keeps state and a byte-exact receipt in one SQLite transaction. The 14 end-to-end groups include seven host transaction checks. Controlled interleavings cover stale writes and retries. Load, interruption during a write, remote services and delivery to third parties remain untested.
+另用没有 CLI 和应用源码的独立目录运行只读 `receipt` 查询。取消后能按原请求号和字节读回预约时的答复，未知号或不同字节被拒绝，数据库内容逐字节不变。跨构建复核中，`submit` 仍拒绝不同部署，`receipt` 返回原结果。这只验证了历史读回，未实现状态迁移。
+
+The [local host](README.md#one-booking-across-processes) keeps state and a byte-exact receipt in one SQLite transaction. The 15 end-to-end groups include eight host checks covering transactions and read-only receipt lookup. Controlled interleavings cover stale writes and retries. Load, interruption during a write, remote services and delivery to third parties remain untested.

@@ -64,10 +64,11 @@ def invoke(entry, mode, data=b""):
     return json.loads(proc.stdout)
 
 
-def connect(path):
+def connect(path, *, readonly=False):
     if path.is_symlink() or not path.is_file():
         raise ValueError("expected an existing local store")
-    return sqlite3.connect(path.absolute().as_uri() + "?mode=rw", uri=True,
+    mode = "ro" if readonly else "rw"
+    return sqlite3.connect(path.absolute().as_uri() + "?mode=" + mode, uri=True,
                            isolation_level=None, timeout=1)
 
 
@@ -110,10 +111,14 @@ def evaluate(entry, state, config, raw):
     return encode(value["state"]), value["result"]
 
 
-def submit(db, app, key, raw):
-    entry, identity = app
+def validate(key, raw):
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", key) or len(raw) > INPUT_LIMIT:
         raise ValueError("invalid request ID or size")
+
+
+def submit(db, app, key, raw):
+    entry, identity = app
+    validate(key, raw)
     # Require a single JSON value before inserting the unchanged bytes in the envelope.
     json.loads(raw.decode())
     for _ in range(3):
@@ -155,7 +160,19 @@ def main():
         else:
             cmd.add_argument("request_id")
         cmd.add_argument("sources", nargs="+", type=Path)
+    history = sub.add_parser("receipt", help="read a past response from the selected store only")
+    history.add_argument("store", type=Path)
+    history.add_argument("request_id")
     args = parser.parse_args()
+    if args.action == "receipt":
+        raw = sys.stdin.buffer.read(INPUT_LIMIT + 1)
+        validate(args.request_id, raw)
+        with closing(connect(args.store, readonly=True)) as db:
+            saved = receipt(db, args.request_id, raw)
+        if saved is None:
+            raise ValueError("no committed receipt for this request ID")
+        sys.stdout.buffer.write(saved)
+        return
     with application(args.sources) as app:
         if args.action == "init":
             initialize(args.store, app, args.config.encode())

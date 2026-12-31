@@ -87,6 +87,14 @@ printf '%s' "$b" | python3 "$host" submit "$store" r2 "$@"
 
 Booking `b` is one minute too close. After cancellation it succeeds under a fresh request ID. Retrying `r2` returns its historical conflict at revision 1. The live schedule still contains `b` at revision 3. Use a new request ID with `{"op":"get","id":"b"}` for a fresh lookup.
 
+To retrieve a lost response after a rebuild, use the standard-library host alone. Select the original trusted database and supply the exact request bytes. This command opens it read-only and needs no executable, application modules or deployment change.
+
+```sh
+printf '%s' "$b" | python3 "$host" receipt "$store" r2
+```
+
+This returns the original conflict at revision 1. An unknown ID or different bytes leave stdout empty and return an error. The answer describes that past decision only. It gives no evidence of current availability or permission to repeat an external write. New submissions still require the pinned deployment.
+
 - The store pins the CLI digest, module names and contents, and the host supplies fixed configuration at creation. Keep the files and executable immutable. Even a rebuild can change the digest. The example has no upgrade path. Opening a missing store for submission fails. Initialization checks the program and JSON syntax. Mica checks typed configuration and business rules when it evaluates a request.
 - One request ID identifies exact input bytes in this store. Changing whitespace counts as different input. IDs use 1–80 ASCII letters, digits, underscores or hyphens. Preserve the bytes and ID after a lost reply. Each successful evaluation stores a receipt, including a business refusal. Invalid requests and evaluation errors commit nothing. A retry returns the original result without evaluating again. The revision advances only on a change of state.
 - The host passes `{state, config, request}` to the pure program and accepts `{state, result}`. State starts as an empty list. The host evaluates outside the write transaction, then checks the receipt and revision under a SQLite write lock. A stale proposal must be evaluated again. At most three proposals are tried, with a one-second SQLite lock timeout per wait. State and receipt commit together before stdout. A busy store or repeated changes can require another submission.

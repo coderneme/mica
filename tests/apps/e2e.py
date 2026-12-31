@@ -173,8 +173,9 @@ class Transactions(unittest.TestCase):
         self.first, self.second = [row["input"]["ops"][0] for row in json.loads(
             (ROOT / "docs/apps/results/independent.json").read_bytes())]
 
-    def call(self, *args, data=b"", error=False):
-        cmd = [sys.executable, host.__file__, args[0], self.store, *args[1:], *self.sources]
+    def call(self, *args, data=b"", error=False, program=host.__file__):
+        sources = [] if args[0] == "receipt" else self.sources
+        cmd = [sys.executable, program, args[0], self.store, *args[1:], *sources]
         p = subprocess.run(cmd, input=data, capture_output=True, cwd=self.folder, timeout=10)
         if error:
             self.assertEqual((p.returncode, p.stdout), (1, b""))
@@ -216,6 +217,21 @@ class Transactions(unittest.TestCase):
         self.call("init", error=True)
         self.assertEqual(self.saved(), saved)
 
+    def test_history_without_an_installed_application(self):
+        raw = host.encode(self.first)
+        self.call("init")
+        original = self.request("r1", self.first, "booked", 1)
+        self.request("r2", {"op": "cancel", "id": "first"}, "cancelled", 2)
+        snapshot = self.store.read_bytes()
+        # A separate checkout with just the host, no CLI or application files.
+        reader = self.folder / "reader/examples/transactions/host.py"
+        reader.parent.mkdir(parents=True)
+        shutil.copyfile(host.__file__, reader)
+        self.assertEqual(self.call("receipt", "r1", data=raw, program=reader), original)
+        for key, data in [("unknown", raw), ("r1", raw + b" ")]:
+            self.call("receipt", key, data=data, error=True, program=reader)
+        self.assertEqual(self.store.read_bytes(), snapshot)
+        self.assertEqual(self.saved()[:2], (2, []))
 
     def test_same_host_preserves_exact_totals_and_rejects_overflow(self):
         entry = self.folder / "main.mica"
