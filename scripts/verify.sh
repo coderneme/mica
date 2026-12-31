@@ -77,7 +77,13 @@ case "$mode" in
     if [ "$extended" = true ]; then
         cargo test --locked "$@"
         cargo test --locked --bin mica "$@" -- --ignored --exact protocol::tests::slow_client_does_not_block_other_sessions
-    else
+    else (
+        # Keep the test profile overrides out of the release build.
+        if [ -z "${CARGO_PROFILE_TEST_DEBUG+x}" ]; then
+            set -- "$@" \
+                --config 'profile.test.package.mica-engine.debug="line-tables-only"' \
+                --config 'profile.test.package.mica-runtime.debug="line-tables-only"'
+        fi
         # Name the daily cases so new integration tests cannot join by discovery.
         cargo test --locked --lib --bin mica --example decision --example field_check \
             -p mica-engine -p mica-runtime "$@" -- --exact --test-threads=4 \
@@ -210,6 +216,7 @@ case "$mode" in
             program::tests::reuse_only_the_last_checked_source store::tests::reads_follow_state_changes store::tests::deadline_lookup \
             store::tests::reply_statement_reuse store::tests::confirmation_reuses_the_checked_summary \
             store::tests::replay_does_not_touch_other_jobs store::tests::submission_replay_and_expiry
+    )
     fi
     if [ "$parallel" = false ]; then
         check_dependencies
