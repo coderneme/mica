@@ -19,6 +19,8 @@ jsonl.sum_by(.extension, .bytes, 3)
 
 In [this build](examples/files.jsonl), one source map takes up more space than both JavaScript files combined. Try [the next build](examples/files-grown.jsonl) with the [same script](examples/size-short.mica). One file grew by 4 KiB. The counts are unchanged, and JavaScript now leads with **10,240 bytes**.
 
+**Development branch · applications**　Start with [build review](examples/apps/decision/main.mica) or [room booking](examples/apps/booking/main.mica). This branch adds a separate `mica app` entry. Released builds and ordinary scripts keep their existing interfaces. [Run, check and modify the applications](docs/apps/README.md).
+
 ## Quickstart
 
 Use a Unix shell, Rust 1.89 or newer, Cargo and a C compiler for bundled SQLite. The first build needs cached dependencies or network access. Hosts that provide SQLite can [build a smaller CLI](GUIDE.md#use-system-sqlite). Running Mica needs no API key.

@@ -1,0 +1,37 @@
+import rules;
+import state;
+import main;
+
+fn slot(id: text, room: text, start: int, end: int) -> Op {
+    return Op { op: "book", id: id, room: room, start: start, end: end };
+}
+
+test adjacent {
+    return !conflicts(slot("a","A",0,60), slot("b","A",60,1440));
+}
+
+test isolation {
+    let req: Request = Request { ops: [
+        slot("b","A",10,20), slot("a","B",10,20),
+        slot("b","B",30,50), slot("x","A",15,25), Op {op:"get", id:"x"}
+    ] };
+    return main(req) == Schedule {
+        events: ["booked","booked","duplicate","conflict","missing"], active: ["a","b"]
+    };
+}
+
+test released {
+    let req: Request = Request { ops: [
+        slot("a","A",0,1440), Op { op:"cancel", id:"a" }, slot("b","A",0,1440)
+    ] };
+    return main(req) == Schedule { events: ["booked","cancelled","booked"], active: ["b"] };
+}
+
+test rejected {
+    let first: Change = apply([], slot("x","A",60,60));
+    return first.event == "invalid" && !present(first.active,"x");
+}
+
+test empty {
+    return main(Request {ops: []}) == Schedule { events: [], active: [] };
+}

@@ -1,6 +1,6 @@
 # Application mode, development record
 
-Start at f57a14c668ac51e825480ddacd7264ba86f6a7c8 (0.23.0), a clean local tree on macOS 26.5 arm64, rustc and Cargo 1.92.0, Python 3.14.4. The supplied goal used an older snapshot. No change to the Rust engine, embedding crate, dependency graph, job database, MCP interface or short-script parser is necessary. The CLI owns an explicit application frontend. Removing this frontend and its CLI dispatch restores the old language without migrating data.
+Start at f57a14c668ac51e825480ddacd7264ba86f6a7c8 (0.23.0), a clean local tree with rustc and Cargo 1.92.0, Python 3.14.4. The supplied goal used an older snapshot. No change to the Rust engine, embedding crate, dependency graph, job database, MCP interface or short-script parser is necessary. The CLI owns an explicit application frontend. Removing this frontend and its CLI dispatch restores the old language without migrating data.
 
 The original `cargo run --offline --locked --release --example decision` returned `["clear","review","split"]`. The daily source checks passed (266 Rust tests plus the daily host checks). The supplied reference passed 23/23. Before implementation, `mica app check main.mica --allow stdin` exited 2 with "unrecognized subcommand 'app'". Legacy `mica check main.mica` exited 1 with "line 1: expected a tool call". The seven decision base cases all failed against the original CLI.
 

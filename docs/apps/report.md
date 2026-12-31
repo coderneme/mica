@@ -1,0 +1,67 @@
+# 应用开发版验收记录 / Application development build
+
+This branch starts at `f57a14c`. Its application compiler, runtime, standard operations, adapter and CLI remained identical for both policy changes. The public fixtures establish regression behavior only. [Usage](README.md) · [使用说明](README.zh-CN.md) · [Baseline](design.md) · [Cost protocol](evaluation.md)
+
+## 可复核的提交
+
+| 阶段 | 本地提交 | 实际变化 |
+| --- | --- | --- |
+| 基线 | `f57a14c668ac51e825480ddacd7264ba86f6a7c8` | 0.23.0，干净工作树。旧 CLI 拒绝 app，原审核例仍可运行 |
+| 冻结 | `4008100afaffa3bcd98b4e50e1a85fd0decc9b0c` | 独立前端、通用求值器、两款固定规则应用、检查器和对照 |
+| 审核上限 | `ccaf43d3166c06469efb8b03ba806f4a0faa3b25` | 两份 .mica，增加 20 行，删除 6 行 |
+| 预约间隔 | `086875bc135e253c92abcbfb8d96e89b425f9be6` | 四份 .mica，增加 36 行，删除 10 行 |
+
+[冻结清单](results/freeze.json) 覆盖 Rust 源码、构建配置、依赖锁、适配器、检查器、对照和可执行文件。两次变更后均执行 `python3 tests/apps/measure.py freeze | cmp - target/app-audit/freeze.json` 与首次留存的清单比较，一致。默认发布配置 CLI 的 SHA-256 为 `e34fea8a065aaa5a0408605c30b9e93e146c39f3883ef6fc14f1245711156961`。这是本机一次构建的身份。文档、快照、兼容回放与评测工具在两个变更区间外单独交付。包含 Git 历史时可复查以下范围。
+
+```sh
+git diff --stat 4008100 ccaf43d
+git diff --stat ccaf43d 086875b
+python3 tests/apps/check.py scope 4008100 ccaf43d examples/apps/decision
+python3 tests/apps/check.py scope ccaf43d 086875b examples/apps/booking
+python3 tests/apps/check.py scope 4008100 086875b examples/apps/decision examples/apps/booking
+```
+
+源码包也带有[初版审核](../../tests/apps/before/decision/main.mica)、[初版预约](../../tests/apps/before/booking/main.mica)、[新版审核](../../examples/apps/decision/main.mica)、[新版预约](../../examples/apps/booking/main.mica) 和 [Python 初版](../../tests/apps/reference_base.py)、[Python 变更版](../../tests/apps/reference.py)。`python3 tests/apps/replay.py` 使用同一份二进制重放两版和独立预期。
+
+## 运行和反例
+
+| 验收 | 结果 |
+| --- | --- |
+| 原例 | `cargo run --offline --locked --release --example decision` 依次为 clear、review、split。原样例未改 |
+| 基础 | [Mica 与 Python 各 14/14](results/base.json)。[应用测试](results/base-tests.jsonl) 共 8 项 |
+| 变更前 | 新增用例 [1/9](results/before-changes.log)。D11 因未知字段拒绝，尚未实现上限校验 |
+| 审核 | [首次静态失败](results/decision-red.json) 后，审核 11/11。两个合格文件，默认 split，配置 2 变为 review。连同基础预约共 [18/18](results/decision-stage.json) |
+| 预约 | [缺少 gap](results/booking-red.json) 后改动入口、规则和状态。签名变更暴露 [旧调用少一个参数](results/booking-impact-red.json)。修正两处测试调用后，先订早场和先订晚场、恰好等于下限、取消后重订均通过 |
+| 最终 | [Mica 与 Python 各 23/23](results/final.json)，含 14 项原行为和 9 项变更。原包黑盒检查器也为 23/23。[审核测试](results/decision-tests.json) 5 项，[预约测试](results/booking-tests.json) 9 项 |
+| 局部维护 | [签名和依赖](results/context.json)、[展开正文](results/expanded.json)、[受影响测试](results/impact.json)。加入约 19 KB 的不相关模块，默认上下文未包含它。把房间比较替换为 true 后，完整测试拒绝错误版本 |
+| 失败交付 | [诊断样本](results/diagnostics.json) 中 D07 在第七行拒交，D11 由应用明确拒绝零上限。未授权 stdin、文件、网络、进程和模型都无法执行。超预算、类型不符、未定义名、重复输入字段、溢出均拒交 |
+| 预算 | 最小双倍函数在深度 2、7 步、1 字节输入、2 字节输出及精确源码大小时通过。逐项减一均失败。失败无 stdout。profile 只用于确定边界 |
+| 兼容 | [基线和最终日常结果](results/daily.json) 均通过 266 项 Rust 和 204 项宿主检查。另用[跨版本回放](results/compat.json)确认基线创建的等待任务删除临时原件后可恢复。重复答复不会重写，冲突被拒绝，旧版可读回已提交答案 |
+
+## 实际执行命令
+
+在有依赖缓存的检出目录中运行。最后一条单独构建基线，需要本地 Git 历史。原有日常集合按名称选择，因此新测试另行运行。
+
+```sh
+export CARGO_NET_OFFLINE=true CARGO_BUILD_JOBS=4 RUST_TEST_THREADS=4
+sh scripts/verify.sh source
+cargo build --offline --locked --release -p mica-runtime --lib --no-default-features
+cargo build --offline --locked --release --example control
+python3 tests/apps/e2e.py
+python3 tests/apps/check.py run -- python3 tests/apps/adapter.py
+python3 tests/apps/check.py run -- python3 tests/apps/reference.py
+python3 tests/apps/replay.py
+python3 tests/apps/score_test.py
+python3 tests/apps/score.py
+python3 tests/apps/compat.py
+```
+
+全部通过。端到端脚本包含 7 组测试，计量脚本另有 2 组离线算术自测。未运行扩展套件、第三方语言横评、真实模型、付费服务或真实业务负载。
+
+## 时间与未测项
+
+每个公开用例启动新进程。首次采集 23 项合计 Mica 162.94 ms、Python 705.88 ms。[另一次回放](results/replay.json) 为 232.00 和 1,097.47 ms。两次结果均计入请求编码、进程启动、执行和核验，排除构建、编写、工具学习、人工修正和模型等待。两种语言的解释器与启动路径不同，样本太少，不能用来预测完整变更成本。真实 Agent 的首次正确率、修复率、读写 Token、费用、介入次数与交付总时间均[未测](results/agent.json)。
+
+## 下一项失败
+
+[两次独立请求](results/independent.json) 对同一房间和时段都返回 booked。当前语义每次从空状态开始。下个版本需要以同一份规则，在有宿主事务的持久状态上仅接受一次，且重复请求不产生第二次写入。本次没有引入数据库、HTTP 服务或额外授权。

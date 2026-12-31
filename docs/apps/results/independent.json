@@ -1,0 +1,44 @@
+[
+  {
+    "input": {
+      "ops": [
+        {
+          "op": "book",
+          "id": "first",
+          "room": "A",
+          "start": 0,
+          "end": 15
+        }
+      ]
+    },
+    "result": {
+      "active": [
+        "first"
+      ],
+      "events": [
+        "booked"
+      ]
+    }
+  },
+  {
+    "input": {
+      "ops": [
+        {
+          "op": "book",
+          "id": "second",
+          "room": "A",
+          "start": 0,
+          "end": 15
+        }
+      ]
+    },
+    "result": {
+      "active": [
+        "second"
+      ],
+      "events": [
+        "booked"
+      ]
+    }
+  }
+]

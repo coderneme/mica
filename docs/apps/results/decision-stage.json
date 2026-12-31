@@ -1,0 +1,553 @@
+{
+  "stage": "decision",
+  "samples": [
+    {
+      "language": "mica",
+      "id": "D01",
+      "passed": true,
+      "exit": 0,
+      "stdout_bytes": 21,
+      "stderr_bytes": 0,
+      "output": {
+        "decision": "clear"
+      },
+      "elapsed_ns": 6984625
+    },
+    {
+      "language": "python",
+      "id": "D01",
+      "passed": true,
+      "exit": 0,
+      "stdout_bytes": 22,
+      "stderr_bytes": 0,
+      "output": {
+        "decision": "clear"
+      },
+      "elapsed_ns": 29987500
+    },
+    {
+      "language": "python",
+      "id": "D02",
+      "passed": true,
+      "exit": 0,
+      "stdout_bytes": 23,
+      "stderr_bytes": 0,
+      "output": {
+        "decision": "review"
+      },
+      "elapsed_ns": 28532083
+    },
+    {
+      "language": "mica",
+      "id": "D02",
+      "passed": true,
+      "exit": 0,
+      "stdout_bytes": 22,
+      "stderr_bytes": 0,
+      "output": {
+        "decision": "review"
+      },
+      "elapsed_ns": 6002041
+    },
+    {
+      "language": "mica",
+      "id": "D03",
+      "passed": true,
+      "exit": 0,
+      "stdout_bytes": 21,
+      "stderr_bytes": 0,
+      "output": {
+        "decision": "split"
+      },
+      "elapsed_ns": 5071041
+    },
+    {
+      "language": "python",
+      "id": "D03",
+      "passed": true,
+      "exit": 0,
+      "stdout_bytes": 22,
+      "stderr_bytes": 0,
+      "output": {
+        "decision": "split"
+      },
+      "elapsed_ns": 26155292
+    },
+    {
+      "language": "python",
+      "id": "D04",
+      "passed": true,
+      "exit": 0,
+      "stdout_bytes": 22,
+      "stderr_bytes": 0,
+      "output": {
+        "decision": "clear"
+      },
+      "elapsed_ns": 28154666
+    },
+    {
+      "language": "mica",
+      "id": "D04",
+      "passed": true,
+      "exit": 0,
+      "stdout_bytes": 21,
+      "stderr_bytes": 0,
+      "output": {
+        "decision": "clear"
+      },
+      "elapsed_ns": 6084625
+    },
+    {
+      "language": "mica",
+      "id": "D05",
+      "passed": true,
+      "exit": 0,
+      "stdout_bytes": 21,
+      "stderr_bytes": 0,
+      "output": {
+        "decision": "clear"
+      },
+      "elapsed_ns": 5786042
+    },
+    {
+      "language": "python",
+      "id": "D05",
+      "passed": true,
+      "exit": 0,
+      "stdout_bytes": 22,
+      "stderr_bytes": 0,
+      "output": {
+        "decision": "clear"
+      },
+      "elapsed_ns": 27382250
+    },
+    {
+      "language": "python",
+      "id": "D06",
+      "passed": true,
+      "exit": 0,
+      "stdout_bytes": 23,
+      "stderr_bytes": 0,
+      "output": {
+        "decision": "review"
+      },
+      "elapsed_ns": 27821000
+    },
+    {
+      "language": "mica",
+      "id": "D06",
+      "passed": true,
+      "exit": 0,
+      "stdout_bytes": 22,
+      "stderr_bytes": 0,
+      "output": {
+        "decision": "review"
+      },
+      "elapsed_ns": 6650459
+    },
+    {
+      "language": "mica",
+      "id": "D07",
+      "passed": true,
+      "exit": 1,
+      "stdout_bytes": 0,
+      "stderr_bytes": 222,
+      "error": "E_SCAN",
+      "elapsed_ns": 6375667
+    },
+    {
+      "language": "python",
+      "id": "D07",
+      "passed": true,
+      "exit": 1,
+      "stdout_bytes": 0,
+      "stderr_bytes": 82,
+      "error": "invalid_input",
+      "elapsed_ns": 28144584
+    },
+    {
+      "language": "python",
+      "id": "D08",
+      "passed": true,
+      "exit": 0,
+      "stdout_bytes": 23,
+      "stderr_bytes": 0,
+      "output": {
+        "decision": "review"
+      },
+      "elapsed_ns": 26498625
+    },
+    {
+      "language": "mica",
+      "id": "D08",
+      "passed": true,
+      "exit": 0,
+      "stdout_bytes": 22,
+      "stderr_bytes": 0,
+      "output": {
+        "decision": "review"
+      },
+      "elapsed_ns": 6779375
+    },
+    {
+      "language": "mica",
+      "id": "D09",
+      "passed": true,
+      "exit": 0,
+      "stdout_bytes": 21,
+      "stderr_bytes": 0,
+      "output": {
+        "decision": "split"
+      },
+      "elapsed_ns": 7819333
+    },
+    {
+      "language": "python",
+      "id": "D09",
+      "passed": true,
+      "exit": 0,
+      "stdout_bytes": 22,
+      "stderr_bytes": 0,
+      "output": {
+        "decision": "split"
+      },
+      "elapsed_ns": 28581083
+    },
+    {
+      "language": "python",
+      "id": "D10",
+      "passed": true,
+      "exit": 0,
+      "stdout_bytes": 22,
+      "stderr_bytes": 0,
+      "output": {
+        "decision": "clear"
+      },
+      "elapsed_ns": 29440750
+    },
+    {
+      "language": "mica",
+      "id": "D10",
+      "passed": true,
+      "exit": 0,
+      "stdout_bytes": 21,
+      "stderr_bytes": 0,
+      "output": {
+        "decision": "clear"
+      },
+      "elapsed_ns": 6192667
+    },
+    {
+      "language": "mica",
+      "id": "D11",
+      "passed": true,
+      "exit": 1,
+      "stdout_bytes": 0,
+      "stderr_bytes": 196,
+      "error": "E_REJECT",
+      "elapsed_ns": 6091000
+    },
+    {
+      "language": "python",
+      "id": "D11",
+      "passed": true,
+      "exit": 1,
+      "stdout_bytes": 0,
+      "stderr_bytes": 82,
+      "error": "invalid_input",
+      "elapsed_ns": 28255500
+    },
+    {
+      "language": "python",
+      "id": "B01",
+      "passed": true,
+      "exit": 0,
+      "stdout_bytes": 29,
+      "stderr_bytes": 0,
+      "output": {
+        "events": [],
+        "active": []
+      },
+      "elapsed_ns": 28358250
+    },
+    {
+      "language": "mica",
+      "id": "B01",
+      "passed": true,
+      "exit": 0,
+      "stdout_bytes": 26,
+      "stderr_bytes": 0,
+      "output": {
+        "active": [],
+        "events": []
+      },
+      "elapsed_ns": 6640542
+    },
+    {
+      "language": "mica",
+      "id": "B02",
+      "passed": true,
+      "exit": 0,
+      "stdout_bytes": 61,
+      "stderr_bytes": 0,
+      "output": {
+        "active": [
+          "a",
+          "b"
+        ],
+        "events": [
+          "booked",
+          "booked",
+          "conflict"
+        ]
+      },
+      "elapsed_ns": 6006917
+    },
+    {
+      "language": "python",
+      "id": "B02",
+      "passed": true,
+      "exit": 0,
+      "stdout_bytes": 67,
+      "stderr_bytes": 0,
+      "output": {
+        "events": [
+          "booked",
+          "booked",
+          "conflict"
+        ],
+        "active": [
+          "a",
+          "b"
+        ]
+      },
+      "elapsed_ns": 29419833
+    },
+    {
+      "language": "python",
+      "id": "B03",
+      "passed": true,
+      "exit": 0,
+      "stdout_bytes": 68,
+      "stderr_bytes": 0,
+      "output": {
+        "events": [
+          "booked",
+          "booked",
+          "duplicate"
+        ],
+        "active": [
+          "a",
+          "b"
+        ]
+      },
+      "elapsed_ns": 29241750
+    },
+    {
+      "language": "mica",
+      "id": "B03",
+      "passed": true,
+      "exit": 0,
+      "stdout_bytes": 62,
+      "stderr_bytes": 0,
+      "output": {
+        "active": [
+          "a",
+          "b"
+        ],
+        "events": [
+          "booked",
+          "booked",
+          "duplicate"
+        ]
+      },
+      "elapsed_ns": 7006875
+    },
+    {
+      "language": "mica",
+      "id": "B04",
+      "passed": true,
+      "exit": 0,
+      "stdout_bytes": 99,
+      "stderr_bytes": 0,
+      "output": {
+        "active": [
+          "c"
+        ],
+        "events": [
+          "booked",
+          "conflict",
+          "cancelled",
+          "booked",
+          "missing",
+          "present",
+          "missing"
+        ]
+      },
+      "elapsed_ns": 6410041
+    },
+    {
+      "language": "python",
+      "id": "B04",
+      "passed": true,
+      "exit": 0,
+      "stdout_bytes": 108,
+      "stderr_bytes": 0,
+      "output": {
+        "events": [
+          "booked",
+          "conflict",
+          "cancelled",
+          "booked",
+          "missing",
+          "present",
+          "missing"
+        ],
+        "active": [
+          "c"
+        ]
+      },
+      "elapsed_ns": 27580625
+    },
+    {
+      "language": "python",
+      "id": "B05",
+      "passed": true,
+      "exit": 0,
+      "stdout_bytes": 84,
+      "stderr_bytes": 0,
+      "output": {
+        "events": [
+          "invalid",
+          "invalid",
+          "invalid",
+          "invalid",
+          "booked"
+        ],
+        "active": [
+          "x"
+        ]
+      },
+      "elapsed_ns": 29477750
+    },
+    {
+      "language": "mica",
+      "id": "B05",
+      "passed": true,
+      "exit": 0,
+      "stdout_bytes": 77,
+      "stderr_bytes": 0,
+      "output": {
+        "active": [
+          "x"
+        ],
+        "events": [
+          "invalid",
+          "invalid",
+          "invalid",
+          "invalid",
+          "booked"
+        ]
+      },
+      "elapsed_ns": 6371833
+    },
+    {
+      "language": "mica",
+      "id": "B06",
+      "passed": true,
+      "exit": 0,
+      "stdout_bytes": 83,
+      "stderr_bytes": 0,
+      "output": {
+        "active": [
+          "a",
+          "y"
+        ],
+        "events": [
+          "booked",
+          "conflict",
+          "conflict",
+          "conflict",
+          "booked"
+        ]
+      },
+      "elapsed_ns": 5758708
+    },
+    {
+      "language": "python",
+      "id": "B06",
+      "passed": true,
+      "exit": 0,
+      "stdout_bytes": 91,
+      "stderr_bytes": 0,
+      "output": {
+        "events": [
+          "booked",
+          "conflict",
+          "conflict",
+          "conflict",
+          "booked"
+        ],
+        "active": [
+          "a",
+          "y"
+        ]
+      },
+      "elapsed_ns": 28015834
+    },
+    {
+      "language": "python",
+      "id": "B07",
+      "passed": true,
+      "exit": 0,
+      "stdout_bytes": 96,
+      "stderr_bytes": 0,
+      "output": {
+        "events": [
+          "missing",
+          "booked",
+          "present",
+          "cancelled",
+          "missing",
+          "booked"
+        ],
+        "active": [
+          "a"
+        ]
+      },
+      "elapsed_ns": 30012500
+    },
+    {
+      "language": "mica",
+      "id": "B07",
+      "passed": true,
+      "exit": 0,
+      "stdout_bytes": 88,
+      "stderr_bytes": 0,
+      "output": {
+        "active": [
+          "a"
+        ],
+        "events": [
+          "missing",
+          "booked",
+          "present",
+          "cancelled",
+          "missing",
+          "booked"
+        ]
+      },
+      "elapsed_ns": 6458625
+    }
+  ],
+  "binary_sha256": "e34fea8a065aaa5a0408605c30b9e93e146c39f3883ef6fc14f1245711156961",
+  "sources": {
+    "booking/main.mica": "caec343b9008072ca90b21978b7ff23e37f84465c06b3ee7976c8d67ba292838",
+    "booking/rules.mica": "5609d41fe49e5e87f94fa3ca9a5c94273366da61e0c0a25f4412b435c4b24e6a",
+    "booking/state.mica": "aded4edd0955fc38864e630c41668ef35efe72eea5f3242025d579e237d791eb",
+    "booking/tests.mica": "10fffef10de2b97e80e8fa04f67a2a685804416423077da2b6d04fdc3fe9acb3",
+    "decision/main.mica": "3712a3030e921f47a123ddb84aaba2f89648682dba000dff3d25ae55cebf1163",
+    "decision/tests.mica": "822138a92eefadabd0ad4acf4e10dd52a37dece715c739cfe7d57efec6c83289"
+  },
+  "agent": null
+}
