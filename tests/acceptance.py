@@ -2530,6 +2530,12 @@ jsonl.group_by(.tool,.units,changes(.sum, same_metric(.period == $base)),2)"""
             jobs.append(dict(id=name, input=path.name, input_sha256=sha256(raw).hexdigest()))
         old = m.tool("check", script=script.replace("changes(.sum", "changes(.mean"), args=args, pin=True,
                      requests=jobs)
+        # Pairing by the amount itself rules out any reported change.
+        fixed = script.replace(".seq:int", ".seq:int,.units:int")
+        error = self.cli("check", "--pin", "-e", fixed, "--arg", args[0], code=1)
+        self.assertIn(".sum cannot differ", error["error"])
+        with self.assertRaisesRegex(ValueError, r"\.sum cannot differ"):
+            m.tool("check", script=fixed, args=args, pin=True, requests=jobs)
         pin = m.tool("check", script=script, args=args, pin=True, requests=jobs)
         self.assertEqual(pin["plan"]["rank_by"], {"changes": "sum"})
         self.assertEqual(pin["plan"]["per_group"], [dict(bound=dict(different="period"),

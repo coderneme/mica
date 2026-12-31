@@ -4001,6 +4001,35 @@ fn check_pair_contract_before_reading() -> Result<()> {
     let report =
         "jsonl.equals(.p,2)\njsonl.sum_by(.k,.v,1)\njsonl.above(.sum,same_metric(.p == $old: int))";
     let rule = format!("{guard}\n{report}");
+    // The volume may change only if it is free to differ within a pair.
+    let fixed = rule.replace(".id:int", ".id:int,.v:int");
+    let err = Template::compile(&fixed).err().unwrap();
+    assert!(err.to_string().contains(".sum cannot differ"));
+    let inclusive = fixed.replace("above(.sum", "at_least(.sum");
+    let scored = inclusive.replace("sum_by(.k,.v,1)", "group_by(.k,.v,excess(.sum),1)");
+    let threshold = Template::compile(&format!("{scored}\njsonl.at_least(.excess,$min)"))?;
+    threshold.bind(&["old=1", "min=0"])?;
+    assert!(threshold.bind(&["old=1", "min=1"]).is_err());
+    threshold.bind(&["old=1", "min=0"])?;
+
+    let hits = r#"jsonl.require_pairs(.id:int,.fee:int)
+jsonl.equals(.p,2)
+jsonl.group_by(.k,.v,changes(.count,same_metric(.p == 1)),1,count_if(.fee > .cap))"#;
+    let rows = br#"{"p":1,"k":"x","id":1,"fee":4,"cap":5,"v":8}
+{"p":2,"k":"x","id":1,"fee":4,"cap":3,"v":8}"#;
+    assert_eq!(Program::compile(hits)?.counts(rows.as_slice())?.groups, 1);
+    for impossible in [
+        hits.replace(".fee:int", ".fee:int,.cap:int"),
+        hits.replace(".fee > .cap", r#".k == "paid""#),
+        hits.replace(".fee > .cap", ".fee >= 0"),
+        hits.replace(".v,changes(.count", "indicator(.fee > 0),changes(.mean")
+            .replace(",count_if(.fee > .cap)", ""),
+    ] {
+        let err = Template::compile(&impossible).err().unwrap();
+        assert!(err.to_string().contains("cannot differ"), "{err}");
+    }
+    // A test on the period itself can distinguish the two rows.
+    Program::compile(&hits.replace(".fee > .cap", ".p == 2"))?;
     for bad in [
         format!("{guard}\njsonl.select(.id:int)"),
         format!("{guard}\njsonl.count_by(.k,1)"),

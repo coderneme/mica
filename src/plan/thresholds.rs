@@ -693,8 +693,8 @@ impl Columns {
                 bail!(".prior_count cannot be positive, {op} and count_if disagree on .{name} in the prior period");
             }
         }
-        if self.paired_counts() {
-            current = current.max(previous);
+        if previous > current && self.paired_measure(GroupField::Count) {
+            current = previous;
         }
         if let Some(test) = conditional.filter(|_| current > 0) {
             if let Some((name, op)) = self.excluded_on(&self.filters.row, test, None) {
@@ -755,56 +755,79 @@ impl Columns {
                     .any(|c| !identity.contains(c) && group.kind(&c.field).is_none()),
             "jsonl.require_unique would reject every pair, include .{name} in the unique identity"
         );
-        let strict_count = self.per_group.iter().any(|rule| {
-            rule.measure == GroupField::Count
-                && rule.prior.is_some()
-                && matches!(
-                    rule.bound,
-                    ReferenceBound::Above(_)
-                        | ReferenceBound::Below(_)
-                        | ReferenceBound::Different(_)
-                )
-        });
-        ensure!(
-            !self.paired_counts() || !strict_count,
-            "jsonl.require_pairs makes both row counts equal, .count cannot differ from its prior value"
-        );
+        for rule in &self.per_group {
+            if rule.prior.is_some() && !rule.bound.accepts(Ordering::Equal) {
+                ensure!(
+                    !self.paired_measure(rule.measure),
+                    "jsonl.require_pairs: {} cannot differ from its prior value, check the pair identity, group key and shared filters",
+                    rule.measure.name()
+                );
+            }
+        }
         Ok(())
     }
 
-    // Counted hits can differ for paired objects. When pairing first, the
-    // shared row filters can also exclude just one observation of a pair.
-    fn paired_counts(&self) -> bool {
+    // A pair has the same identity and full group key on both sides.
+    // Pairing before the filters can still let just one observation through.
+    fn paired_measure(&self, measure: GroupField) -> bool {
         let ids = self.filters.pair_identity();
-        if ids.is_empty() || self.aggregate.count_if().is_some() {
+        if ids.is_empty() {
             return false;
-        }
-        if !self.filters.pair_before_filter() {
-            return true;
         }
         let Some((period, _)) = self.prior() else {
             return false;
         };
-        let group = self.aggregate.fields().0;
-        let fixed =
+        let (group, value) = self.aggregate.fields();
+        let paired =
             |name: &str| group.kind(name).is_some() || ids.iter().any(|c| c.field.as_ref() == name);
         let row = &self.filters.row;
-        row.equals
-            .iter()
-            .all(|c| c.field == period || fixed(&c.field))
-            && row
-                .equals_int
+        if self.filters.pair_before_filter()
+            && (row
+                .equals
                 .iter()
-                .all(|c| c.field == period || fixed(&c.field))
-            && row
-                .at_least
-                .iter()
-                .chain(&row.above)
-                .all(|c| fixed(&c.field))
-            && row
-                .compare_int
-                .iter()
-                .all(|c| fixed(&c.field) && fixed(&c.other))
+                .any(|c| c.field != period && !paired(&c.field))
+                || row
+                    .equals_int
+                    .iter()
+                    .any(|c| c.field != period && !paired(&c.field))
+                || row
+                    .at_least
+                    .iter()
+                    .chain(&row.above)
+                    .any(|c| !paired(&c.field))
+                || row
+                    .compare_int
+                    .iter()
+                    .any(|c| !paired(&c.field) || !paired(&c.other)))
+        {
+            return false;
+        }
+
+        // A shared equality fixes a matched value even when its operand
+        // is a parameter. The period is the one equality that changes.
+        let fixed = |name: &str| {
+            name != period
+                && (paired(name)
+                    || coverage::value(&row.equals, name).is_some()
+                    || coverage::value(&row.equals_int, name).is_some())
+        };
+        let same_hit = |test: &CountIf| {
+            fixed(test.field())
+                && match test {
+                    CountIf::CompareInt(c) => fixed(&c.other),
+                    _ => true,
+                }
+        };
+        if measure == GroupField::Count {
+            return self.aggregate.count_if().is_none_or(same_hit);
+        }
+        match &self.aggregate {
+            Aggregate::Group {
+                measures: Measures::Indicator { indicator, .. },
+                ..
+            } => same_hit(indicator),
+            _ => value.is_some_and(fixed),
+        }
     }
 
     // Resolve the ranked measure first. Never use stand-in numerator or
@@ -843,7 +866,7 @@ impl Columns {
                 );
             }
         }
-        if rule.measure == GroupField::Count && rule.prior.is_some() && self.paired_counts() {
+        if rule.prior.is_some() {
             let rate = self
                 .bounds()
                 .min_growth_rate
@@ -851,8 +874,10 @@ impl Columns {
                 .filter(|_| fixed(BoundTarget::GrowthRate));
             for (field, minimum) in [(target.name(), difference), (".growth_rate", rate)] {
                 ensure!(
-                    minimum.is_none_or(|bound| bound.matches_mean(0, 1)),
-                    "jsonl.require_pairs makes both row counts equal, {field} of .count cannot be positive"
+                    minimum.is_none_or(|bound| bound.matches_mean(0, 1))
+                        || !self.paired_measure(rule.measure),
+                    "jsonl.require_pairs: {field} of {} cannot be positive when the measure is fixed across periods",
+                    rule.measure.name()
                 );
             }
         }

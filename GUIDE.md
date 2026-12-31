@@ -904,6 +904,10 @@ The mean for `compile` rose by 30 ms, ahead of `verify` at 4 ms. Swap just the D
 * **Scope.** By default, pair only rows passing the row filters in the two periods. Each identity must occur exactly once per period across all groups, with the same full group key both times. Order and input parts can differ. Missing, repeated or moved objects stop delivery even outside the qualifying groups or top list. `count_if` only changes the conditional count. Observations that miss the condition still need partners. To check per-period uniqueness for all input rows as well, add `jsonl.require_unique(.cycle: text, .case_id: int)`.
 * **Approval.** Inspect `require_pairs` in `check`, `mica_check` or the full report for the fields and types sorted by name. In Rust check `ReportSpec.require_pairs` and supply `BTreeMap::new()` when disabled. Set `pair_before_filter: false` for this default scope. The index grows with distinct identities during the scan. Only the report survives a wait. Values used solely for this check stay out of the report. Use an independent inventory to detect objects missing from both periods.
 
+Keep the quantity being compared out of the identity. If you pair by both `.path` and `.bytes`, each matched file must have the same size in both builds. A change in total bytes per extension is then impossible. Pair by `.path` when the path alone identifies the file.
+
+Mica rejects a required difference if pairing and shared equalities force the measure to stay the same. This includes conditional counts and shares when both sides must give the same test result. A valid comparison may still return an empty list on unchanged input.
+
 ### Pair inputs before filtering
 
 If a test took 120 ms yesterday and 90 ms today, it drops out of a list of tests taking at least 100 ms. Check for the new observation before treating the empty list as a recovery.
