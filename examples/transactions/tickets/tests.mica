@@ -25,7 +25,9 @@ test only_successful_bookings_issue_tickets {
     let duplicate: Commit = step(first.state, a, 0);
     let conflict: Commit = step(duplicate.state, near, 0);
     return duplicate.result.event == "duplicate" && conflict.result.event == "conflict"
-        && conflict.state == first.state && step(conflict.state, far, 0).result.ticket == 2;
+        && conflict.state == first.state && step(conflict.state, far, 0).result.ticket == 2
+        && step(step([], near, 0).state, a, 0).result.event == "conflict"
+        && step(step([], far, 0).state, a, 0).result.ticket == 2;
 }
 
 test last_exact_ticket {

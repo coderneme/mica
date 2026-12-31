@@ -65,6 +65,8 @@ The `modules` list should contain `main.mica`, `calendar.mica`, `rules.mica` and
 
 These commands work on the selected sources without opening a store. Keep the files immutable during review. The [transaction host](#one-booking-across-processes) continues to stage and identify its own approved files. Changing the binary or a deployed module still requires a reviewed upgrade.
 
+`impact` follows imports from one entry. For a shared rule, check every entry that uses it. For example, changing `< gap` to `<= gap` on one side of `conflicts` can reject a valid booking only when the later slot was booked first. The [batch](../../examples/apps/booking/tests.mica), [ticket](../../examples/transactions/tickets/tests.mica) and [review](../../examples/transactions/tickets/checked/tests.mica) tests now cover both orders. Run the [host checks](../../tests/apps/e2e.py) too, including the entries without local tests.
+
 ## Run the files you reviewed
 
 Changing `a.room == b.room` to `a.room != b.room` leaves the module names, byte count and static check output unchanged. The edited rule can accept two overlapping bookings. If the source directory can change, use the [example host](../../examples/transactions/host.py) to identify a specific deployment.

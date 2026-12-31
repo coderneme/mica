@@ -65,6 +65,8 @@ set -- --module "$dir/calendar.mica" --module examples/apps/booking/rules.mica
 
 以上命令无需打开数据库。核对期间请保持所选源码不变。[事务宿主](#跨进程共用一个预约簿)仍会暂存并核对获准部署的文件。更换可执行程序或部署模块仍需预览并核准升级。
 
+`impact` 只跟踪一个入口导入的文件。修改共享规则后，请逐一核对使用它的入口。例如，把 `conflicts` 中一侧的 `< gap` 改成 `<= gap`，可能只在先订晚场时误拒恰好合规的预约。[批量预约](../../examples/apps/booking/tests.mica)、[预约序号](../../examples/transactions/tickets/tests.mica)和[升级核验](../../examples/transactions/tickets/checked/tests.mica)的测试都覆盖了两种顺序。还要运行[宿主检查](../../tests/apps/e2e.py)，覆盖没有本地测试的入口。
+
 ## 只运行核准过的文件
 
 把 `a.room == b.room` 改成 `a.room != b.room` 后，模块名、源码字节数和静态检查结果完全相同，但同一间房可能被重复订入。如果审核后目录仍会变动，可以让[示例宿主](../../examples/transactions/host.py)标明具体部署。
