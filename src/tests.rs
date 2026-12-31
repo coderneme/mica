@@ -4414,6 +4414,38 @@ fn prior_count_checks_population_and_budget() -> Result<()> {
     let err = Program::compile(&complete).err().unwrap();
     assert!(err.to_string().contains("together cannot exceed 3"));
 
+    // From two to three is exactly 50%. Check after binding the
+    // denominator, even when its stand-in would make the rule impossible.
+    let growth = "jsonl.equals(.p,2)
+jsonl.group_by(.k,.v,growth_rate(.count),1)
+jsonl.above(.count,same_metric(.p == 1))
+jsonl.at_least(.prior_count,2)
+jsonl.at_most(.count,3)
+jsonl.at_least(.growth_rate,ratio(1,$d))";
+    let rate = Template::compile(growth)?;
+    rate.bind(&["d=2"])?;
+    let err = rate.bind(&["d=1"]).err().unwrap();
+    assert!(err.to_string().contains("need at least 4"));
+    rate.bind(&["d=3"])?;
+    let strict = growth.replace("at_least(.growth_rate", "above(.growth_rate");
+    let rate = Template::compile(&strict)?;
+    assert!(rate.bind(&["d=2"]).is_err());
+    rate.bind(&["d=3"])?;
+    let huge = growth.replace("1,$d", "9223372036854775807,4294967295");
+    let err = Template::compile(&huge).err().unwrap();
+    assert!(err.to_string().contains("required by .growth_rate"));
+
+    // An unresolved rate must not hide an impossible fixed count.
+    assert!(Template::compile(&growth.replace("prior_count,2", "prior_count,3")).is_err());
+
+    // Count growth needs a positive base, even when the prior
+    // conditional count can be zero. An absolute increase can start at zero.
+    let hits = "jsonl.equals(.p,2)
+jsonl.group_by(.k,.v,growth_rate(.count),1,count_if(.p == 2))
+jsonl.above(.count,same_metric(.p == 1))";
+    assert!(Template::compile(hits).is_err());
+    Template::compile(&hits.replace("growth_rate", "excess"))?;
+
     // Period-local numbering, including an alias, allows IDs to restart.
     let reset = shared.replace(".k:text", ".k:text,.p:int");
     let rows = br#"{"p":1,"k":"a","id":1,"v":4}

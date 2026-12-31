@@ -2850,6 +2850,26 @@ await llm.analyze()"""
         self.assertIn("together cannot exceed 3", error["error"])
         with self.assertRaisesRegex(ValueError, "together cannot exceed 3"):
             m.tool("check", script=shared, args=[approved], pin=True, requests=jobs)
+        # Two prior receipts and an increase of two need six IDs.
+        # The same script with an increase of one can deliver a result.
+        change = """jsonl.require_unique(.order:int,.receipt:int)
+jsonl.require_range(.receipt,1,5)
+jsonl.equals(.period,"b")
+jsonl.group_by(.order:int,.units,excess(.count),1)
+jsonl.above(.count,same_metric(.period == "a"))
+jsonl.at_least(.prior_count,2)
+jsonl.at_least(.excess,$samples)"""
+        waiting = change + "\nawait llm.analyze()"
+        error = self.cli("check", "--pin", "-e", waiting, "--arg", approved, code=1)
+        self.assertIn("together cannot exceed 5", error["error"])
+        with self.assertRaisesRegex(ValueError, "together cannot exceed 5"):
+            m.tool("check", script=waiting, args=[approved], pin=True, requests=jobs)
+        bills = encode([dict(period="a" if i <= 2 else "b", order=7, receipt=i, units=10)
+                        for i in range(1, 6)])
+        item = sp.check_output([*self.args, "run", "--top-only", "-e", change,
+                                "--arg", "samples=1"], input=bills)
+        self.assertEqual(json.loads(item), [dict(key=7, count=3, prior_count=2,
+                                                thresholds=dict(count=2), sum=30)])
         # Distinct receipts for one order can support a real increase.
         valid = impossible.replace("jsonl.equals(.receipt,.order)\n", "").split("\nawait")[0]
         ledger = encode([dict(period=p, order=7, receipt=i, units=n)

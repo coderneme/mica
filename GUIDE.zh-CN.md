@@ -1119,6 +1119,7 @@ DATA
 
 * `.excess` 是本期值减去基准值，单位与排名指标相同。排名用 `excess(指标)` 或 `growth_rate(指标)`，基准可来自 `per_group` 或 `same_metric`。每组先满足基准条件和所有额外下界，再判断并列、名额和是否等待。用 `.count` 或 `.sum` 时下界写非负 `i64`。用 `.mean` 时也可以写 `ratio(分子, 分母)`，分子是非负 `i64`，分母是正 `u32`。可传入参数，例见 `jsonl.above(.excess, $bytes)`。
 * 比较 `indicator` 的平均值时，`jsonl.above(.excess, ratio(5, 100))` 表示占比增加超过 **5 个百分点**。慢调用从 10/20 增至 11/20 时，恰好增加 5 个百分点，应排除。JavaScript 的 `11/20 - 10/20 > 0.05` 却是 `true`。用 `.growth_rate` 比较相对涨幅时，同一组增长了 10%。
+* 合读两期明细并按次数变化排名时，Mica 会核对所需的最少记录数。若上期至少两个文件，本期最多三个，增长率能达到 50%，却不可能严格超过 50%。包含这个边界时写 `jsonl.at_least(.growth_rate, ratio(1, 2))`。若要求至少多两个文件，两期合计至少需要六条记录。使用 `count_if` 时，计算次数增长率要求上期至少命中一次。从零开始的增量可用 `excess(.count)`。
 * 用 `check`、`mica_check` 或完整报告分别核对 `min_excess` 和 `min_growth_rate`。本例的 `min_excess` 是 `{"above":2048}`。Rust 用 `ReportSpec.min_excess`，未启用时填 `None`。使用默认的 [`require_pairs`](#核对两期是否是同一批对象) 时，两期配对后的普通行数相等，要求行数或其增长率严格增加会在读入前报错。`count_if` 的命中次数仍可变化。
 
 ### 一组占总量的多少

@@ -513,7 +513,7 @@ impl Parameters {
             cols.check_score_bounds(None)?;
             if !cols.per_group.is_empty() {
                 cols.check_prior()?;
-                cols.check_sample_sizes()?;
+                cols.check_sample_sizes(None)?;
                 for (name, uses) in &self.uses {
                     if matches!(uses[0].slot, Slot::GroupReport(_)) {
                         let same_metric = |field| {
@@ -953,7 +953,6 @@ impl Prepared {
                         Slot::PriorCount(_)
                             | Slot::Prior(..)
                             | Slot::Maximum(GroupField::Count)
-                            | Slot::Numerator(BoundTarget::Headroom)
                             | Slot::Row(..)
                             | Slot::GroupTest(_)
                             | Slot::Total {
@@ -962,7 +961,7 @@ impl Prepared {
                             }
                     )
                 }) {
-                    cols.check_sample_sizes()?;
+                    cols.check_sample_sizes(Some(&params))?;
                 }
                 let dynamic = params.uses.values().flatten().any(|site| match &site.slot {
                     Slot::Prior(..) => true,

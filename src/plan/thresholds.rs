@@ -2,6 +2,21 @@
 //! rows or the corresponding key in a complete reference report.
 use super::*;
 
+// Smallest integer change satisfying a score cutoff. Check the input
+// limit by cross multiplication first, so the product below fits in i64
+// (at most MAX_ROWS * u32::MAX), even for a wide rate numerator.
+fn count_delta(min: GroupBound<MeanBound>, scale: u32, score: &str) -> Result<i64> {
+    ensure!(
+        min.matches_mean(i64::from(MAX_ROWS), scale),
+        "count change required by {score} cannot exceed {MAX_ROWS} input rows"
+    );
+    let (n, d) = min.value().parts();
+    let product = n * i64::from(scale);
+    let divisor = i64::from(d);
+    let round_up = product % divisor != 0 || matches!(min, GroupBound::Above(_));
+    Ok(product / divisor + i64::from(round_up))
+}
+
 // A hit can constrain a repeated observation within one group. Pairing
 // instead shares the object identity across two distinct periods.
 #[derive(Clone, Copy)]
@@ -681,7 +696,7 @@ impl Columns {
 
     // Both periods share one scan limit. This is a feasibility check on
     // the rule, independent of how many samples the actual input contains.
-    pub(super) fn check_sample_sizes(&self) -> Result<()> {
+    pub(super) fn check_sample_sizes(&self, params: Option<&Parameters>) -> Result<()> {
         let Some((period, _)) = self.prior() else {
             return Ok(()); // A separate report has its own input budget.
         };
@@ -704,27 +719,34 @@ impl Columns {
             .max(smallest);
         for (i, rule) in self.per_group.iter().enumerate() {
             if rule.measure == GroupField::Count && rule.prior.is_some() {
+                // Only the ranked count uses these cutoffs. A sum ranked
+                // alongside a count comparison has different units.
+                if let Some(source) = self.rank_source.filter(|rank| rank.index() == i) {
+                    let bound = |minimum: Option<GroupBound<MeanBound>>, target| {
+                        minimum.filter(|_| !params.is_some_and(|p| p.dynamic_bound(target)))
+                    };
+                    let limits = self.bounds();
+                    if matches!(source, RankSource::GrowthRate(_)) {
+                        // Even count_if needs a positive growth denominator.
+                        previous = previous.max(1);
+                        if let Some(rate) = bound(limits.min_growth_rate, BoundTarget::GrowthRate) {
+                            let change = count_delta(rate, previous as u32, ".growth_rate")?;
+                            current = current.max(previous + change);
+                        }
+                    }
+                    if let Some(min) = bound(limits.min_excess, BoundTarget::Excess) {
+                        current = current.max(previous + count_delta(min, 1, ".excess")?);
+                    }
+                    if let Some(min) = bound(limits.min_headroom, BoundTarget::Headroom) {
+                        previous = previous.max(current + count_delta(min, 1, ".headroom")?);
+                    }
+                }
                 match rule.bound {
                     ReferenceBound::Different(_) => (),
                     ReferenceBound::Above(_) => current = current.max(previous + 1),
                     ReferenceBound::AtLeast(_) => current = current.max(previous),
                     ReferenceBound::Below(_) => previous = previous.max(current + 1),
                     ReferenceBound::AtMost(_) => previous = previous.max(current),
-                }
-                // Both periods share the input row limit. An external
-                // budget column or report does not consume prior rows.
-                if let Some(minimum) = self
-                    .bounds()
-                    .min_headroom
-                    .filter(|_| self.rank_source.is_some_and(|rank| rank.index() == i))
-                {
-                    ensure!(
-                        minimum.matches_mean(i64::from(MAX_ROWS), 1),
-                        ".headroom of prior counts cannot exceed {MAX_ROWS} input rows"
-                    );
-                    let needed = minimum.value().parts().0
-                        + i64::from(matches!(minimum, GroupBound::Above(_)));
-                    previous = previous.max(current + needed);
                 }
             }
         }
@@ -756,7 +778,7 @@ impl Columns {
             self.bounds()
                 .max_count
                 .is_none_or(|max| max.matches(current)),
-            "current count upper bound conflicts with the required prior count"
+            "current count upper bound conflicts with the required prior count or change, need at least {current}"
         );
         let (past, now) = (previous.max(1), current.max(1));
         if !self.compares_union() && self.aggregate.partial_count().is_none() {
