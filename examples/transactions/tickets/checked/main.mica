@@ -1,0 +1,40 @@
+needs stdin;
+import calendar;
+import rules;
+
+record Intent { action: Op, ticket: int = 0, contract: text = "" }
+record Message {
+    state: [Calendar], config: Policy, request: Intent, contract: text, reviewing: bool
+}
+record Outcome { state: [Calendar], result: [Reply], review: text = "" }
+
+fn verify(state: [Calendar], gap: int) -> [Calendar] {
+    if gap < 0 { fail "gap must be nonnegative"; }
+    let book: Calendar = calendar(state);
+    if book.issued > 9007199254740991 { fail "ticket limit"; }
+    let active: [Op] = [];
+    let previous: int = 0;
+    for slot in book.live {
+        if slot.ticket <= previous || slot.ticket > book.issued { fail "invalid ticket sequence"; }
+        let entry: Op = slot.booking;
+        if entry.op != "book" || entry.id == "" || !ascii(entry.id) { fail "invalid booking"; }
+        let verdict: text = admit(active, entry, gap);
+        if verdict != "booked" { fail verdict; }
+        previous = slot.ticket;
+        active = append(active, entry);
+    }
+    return state;
+}
+
+fn main(input: Message) -> Outcome {
+    let request: Intent = input.request;
+    if input.reviewing {
+        if request != Intent { action: Op { op: "verify", id: "all" } } { fail "verify all"; }
+        return Outcome { state: verify(input.state, input.config.gap), review: "compatible", result: [] };
+    }
+    if request.action.op == "cancel" && request.contract == "" { fail "missing reviewed contract"; }
+    if request.contract != "" && request.contract != input.contract { fail "review the new policy"; }
+    let action: Request = Request { action: request.action, ticket: request.ticket };
+    let answer: Commit = applyRequest(Input { state: input.state, config: input.config, request: action });
+    return Outcome { state: answer.state, result: [answer.result] };
+}

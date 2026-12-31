@@ -134,7 +134,7 @@ printf '%s' '{"op":"cancel","id":"b"}' | python3 "$host" submit "$store" late --
 (
   store=$(mktemp -d)/tickets.sqlite
   host=examples/transactions/host.py
-  set -- examples/transactions/tickets/main.mica examples/apps/booking/rules.mica
+  set -- examples/transactions/tickets/main.mica examples/transactions/tickets/calendar.mica examples/apps/booking/rules.mica
   python3 "$host" init "$store" "$@"
   printf '%s' '{"action":{"op":"book","id":"a","room":"A","start":0,"end":15}}' | python3 "$host" submit "$store" r1 "$@"
   printf '%s' '{"action":{"op":"get","id":"a"}}' | python3 "$host" submit "$store" r2 "$@"
@@ -146,6 +146,43 @@ printf '%s' '{"op":"cancel","id":"b"}' | python3 "$host" submit "$store" late --
 第 1 版查询返回 `present`、序号 1、房间 A 和起止分钟 0、15。房间 B 获得序号 2 后，仍可在第 3 版取消 A 的原预约。只有预约成功才发号。即使预约簿一度清空，原样重订也会获得新号。取消时缺号、过期或与预约 ID 不符会失败，不写回执。已提交的取消用原请求号、原字节重试，仍返回原答复。
 
 查询用新请求号。提交时带上实际核对过的 `ticket`，不要猜号或自动换成最新序号。序号只在同一库的连续历史中标识一笔预约，访问权限仍由宿主决定。不可跨库、跨备份恢复或跨规则沿用。此入口有独立状态格式，尚无升级核验。决定依赖整个库时仍应使用[版本条件](#只修改刚刚查看的版本)。运行 `python3 tests/apps/e2e.py BookingTickets` 可连同 [Mica 测试](../../examples/transactions/tickets/tests.mica)一起复核。
+
+## 更换规则后重新核对预约
+
+如果取消决定同时取决于预约和规则，选择[可核验的序号入口](../../examples/transactions/tickets/checked/main.mica)。两种序号入口共用[预约模块](../../examples/transactions/tickets/calendar.mica)。保留实际部署的全部原件。旧版两文件示例创建的库需要核准升级，回退仍用那两份原件。
+
+在新终端从仓库根目录运行，先预约 A，再预览将最短间隔改为 5 分钟。候选入口会检查序号并按新规则逐笔验证有效预约。
+
+```sh
+store=$(mktemp -d)/tickets.sqlite
+host=examples/transactions/host.py
+dir=examples/transactions/tickets
+set -- "$dir/main.mica" "$dir/calendar.mica" examples/apps/booking/rules.mica
+python3 "$host" init "$store" "$@"
+printf '%s' '{"action":{"op":"book","id":"a","room":"A","start":0,"end":15}}' | python3 "$host" submit "$store" r1 "$@"
+set -- "$dir/checked/main.mica" "$dir/calendar.mica" examples/apps/booking/rules.mica
+probe='{"action":{"op":"verify","id":"all"}}'
+policy='{"gap":5}'
+python3 "$host" upgrade "$store" "$@" --context --config "$policy" --check "$probe"
+```
+
+核对选中的库、当前和目标程序、配置、状态摘要与版本。将已核准的摘要赋给 `approval`。切换后的新查询会留下回执，届时不能再立即回退。
+
+```sh
+python3 "$host" upgrade "$store" "$@" --context --config "$policy" --check "$probe" --approve "$approval"
+printf '%s' '{"action":{"op":"get","id":"a"}}' | python3 "$host" submit "$store" lookup --context "$@"
+```
+
+确认仍要取消房间 A 从第 0 到第 15 分钟的第 1 号预约。将刚才查询答复里的摘要赋给 `contract`。重试时保留请求号、原字节和使用过的版本条件。
+
+```sh
+printf '{"action":{"op":"cancel","id":"a"},"ticket":1,"contract":"%s"}' "$contract" | python3 "$host" submit "$store" cancel --context "$@"
+```
+
+- 选择该部署时传 `--context`，直接用新入口建库也一样。Python 调用是 `host.application(paths, context=True)`。该选择计入部署身份。回退时指定**前一部署**的入口和原模式。只读查询 `receipt` 不需要入口和模式。
+- 宿主在 `state`、`config` 和 `request` 之外传入 `reviewing` 和 `contract`。应用返回状态、`result` 列表和 `review` 文本。普通请求只能有一个答复和空核验标记。升级核验只能返回空列表和精确的 `"compatible"` 标记。原有状态与核准检查继续执行。
+- 新回执附带当前 `contract`，覆盖可执行程序、所选模块、模式和配置原字节。应用要求取消时提供它。用旧请求号重放查询可能得到旧摘要或没有摘要的原答复。用新请求号重新查看并确认，不要自动替换摘要。
+- 摘要不授予权限，也不标识数据库。完全相同的程序和配置会恢复同一摘要。如果期间任何一次状态或部署变动都应令决定失效，同时指定 `--if-revision`。
 
 ## 保留预约并更换规则
 

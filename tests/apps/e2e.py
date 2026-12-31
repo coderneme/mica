@@ -522,7 +522,9 @@ fn main(input: Input) -> Commit {
 class BookingTickets(StoreCase):
     def setUp(self):
         super().setUp()
-        self.sources = [ROOT / "examples/transactions/tickets/main.mica", APPS / "booking/rules.mica"]
+        folder = ROOT / "examples/transactions/tickets"
+        self.sources = [folder / "main.mica", folder / "calendar.mica", APPS / "booking/rules.mica"]
+        self.checked = [folder / "checked/main.mica", *self.sources[1:]]
         self.call("init")
         self.cancel = {"action": {"op": "cancel", "id": "first"}, "ticket": 1}
         self.other = dict(self.second, room="B")
@@ -572,7 +574,7 @@ class BookingTickets(StoreCase):
         self.request("check", {"action": {"op": "get", "id": "first"}},
                      dict(self.expected, event="present", ticket=2), 3)
 
-    def test_ticket_contract_and_policy_are_store_specific(self):
+    def test_plain_lookup_cannot_authorize_a_policy_change(self):
         with host.application([*self.sources, self.sources[0].with_name("tests.mica")]) as app:
             tests = host.invoke(app[0], "test")
             self.assertCountEqual(tests["passed"], ["empty_calendar_keeps_last_ticket",
@@ -587,6 +589,93 @@ class BookingTickets(StoreCase):
                         APPS / "booking/rules.mica", APPS / "booking/state.mica"]
         self.assertIn("deployment", self.call("submit", "old", data=host.encode(self.first), error=True))
         self.call("upgrade", "--check", '{"op":"verify","id":"all"}', error=True)
+        self.assertEqual(self.store.read_bytes(), before)
+
+    def change_gap(self, gap):
+        check = '{"action":{"op":"verify","id":"all"}}'
+        args = ("upgrade", "--context", "--check", check, "--config", json.dumps({"gap": gap}))
+        preview = json.loads(self.call(*args))
+        self.assertEqual(json.loads(self.call(*args, "--approve", preview["approval"])),
+                         dict(preview, applied=True))
+
+    def test_ticket_survives_an_upgrade_but_cancel_requires_review_of_new_rules(self):
+        old = self.saved()
+        self.sources = self.checked
+        self.change_gap(5)
+        self.assertEqual(self.saved(), (2, *old[1:]))
+        self.assertEqual(self.call("submit", "book", "--context", data=host.encode({"action": self.first})),
+                         old[2][0][2])
+        lookup = host.encode({"action": {"op": "get", "id": "first"}})
+        seen = self.call("submit", "look", "--context", data=lookup)
+        intent = host.encode(dict(self.cancel, contract=json.loads(seen)["contract"]))
+        self.change_gap(10)
+        before = self.store.read_bytes()
+        self.assertEqual(self.call("submit", "look", "--context", data=lookup), seen)
+        for data, message in [(intent, "new policy"), (host.encode(self.cancel), "missing reviewed"),
+                              (b'{"action":{"op":"verify","id":"all"}}', "unknown operation")]:
+            self.assertIn(message, self.call("submit", "late", "--context", data=data, error=True))
+        self.assertIn("deployment", self.call("submit", "wrong", data=lookup, error=True))
+        self.assertEqual(self.store.read_bytes(), before)
+        now = json.loads(self.call("submit", "fresh", "--context", data=lookup))
+        self.assertEqual(now["result"], json.loads(seen)["result"])
+        self.assertNotEqual(now["contract"], json.loads(seen)["contract"])
+        self.call("submit", "other", "--context", data=host.encode({"action": self.other}))
+        confirmed = host.encode(dict(self.cancel, contract=now["contract"]))
+        args = ("submit", "ok", "--context")
+        reply = self.call(*args, data=confirmed)
+        self.assertEqual(json.loads(reply), {"revision": 5, "result": dict(self.expected, event="cancelled"),
+                                             "contract": now["contract"]})
+        self.assertEqual(self.call(*args, data=confirmed), reply)
+        self.call(*args, data=intent, error=True)
+        self.call("rollback", "--context", error=True)
+
+    def test_ticket_review_rechecks_admission_and_can_return_to_plain_entry(self):
+        near = dict(self.second, start=20, end=30)
+        self.request("near", {"action": near}, dict(self.expected, start=20, end=30, ticket=2), 2)
+        plain = self.sources
+        self.sources = self.checked
+        before = self.saved()
+        check = '{"action":{"op":"verify","id":"all"}}'
+        for probe, message in [(check, "conflict"), ('{"action":{"op":"get","id":"first"}}', "verify all")]:
+            error = self.call("upgrade", "--context", "--check", probe, "--config", '{"gap":6}',
+                              full_error=True)
+            self.assertEqual(error["review"]["revision"], 2)
+            self.assertIn(message, error["message"])
+        self.assertEqual(self.saved(), before)
+        self.change_gap(5)
+        self.sources = plain
+        back = json.loads(self.call("rollback"))
+        self.call("rollback", "--approve", back["approval"])
+        self.assertEqual(self.saved(), (4, *before[1:]))
+        self.request("ok", self.cancel, dict(self.expected, event="cancelled"), 5)
+
+    def test_context_distinguishes_a_text_reply_from_a_review(self):
+        entry = self.folder / "main.mica"
+        entry.write_text("""needs stdin;
+record Config { start: int = 0 }
+record Input { state: [int], config: Config, request: int, contract: text, reviewing: bool }
+record Decision { state: [int], result: [text], review: text = "" }
+fn main(x: Input) -> Decision {
+    if x.request == 1 { return Decision { state: x.state, result: ["compatible"] }; }
+    if x.request == 2 {
+        return Decision { state: x.state, result: ["ok"], review: "compatible" };
+    }
+    return Decision { state: x.state, result: [], review: "compatible" };
+}
+""")
+        self.store = self.folder / "text.sqlite"
+        self.sources = [entry]
+        self.call("init", "--context")
+        reply = self.call("submit", "text", "--context", data=b"1")
+        self.assertEqual(json.loads(reply)["result"], "compatible")
+        before = self.store.read_bytes()
+        change = ("upgrade", "--context", "--config", '{"start":1}', "--check")
+        for value in ("1", "2"):
+            self.assertIn("without a reply", self.call(*change, value, error=True))
+        for value in (b"2", b"3"):
+            problem = self.call("submit", "mixed", "--context", data=value, error=True)
+            self.assertIn("without a review", problem)
+        self.assertFalse(json.loads(self.call(*change, "3"))["applied"])
         self.assertEqual(self.store.read_bytes(), before)
 
 

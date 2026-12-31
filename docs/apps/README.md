@@ -134,7 +134,7 @@ If a change in another room should leave a cancellation valid, start a **fresh s
 (
   store=$(mktemp -d)/tickets.sqlite
   host=examples/transactions/host.py
-  set -- examples/transactions/tickets/main.mica examples/apps/booking/rules.mica
+  set -- examples/transactions/tickets/main.mica examples/transactions/tickets/calendar.mica examples/apps/booking/rules.mica
   python3 "$host" init "$store" "$@"
   printf '%s' '{"action":{"op":"book","id":"a","room":"A","start":0,"end":15}}' | python3 "$host" submit "$store" r1 "$@"
   printf '%s' '{"action":{"op":"get","id":"a"}}' | python3 "$host" submit "$store" r2 "$@"
@@ -146,6 +146,43 @@ If a change in another room should leave a cancellation valid, start a **fresh s
 The lookup returns `present`, ticket 1, room A and minutes 0–15 at revision 1. After room B gets ticket 2, cancelling A still succeeds at revision 3. Only a successful booking issues a ticket. Even if the calendar becomes empty, a replacement gets a different ticket. A missing, expired or mismatched ticket fails cancellation without a receipt. Retrying a committed request with its original ID and bytes returns its original result.
 
 Use a fresh lookup ID and send the ticket you actually reviewed. Never guess it or refresh it automatically. The ticket identifies one booking within an uninterrupted store history. The host still controls access. Do not carry tickets across stores, restored copies or changes of rules. This entry has its own state format and no upgrade check. Use [the revision condition](#act-on-the-revision-you-reviewed) when the decision depends on the whole store. Run `python3 tests/apps/e2e.py BookingTickets` to include the [Mica tests](../../examples/transactions/tickets/tests.mica).
+
+## Review tickets under a new policy
+
+Use the [checked ticket entry](../../examples/transactions/tickets/checked/main.mica) when a cancellation must match both the booking and the rules you reviewed. Both ticket entries import [the same calendar](../../examples/transactions/tickets/calendar.mica). Keep the exact files of any running deployment. A store created with the earlier two-file example needs a reviewed upgrade. Keep those two files for rollback.
+
+From a fresh shell, book A under the original policy and preview a five-minute gap. The candidate checks the issued numbers and admits each live booking again.
+
+```sh
+store=$(mktemp -d)/tickets.sqlite
+host=examples/transactions/host.py
+dir=examples/transactions/tickets
+set -- "$dir/main.mica" "$dir/calendar.mica" examples/apps/booking/rules.mica
+python3 "$host" init "$store" "$@"
+printf '%s' '{"action":{"op":"book","id":"a","room":"A","start":0,"end":15}}' | python3 "$host" submit "$store" r1 "$@"
+set -- "$dir/checked/main.mica" "$dir/calendar.mica" examples/apps/booking/rules.mica
+probe='{"action":{"op":"verify","id":"all"}}'
+policy='{"gap":5}'
+python3 "$host" upgrade "$store" "$@" --context --config "$policy" --check "$probe"
+```
+
+Check the selected store, current and proposed files, configuration, state digest and revision. Set `approval` to the reviewed digest. After activation, a new lookup records a receipt and closes the immediate rollback window.
+
+```sh
+python3 "$host" upgrade "$store" "$@" --context --config "$policy" --check "$probe" --approve "$approval"
+printf '%s' '{"action":{"op":"get","id":"a"}}' | python3 "$host" submit "$store" lookup --context "$@"
+```
+
+Confirm that you still want to cancel ticket 1 for A at minutes 0–15. Set `contract` to the digest in that lookup. Keep the original request ID, bytes and any revision condition for retries.
+
+```sh
+printf '{"action":{"op":"cancel","id":"a"},"ticket":1,"contract":"%s"}' "$contract" | python3 "$host" submit "$store" cancel --context "$@"
+```
+
+- Pass `--context` when selecting this deployment, including on `init` for a fresh checked store. In Python use `host.application(paths, context=True)`. The choice is part of deployment identity. A rollback selects the **previous** entry and its original mode. The read-only `receipt` command needs neither.
+- The host adds `reviewing` and `contract` alongside `state`, `config` and `request`. The application returns state plus a `result` list and a `review` string. An ordinary run must supply one reply and an empty review. An upgrade check must supply no replies and exactly `"compatible"`. Existing state and approval checks still apply.
+- New receipts include the active contract. It covers the executable, selected modules, mode and exact configuration bytes. The application requires it on cancellation. An old lookup ID can replay an old answer or one without a contract. Use a new ID to review the current rules. Never attach a new digest automatically.
+- The digest grants no authority and does not identify a store. Returning to identical files and configuration restores the same digest. Add `--if-revision` when any intervening state or deployment change should invalidate a decision.
 
 ## Change a policy without losing bookings
 

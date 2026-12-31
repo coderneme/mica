@@ -90,7 +90,7 @@ python3 tests/apps/compat.py
 
 [两次独立请求](results/independent.json) 对同一房间和时段都返回 booked。普通批量程序每次从空状态开始，继续保留这个行为。现在可以选择[本地事务宿主](README.zh-CN.md#跨进程共用一个预约簿)。[新入口](../../examples/transactions/main.mica)复用同一套预约规则和状态函数。原来的两次应用变更、合并版清单和 Rust 工具链没有改动。
 
-运行 `python3 tests/apps/e2e.py` 可复核 10 组应用检查、14 组事务检查、3 组预约序号检查和 16 组部署切换与迁移检查。交错测试在选定步骤启动另一个独立进程，等其提交后继续。使用实际 Mica 结果和两个独立数据库连接。
+运行 `python3 tests/apps/e2e.py` 可复核 10 组应用检查、14 组事务检查、6 组预约序号和核验检查、16 组部署切换与迁移检查。交错测试在选定步骤启动另一个独立进程，等其提交后继续。使用实际 Mica 结果和两个独立数据库连接。
 
 | 场景 | 核对结果 |
 | --- | --- |
@@ -103,7 +103,7 @@ python3 tests/apps/compat.py
 
 另用没有 CLI 和应用源码的独立目录运行只读 `receipt` 查询。取消后能按原请求号和字节读回预约时的答复，未知号或不同字节被拒绝，数据库内容逐字节不变。跨构建复核中，`submit` 仍拒绝不同部署，`receipt` 返回原结果。这一步只读回历史决定。
 
-The [local host](README.md#one-booking-across-processes) keeps state and a byte-exact receipt in one SQLite transaction. The 43 end-to-end groups include 14 transaction and receipt checks, 3 booking ticket checks and 16 deployment and migration checks. Controlled interleavings cover stale writes and retries. Load, interruption during a write, remote services and delivery to third parties remain untested.
+The [local host](README.md#one-booking-across-processes) keeps state and a byte-exact receipt in one SQLite transaction. The 46 end-to-end groups include 14 transaction and receipt checks, 6 booking ticket and review checks and 16 deployment and migration checks. Controlled interleavings cover stale writes and retries. Load, interruption during a write, remote services and delivery to third parties remain untested.
 
 ## 保留状态的部署切换 / State-preserving upgrades
 
@@ -140,6 +140,16 @@ The [walkthrough](README.md#change-a-policy-without-losing-bookings) uses one li
 | 原样重订，拒绝旧取消 | 5 → 5 | +6.59 ms | +4.55 ms |
 
 The [ticket example](README.md#cancel-the-booking-you-reviewed) saves two calls after unrelated changes. It also stores more data. In the three cases above, request and response bytes in receipts grew by 181, 257 and 259 bytes respectively. The whole-store check can reject a stale request before starting Mica. Tickets require application evaluation. The example assumes one continuous store with fixed rules. It does not migrate existing calendars or provide access control.
+
+## 核对取消时的规则 / Reviewing the active policy
+
+最短间隔从 5 分钟改为 10 分钟后，原预约和序号都能保留。只带序号的旧取消仍可能生效。[新入口](README.zh-CN.md#更换规则后重新核对预约)要求取消时带上核对过的程序和配置摘要。原回执仍能重放。新的查询会给出当前摘要。预约逻辑已抽到共享模块，早期两文件入口的计时只描述当时的实现。
+
+- 用 `77a6af3` 的宿主和两份原程序建库。切到可核验入口后，旧回执字节不变。回退后原宿主再次读取，随后重新切换。旧取消、过期核准和普通请求伪装的核验均被拒绝。
+- 70 组独立检查中 45 组保留状态，16 组时间冲突，另 9 组含非法序号、重复 ID、错误记录或无效配置。更换模块或只改变配置空白也会要求重新核对。恢复相同部署和配置会恢复原摘要。
+- 固定部署时，比较两个共用预约模块的入口。无干扰、无关房间变动和原样重订各测 6 对，带核验入口从首次预约到最终状态核对的配对中位分别慢 0.49、0.71 和 0.46 ms。三种情形的回执请求和答复分别多 312、546、390 字节。未测真实负载、人的确认时间和模型成本。
+
+The [checked ticket entry](README.md#review-tickets-under-a-new-policy) requires a fresh decision after a change of rules. The host separates a normal reply, including the literal text `"compatible"`, from a review with no replies. A successful review still needs an independently approved transition. The plain entry keeps the existing request and response format.
 
 ## 显式状态迁移 / Explicit state migration
 

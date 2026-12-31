@@ -44,7 +44,7 @@ def executable_digest():
 
 
 @contextmanager
-def application(paths):
+def application(paths, *, context=False):
     """Stage precisely the host-selected modules, including imports, once per request."""
     import tempfile
 
@@ -67,7 +67,7 @@ def application(paths):
         if not entry.is_file():
             raise ValueError("missing main.mica")
         # Keep the host, executable and store in trusted locations.
-        identity = encode(["v1", executable_digest(), sorted(files.items())])
+        identity = encode(["v2" if context else "v1", executable_digest(), sorted(files.items())])
         yield entry, identity
 
 
@@ -131,16 +131,35 @@ def receipt(db, key, raw):
     return found[1]
 
 
-def evaluate(entry, state, config, raw):
+def contract_id(identity, config):
+    if json.loads(identity)[0] == "v2":
+        return digest(encode([digest(identity), digest(config)]))
+    return None
+
+
+def evaluate(entry, state, config, raw, contract=None, reviewing=False):
     # Embed the original JSON without normalizing duplicate keys or wide integers.
-    data = b'{"state":' + state + b',"config":' + config + b',"request":' + raw + b'}'
+    extra = b""
+    if contract is not None:
+        extra = b',"contract":' + encode(contract) + b',"reviewing":' + encode(reviewing)
+    data = b'{"state":' + state + b',"config":' + config + b',"request":' + raw + extra + b'}'
     if len(data) > INPUT_LIMIT:
         raise ValueError("combined input exceeds app budget")
     value = invoke(entry, "run", data)
-    if (not isinstance(value, dict) or set(value) != {"state", "result"}
-            or not isinstance(value["state"], list)):
+    fields = {"state", "result"} if contract is None else {"state", "result", "review"}
+    if not isinstance(value, dict) or set(value) != fields or not isinstance(value["state"], list):
         raise ValueError("expected a state list and a result")
-    return encode(value["state"]), value["result"]
+    result = value["result"]
+    if contract is None:
+        return encode(value["state"]), result
+    # A typed application answers a request or attests compatibility, never both.
+    if reviewing:
+        if value["review"] != "compatible" or result != []:
+            raise ValueError("review must return compatible without a reply")
+        return encode(value["state"]), "compatible"
+    if value["review"] != "" or not isinstance(result, list) or len(result) != 1:
+        raise ValueError("expected one reply without a review")
+    return encode(value["state"]), result[0]
 
 
 def validate(key, raw):
@@ -177,7 +196,8 @@ def submit(db, app, key, raw, *, if_revision=None):
                 return saved
             if if_revision is not None and if_revision != revision:
                 raise ValueError("state revision changed, review the current state")
-        updated, result = evaluate(entry, state, config, raw)
+        contract = contract_id(identity, config)
+        updated, result = evaluate(entry, state, config, raw, contract)
         with db:
             db.execute("BEGIN IMMEDIATE")
             # A receipt from a different deployment cannot authorize this submission.
@@ -192,6 +212,8 @@ def submit(db, app, key, raw, *, if_revision=None):
                 revision += 1
                 db.execute("UPDATE snapshot SET revision=?,state=? WHERE id=1", (revision, updated))
             reply = {"revision": revision, "result": result}
+            if contract is not None:
+                reply["contract"] = contract
             if if_revision is not None:
                 reply["if_revision"] = if_revision
             response = encode(reply) + b"\n"
@@ -259,7 +281,8 @@ def change(db, app, approval, *, check=None, config=None, state_change=None):
         if (active, policy) == (target, config):
             raise ValueError("deployment and configuration already active")
         try:
-            next_state, result = evaluate(entry, state, config, check)
+            contract = contract_id(target, config)
+            next_state, result = evaluate(entry, state, config, check, contract, True)
         except ValueError as error:
             raise ReviewError(error, rev, state) from error
         if result != "compatible":
@@ -267,7 +290,7 @@ def change(db, app, approval, *, check=None, config=None, state_change=None):
         check_state(state, next_state, state_change)
         if state_change is not None:
             # A successful conversion does not prove the new application can read its own state.
-            if evaluate(entry, next_state, config, check) != (next_state, "compatible"):
+            if evaluate(entry, next_state, config, check, contract, True) != (next_state, "compatible"):
                 raise ValueError("migration must be stable when checking the target state")
 
     # Receipts are append-only. Even a business refusal can advance their high-water mark.
@@ -328,6 +351,9 @@ def main():
     history = sub.add_parser("receipt", help="read a past response from the selected store only")
     history.add_argument("store", type=Path)
     history.add_argument("request_id")
+    for command in ("init", "submit", "upgrade", "rollback"):
+        sub.choices[command].add_argument("--context", action="store_true",
+                                          help="supply the contract digest and separate review from replies")
     args = parser.parse_args()
     if args.action == "receipt":
         raw = sys.stdin.buffer.read(INPUT_LIMIT + 1)
@@ -338,7 +364,7 @@ def main():
             raise ValueError("no committed receipt for this request ID")
         sys.stdout.buffer.write(saved)
         return
-    with application(args.sources) as app:
+    with application(args.sources, context=args.context) as app:
         if args.action == "init":
             initialize(args.store, app, args.config.encode())
         elif args.action in ("upgrade", "rollback"):
