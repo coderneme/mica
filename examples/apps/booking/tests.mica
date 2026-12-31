@@ -7,7 +7,7 @@ fn slot(id: text, room: text, start: int, end: int) -> Op {
 }
 
 test adjacent {
-    return !conflicts(slot("a","A",0,60), slot("b","A",60,1440));
+    return !conflicts(slot("a","A",0,60), slot("b","A",60,1440), 0);
 }
 
 test isolation {
@@ -28,10 +28,35 @@ test released {
 }
 
 test rejected {
-    let first: Change = apply([], slot("x","A",60,60));
+    let first: Change = apply([], slot("x","A",60,60), 0);
     return first.event == "invalid" && !present(first.active,"x");
 }
 
 test empty {
     return main(Request {ops: []}) == Schedule { events: [], active: [] };
+}
+
+test exact_gap_both_orders {
+    let a: Op = slot("a","A",10,20);
+    let b: Op = slot("b","A",35,50);
+    let expected: Schedule = Schedule { events: ["booked","booked"], active: ["a","b"] };
+    return main(Request {ops: [a,b], gap: 15}) == expected && main(Request {ops: [b,a], gap: 15}) == expected;
+}
+
+test too_close_both_orders {
+    let a: Op = slot("a","A",10,20);
+    let b: Op = slot("b","A",34,50);
+    return main(Request {ops: [a,b], gap: 15}).events == ["booked","conflict"]
+        && main(Request {ops: [b,a], gap: 15}).events == ["booked","conflict"];
+}
+
+test release_gap {
+    let a: Op = slot("a","A",10,20);
+    let b: Op = slot("b","A",34,50);
+    let req: Request = Request { gap: 15, ops: [a,b,Op {op:"cancel",id:"a"},b] };
+    return main(req) == Schedule { events: ["booked","conflict","cancelled","booked"], active: ["b"] };
+}
+
+test invalid_gap {
+    return recover(main(Request {ops: [],gap: -1}).events, ["invalid"]) == ["invalid"];
 }

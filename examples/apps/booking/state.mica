@@ -2,10 +2,10 @@ import rules;
 
 record Change { active: [Op], event: text }
 
-fn apply(active: [Op], entry: Op) -> Change {
+fn apply(active: [Op], entry: Op, gap: int) -> Change {
     if entry.id == "" || !ascii(entry.id) { fail "invalid ID"; }
     if entry.op == "book" {
-        let result: text = recover(admit(active, entry), "invalid");
+        let result: text = recover(admit(active, entry, gap), "invalid");
         if result == "booked" { active = append(active, entry); }
         return Change { active: active, event: result };
     }

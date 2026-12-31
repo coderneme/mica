@@ -1,8 +1,8 @@
 // The same request shape is used for book, get and cancel.
 record Op { op: text, id: text, room: text = "", start: int = -1, end: int = -1 }
 
-fn conflicts(a: Op, b: Op) -> bool {
-    return a.room == b.room && a.start < b.end && b.start < a.end;
+fn conflicts(a: Op, b: Op, gap: int) -> bool {
+    return a.room == b.room && a.start - b.end < gap && b.start - a.end < gap;
 }
 
 fn present(active: [Op], id: text) -> bool {
@@ -12,14 +12,14 @@ fn present(active: [Op], id: text) -> bool {
     return false;
 }
 
-fn admit(active: [Op], entry: Op) -> text {
+fn admit(active: [Op], entry: Op, gap: int) -> text {
     if entry.room == "" || !ascii(entry.room) { fail "invalid room"; }
     if entry.start < 0 || entry.start >= entry.end || entry.end > 1440 {
         fail "invalid interval";
     }
     if present(active, entry.id) { return "duplicate"; }
     for saved in active {
-        if conflicts(saved, entry) { return "conflict"; }
+        if conflicts(saved, entry, gap) { return "conflict"; }
     }
     return "booked";
 }
