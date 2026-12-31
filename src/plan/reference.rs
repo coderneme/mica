@@ -448,7 +448,7 @@ fn rows_for_sum(
     bounds: IntegerBounds,
     hit: Option<HitAmounts>,
     group_size: Option<u32>,
-) -> Result<(i128, i128, i128)> {
+) -> Result<(i128, i128, i128, bool)> {
     let mut low = i128::from(bounds.min);
     let mut high = i128::from(bounds.max);
     let mut excluded = None;
@@ -494,6 +494,7 @@ fn rows_for_sum(
     }
     // A lower bound on the smallest odd increase from the minimum.
     let mut odd_step = 1;
+    let mut can_shrink = true;
     if let Some(skip) = excluded {
         // A known population must work exactly. Otherwise tighten the
         // row bounds shared by all groups, without enumerating rows.
@@ -514,6 +515,10 @@ fn rows_for_sum(
             ensure!(low > 0 || high < 0 || skip == 0, error);
             most -= 1;
         }
+        // Feasible sizes can have a gap at either end. For example,
+        // without 2, charges in 1..=4 can total 4 in one, two or four
+        // rows, but never in three.
+        can_shrink = least < most && fits(most - 1);
         if least < most && !fits(least + 1) {
             // Two remaining values differ by two. If an extra row
             // fails, every odd increase fails. With a wider range,
@@ -522,7 +527,7 @@ fn rows_for_sum(
         }
     }
     ensure!(least <= most, error);
-    Ok((hits + least, hits + most, odd_step))
+    Ok((hits + least, hits + most, odd_step, can_shrink))
 }
 
 const UNBOUNDED: IntegerBounds = IntegerBounds {
@@ -1345,6 +1350,7 @@ impl Report<'_> {
         };
         let (mut minimum_rows, mut maximum_rows) = (0i128, 0i128);
         let mut min_odd_step = i128::MAX;
+        let mut can_shrink_one = false;
         let mut values = BTreeMap::new();
         for Named(Item {
             key,
@@ -1398,7 +1404,7 @@ impl Report<'_> {
             }
             // If every row hits, the conditional count is the exact group size.
             let population = count.filter(|_| !conditional || hit == Some(true));
-            let (least, most, odd_step) = if let Some(n) = population {
+            let (least, most, odd_step, can_shrink) = if let Some(n) = population {
                 ensure!(n > 0, "an ordinary group count must be positive");
                 if indicator {
                     ensure!(
@@ -1416,7 +1422,7 @@ impl Report<'_> {
                     let max = i128::from(n) * i128::from(bounds.max);
                     ensure!((min..=max).contains(&i128::from(s)), BAD_SUM);
                 }
-                (i128::from(n), i128::from(n), 1)
+                (i128::from(n), i128::from(n), 1, false)
             } else if let Some(s) = sum {
                 let n = count.unwrap_or(0);
                 let hit_range = match (&self.count_if, self.value.as_deref()) {
@@ -1426,14 +1432,15 @@ impl Report<'_> {
                 if restricted || hit_range.is_some() {
                     rows_for_sum(n, s, bounds, hit_range, group_size)?
                 } else {
-                    (i128::from(n.max(1)), i128::from(MAX_ROWS), 1)
+                    (i128::from(n.max(1)), i128::from(MAX_ROWS), 1, true)
                 }
             } else {
                 // Even a maximum without a count needs a witness.
-                (1, i128::from(MAX_ROWS), 1)
+                (1, i128::from(MAX_ROWS), 1, true)
             };
             if least < most {
                 min_odd_step = min_odd_step.min(odd_step);
+                can_shrink_one |= can_shrink;
             }
             minimum_rows += least;
             maximum_rows += most;
@@ -1540,9 +1547,12 @@ impl Report<'_> {
                 "reference count_if permits at most {maximum_rows} matched rows, found {matched}"
             );
             // An odd surplus requires at least one group to absorb an odd increase.
+            // If the total falls one short of the combined maxima,
+            // one group must be able to give up exactly one row.
             let spare = matched - minimum_rows;
             ensure!(
-                spare % 2 == 0 || spare >= min_odd_step,
+                (spare % 2 == 0 || spare >= min_odd_step)
+                    && (maximum_rows - matched != 1 || can_shrink_one),
                 "reference count_if group sums and counts cannot fit {matched} matched rows"
             );
         } else if has_count {

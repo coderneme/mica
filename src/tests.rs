@@ -5058,6 +5058,43 @@ jsonl.sum_by(.k,.fee,all)"#;
     Template::compile(&format!("{mixed}\njsonl.above(.count,per_group($old))"))?
         .bind(&[&format!("old={prior}")])?;
 
+    // A subtotal of four in 1..=4 with no twos allows sizes 1, 2
+    // and 4. Another group may be able to give up one row instead.
+    let charges = "jsonl.group_by([.team,.rate:int],.amount,.sum,all,count_if(.amount == .rate))";
+    let prior = history(
+        "jsonl.require_range(.amount,1,4)",
+        charges,
+        br#"{"team":"a","rate":2,"amount":2}
+{"team":"a","rate":2,"amount":2}
+{"team":"b","rate":3,"amount":2}
+{"team":"b","rate":3,"amount":2}
+{"team":"b","rate":3,"amount":2}"#,
+    )?;
+    let today = br#"{"team":"a","rate":2,"amount":2}
+{"team":"a","rate":2,"amount":2}
+{"team":"b","rate":3,"amount":3}"#;
+    for mode in ["same_metric", "per_group"] {
+        let rule = Template::compile(&format!("{charges}\njsonl.above(.count,{mode}($old))"))?;
+        let bind = |r: &Value| rule.bind(&[&format!("old={r}")]);
+        let mut swapped = prior.clone();
+        swapped["top"][0]["count"] = json!(2);
+        swapped["top"][1]["count"] = json!(0);
+        let error = bind(&swapped)
+            .err()
+            .expect("b needs two rows, a cannot use three");
+        assert!(format!("{error:#}").contains("cannot fit 5 matched rows"));
+        let report: Value = serde_json::from_slice(&bind(&prior)?.run(today.as_slice())?)?;
+        assert_eq!(report["top"].as_array().unwrap().len(), 1);
+        assert_eq!(report["top"][0]["key"], json!(["b", 3]));
+        // Four ones in a, and b can contribute a single two instead of two ones.
+        let mut flexible = prior.clone();
+        flexible["top"] = json!([
+            {"key":["a",2],"sum":4,"count":0},
+            {"key":["b",3],"sum":2,"count":0}
+        ]);
+        bind(&flexible)?;
+    }
+
     // With no ones, zero or at least two is possible. Padding a
     // group with zero-valued rows can never rescue a total of one.
     let ones = "jsonl.group_by(.k,.n,.sum,all,count_if(.n == 1))";

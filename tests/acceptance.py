@@ -3244,6 +3244,22 @@ return report(run, review, reply)"""
         self.assertEqual(self.cli("check", "-e", rule, "--pin", "--arg", arg(adjustments)),
                          m.tool("check", script=rule, args=[arg(adjustments)], pin=True))
 
+        # Sorting by amount but attaching the counts in team order
+        # preserves every subtotal and even the total number of hits.
+        rates = "jsonl.group_by([.team,.rate:int],.amount,.sum,all,count_if(.amount == .rate))"
+        rate_report = baseline("jsonl.require_range(.amount,1,4)\n" + rates,
+                         b'{"team":"a","rate":2,"amount":2}\n' * 2 +
+                         b'{"team":"b","rate":3,"amount":2}\n' * 3)
+        b, a = rate_report["top"]
+        wrong_rates = dict(rate_report, top=[dict(b, count=a["count"]), dict(a, count=b["count"])])
+        rule = rates + "\njsonl.above(.count,per_group($prior))\nawait llm.analyze()"
+        why = "reference count_if group sums and counts cannot fit 5 matched rows"
+        self.assertIn(why, self.cli("check", "-e", rule, "--pin", "--arg", arg(wrong_rates), code=1)["error"])
+        with self.assertRaisesRegex(ValueError, why):
+            m.tool("check", script=rule, args=[arg(wrong_rates)], pin=True)
+        self.assertEqual(self.cli("check", "-e", rule, "--pin", "--arg", arg(rate_report)),
+                         m.tool("check", script=rule, args=[arg(rate_report)], pin=True))
+
         # A host attached counts in key order to groups still ranked by sum.
         # The roster, hit total and all sums survive, but lint has net 9 with no charges.
         charges = "jsonl.group_by(.tool,.units,.sum,all,count_if(.units > 0))"
