@@ -640,6 +640,17 @@ class Acceptance(unittest.TestCase):
         self.assertEqual([r["summary"]["top"][0]["sum"] for r in result["items"][:2]],
                          [str(q+1),str(q)])
         self.assertIn(b"input SHA-256 mismatch",invoke("run",entries[::-1],*opts,code=1))
+        # Reuse today's exact program after a different binding, with a
+        # separate input. The old input digest must stop the entire batch.
+        extra = json.dumps(dict(build=q+1,tool="retry",units=q+3))
+        repeat = dict(entries[0],id="retry",jsonl=extra)
+        self.assertIn(b"script retry: input SHA-256 mismatch",invoke("run",[*entries,repeat],code=1))
+        repeat["input_sha256"] = sha256(extra.encode()).hexdigest()
+        result = json.loads(through_binary64(invoke("run",[*entries,repeat])))
+        self.assertEqual((result["scripts_compiled"],result["input_scans"]),(2,4))
+        self.assertEqual(result["items"][:-1],expected)
+        self.assertEqual(result["items"][-1]["id"],"retry")
+        self.assertEqual(result["items"][-1]["summary"]["top"],[dict(key="retry",sum=str(q+3))])
         bad = dict(entries[1],args=jobs[0]["args"])
         self.assertIn(b"script prior: program SHA-256 mismatch",invoke("run",[entries[0],bad],code=1))
         # Even a final data error must withhold the earlier valid results.

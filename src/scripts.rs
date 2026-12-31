@@ -117,6 +117,10 @@ impl Script {
             plan::Local::Report(plan) => ensure!(!plan.wait, "--scripts cannot wait for a reply"),
             plan::Local::Rows(_) => ensure!(allow_select, "--scripts needs a synchronous report"),
         }
+        self.with_input(local)
+    }
+
+    fn with_input(&self, local: Rc<plan::Local>) -> Result<(&[u8], Rc<plan::Local>)> {
         let raw = self
             .jsonl
             .as_deref()
@@ -241,7 +245,8 @@ fn check_jobs(
 /// with each original input provided as a `jsonl` string. Optional
 /// `program_sha256` and `input_sha256` check the binding and input bytes.
 /// The outer digest covers the exact array bytes, including IDs and order.
-/// Check every binding before scanning. A failed entry returns no reports.
+/// Check every binding before scanning. Repeated entries can share a
+/// read-only plan in this array. A failed entry returns no reports.
 pub fn run_scripts(
     input: impl Read,
     expected: Option<&InputSha256>,
@@ -271,20 +276,43 @@ fn reports(
     let jobs = read(input, expected)?;
     let mut templates = Templates::new();
     let mut ready = Vec::with_capacity(jobs.len());
+    let mut approved = HashMap::<&str, usize>::new();
     for plan::Named(job) in &jobs {
         ensure!(
             !require_pins || job.program_sha256.is_some(),
             "script {}: --receipts needs program_sha256",
             job.id
         );
-        let (raw, local) = job
-            .template(&job.script, &mut templates)
-            .and_then(|template| job.checked(template, integers, false))
-            .with_context(|| format!("script {}", job.id))?;
-        ready.push((raw, local));
+        // A verified ID locates a possible match in this array. Also
+        // require the same template and original argument strings.
+        let mut bind = || {
+            if let Some(pin) = job
+                .program_sha256
+                .as_deref()
+                .filter(|_| !job.args.is_empty())
+            {
+                let i = *approved.entry(pin).or_insert(ready.len());
+                if i < ready.len() {
+                    let plan::Named(other) = &jobs[i];
+                    if job.same_plan.is_none()
+                        && job.same_args.is_none()
+                        && job.args == other.args
+                        && job.fields == other.fields
+                        && job.script == other.script
+                    {
+                        let (_, local) = &ready[i];
+                        return job.with_input(Rc::clone(local));
+                    }
+                }
+            }
+            let template = job.template(&job.script, &mut templates)?;
+            job.checked(template, integers, false)
+        };
+        ready.push(bind().with_context(|| format!("script {}", job.id))?);
     }
     let scripts_compiled = templates.len();
     drop(templates);
+    drop(approved);
     let mut items = Reports::new(Some(scripts_compiled), ready.len(), ready.len())?;
     for (plan::Named(job), (raw, local)) in jobs.iter().zip(ready) {
         let id = &job.id;

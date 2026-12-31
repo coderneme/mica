@@ -1102,6 +1102,44 @@ fn scripts_reuse_only_the_checked_template() -> Result<()> {
         "-9007199254740993"
     );
     assert!(run_scripts(wire.as_slice(), Some(&outer), Numbers).is_err());
+    // A repeat after a different binding must still check its own
+    // declaration, argument annotations, approval and input.
+    let mut again = jobs[0].clone();
+    again["id"] = json!("repeat");
+    for (field, value, why) in [
+        (
+            "fields",
+            json!(".name:text,.tool:text,.n:text"),
+            ".n is text",
+        ),
+        (
+            "script",
+            json!(format!("{source}\n")),
+            "program SHA-256 mismatch",
+        ),
+        ("args", json!(["name=two"]), "program SHA-256 mismatch"),
+        (
+            "args",
+            json!([format!("name@{}=one", "0".repeat(64))]),
+            "argument $name SHA-256 mismatch",
+        ),
+        ("same_plan", json!(source), "same_plan is for check only"),
+        ("same_args", json!([]), "same_args is for check only"),
+        (
+            "input_sha256",
+            json!(InputSha256::of(b"")),
+            "input SHA-256 mismatch",
+        ),
+    ] {
+        let mut batch = jobs.clone();
+        let mut changed = again.clone();
+        changed[field] = value;
+        batch.as_array_mut().unwrap().push(changed);
+        let err = run_scripts(batch.to_string().as_bytes(), None, QuoteWide).unwrap_err();
+        let err = format!("{err:#}");
+        assert!(err.contains("script repeat:") && err.contains(why), "{err}");
+    }
+
     jobs[1]["args"] = json!([]);
     let err = run_scripts(jobs.to_string().as_bytes(), None, QuoteWide).unwrap_err();
     assert!(format!("{err:#}").contains("missing argument $name"));
