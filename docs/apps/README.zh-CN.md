@@ -134,6 +134,18 @@ set -- --module "$dir/calendar.mica" --module examples/apps/booking/rules.mica
 
 在这些入口的 `tests.mica` 中增加用例，无需再到 Python 登记。验收会从所选源码独立读取测试声明，核对实际通过名单。原有必测项和依赖关系仍需保留，更名需要复核。与指定符号无关的测试即使没出现在 `app impact` 里也会执行。新增目录不会自动进入验收。
 
+### 重复核对跨版本恢复
+
+本地具备 Git 历史并已构建当前 release 程序时，运行 `python3 tests/apps/compat.py`。默认在全新临时目录离线构建固定的旧程序。开发中反复核对时，可选择已有的私用目录让 Cargo 复用构建结果。
+
+```sh
+build_dir=$(mktemp -d)
+python3 tests/apps/compat.py --build-dir "$build_dir"
+python3 tests/apps/compat.py --build-dir "$build_dir"
+```
+
+请选择可信本地构建目录，同一目录一次只跑一轮。每次复用前将已解包源码与 Git 逐文件核对，再调用 Cargo 按锁定依赖构建，每轮单独创建任务库。源码有差异时换用新目录。比对范围是解包的源码，编译器、Cargo 构建产物及其父目录仍须单独保护。选定的构建目录会一直保留到手动清理。独立干净重建时省略这个选项。请保持 Python 断言开启。
+
 ## 升级前验证新请求
 
 已有预约可以全部通过核验，新请求仍可能被错误放行。[原入口的测试](../../examples/transactions/tests.mica)验证拒绝、取消与重新预约。把它交给候选程序，连同[候选程序自己的测试](../../examples/transactions/checked/tests.mica)一起核对相隔五分钟的同一对预约。要求五分钟时允许，改为六分钟时冲突，颠倒预约顺序也一样。

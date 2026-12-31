@@ -134,6 +134,18 @@ Run `python3 tests/apps/e2e.py --parallel` for all 100 host cases, or omit `--pa
 
 Add a test to a selected `tests.mica` without registering it in Python. The checks compare the tests that ran with the declarations in the selected source files. They keep the original required names and dependencies, so renaming a required case needs review. A test unrelated to an inspected symbol still runs, even if `app impact` leaves it out. Adding a new directory does not enroll it.
 
+### Repeat the cross-version check
+
+With local Git history and the current release CLI, run `python3 tests/apps/compat.py`. It builds the pinned older CLI offline in a fresh temporary directory. To repeat this check during development, select an existing private directory for Cargo to reuse.
+
+```sh
+build_dir=$(mktemp -d)
+python3 tests/apps/compat.py --build-dir "$build_dir"
+python3 tests/apps/compat.py --build-dir "$build_dir"
+```
+
+Use a trusted local build directory, with one check at a time. Each run compares the saved sources with Git before reusing them, invokes Cargo with the locked dependencies and creates a fresh job store. If any file differs, select a new directory. The comparison covers the extracted sources. Protect the compiler, Cargo artifacts and their parent directories separately. The build directory remains until you remove it. Omit the option for an independent clean build. Run Python with assertions enabled.
+
 ## Test the candidate before upgrading
 
 A policy can accept every saved booking and still mishandle the next one. The [original tests](../../examples/transactions/tests.mica) exercise a rejection, cancellation and retry. Run them alongside the [candidate's tests](../../examples/transactions/checked/tests.mica) with the same bookings five minutes apart. They should fit a five-minute policy and conflict under six minutes, in either order.

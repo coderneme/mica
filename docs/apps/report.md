@@ -16,6 +16,23 @@ The application work started at `f57a14c` and was integrated with `34c08ad`. Its
 
 The integrated CLI replayed both policies on one build. Each implementation passed 14 baseline and 23 final cases. Replay checks the source manifest, application files, test names, case IDs, failure codes and binary stability within the run. Different machines can produce different binary digests. Historical timings below describe the development branch.
 
+## 复用固定的旧版构建 / Reuse the pinned baseline build
+
+每次运行 [跨版本检查](README.zh-CN.md#重复核对跨版本恢复) 都要用 `f57a14c` 建立等待任务，删除原始输入后用当前版恢复。首次答复提交一次，重复答复不再写入，冲突被拒绝，旧版读回相同结果。选择可信的 `--build-dir` 可以复用旧程序的源码目录和 Cargo 构建。每次仍与 Git 归档比对文件名和内容并调用 Cargo。使用少文件、多文件、内容变化的副本分别复核，三次均在构建前停止。关闭 Python 断言时也会停止。
+
+The [optional build directory](README.md#repeat-the-cross-version-check) keeps the old sources and build products. Each run uses a fresh job store. Reusing just the Cargo target with a new source location still rebuilt two crates and took 11.07 s on the second run. With stable source and build locations, initial setup including the first compatibility check took 18.17 s and retained 145.4 MiB of files. The default command still builds from scratch.
+
+两对按全新、复用、复用、全新顺序执行。每轮从工作树的日常检查开始，依次运行 100 项并行应用验收、两版策略回放和跨版本恢复。表中的时间包括结果核对。复用列使用准备好的目录。未计入打包、源码包重建、手册验证或远端操作。
+
+| Order | Older build | Whole run (s) | CPU (s) | Highest single-process RSS (MiB) | Compatibility within run (s) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 1 | Fresh | 43.308 | 112.699 | 503.56 | 17.993 |
+| 2 | Reused | 25.602 | 57.055 | 97.48 | 0.576 |
+| 3 | Reused | 25.683 | 57.673 | 97.55 | 0.578 |
+| 4 | Fresh | 43.160 | 112.322 | 504.19 | 18.086 |
+
+The measured path ran `sh scripts/verify.sh source`, `python3 tests/apps/e2e.py --parallel`, `python3 tests/apps/replay.py`, then `python3 tests/apps/compat.py` with the indicated build choice. CPU sums the child workloads. Peak RSS is the largest individual peak observed across those steps. Whole runs saved 17.706 and 17.477 seconds. In the second pair the remaining work took 31 ms longer. All four runs checked the same cases and recovery outcomes. Two local pairs give no estimate of first-time setup savings or Agent costs.
+
 ## 保留嵌套的恢复标识 / Keep a nested recovery identifier
 
 在预约和额度的合成变体中，将策略放在 `policy` 记录下。`27da706` 要求调用方重写整个记录才能更改单项设置。替换时省略恢复标识，原先被拒绝的未核对请求就能成功。改用[嵌套字段](README.zh-CN.md#只改嵌套记录中的一项设置)后，两份配置均与手工保留标识的完整原文相同。整块替换仍可执行，核准前须审阅遗漏的字段。
