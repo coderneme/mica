@@ -157,6 +157,8 @@ python3 "$host" upgrade "$store" "$@" --approve "${approval:?}"
 
 Approval reruns the suite. Changing or omitting it invalidates this approval. The suite stays outside the deployment and is unnecessary on subsequent requests. The examples in the tests set their own policy and receive no live store data. They cannot establish the correctness of every configuration. Without `--suite` the original review still applies. Listing a test file as deployment source alone provides no test evidence.
 
+When a test returns `false`, `E_TEST` still points to the test declaration. Look in `condition` for the file, line and column of the expression that produced this result. For `a && b`, Mica follows the first false operand, including a direct return from a helper or the branch taken by `recover`. A comparison, negation, `||` or a read of a saved boolean has its own location. This identifies one check to inspect. Other checks may have been skipped. Explicit rejection and budget errors keep their own diagnostics.
+
 If Mica reports an error while checking or running the selected suite, the host adds `suite_sha256` to `E_TRANSACTION` (also available as `ApplicationError.suite_sha256` in Python). It identifies the file supplied for this test run. A conflict inside a test can have the same message and positions as a conflict in stored bookings. Only use positions to look up stored records when the error includes `review` and the revision and state digest still match. If neither field is present, the message alone cannot identify a snapshot.
 
 ## Run the files you reviewed

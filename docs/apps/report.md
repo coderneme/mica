@@ -16,6 +16,12 @@ The application work started at `f57a14c` and was integrated with `34c08ad`. Its
 
 The integrated CLI replayed both policies on one build. Each implementation passed 14 baseline and 23 final cases. Replay checks the source manifest, application files, test names, case IDs, failure codes and binary stability within the run. Different machines can produce different binary digests. Historical timings below describe the development branch.
 
+## 测试中哪一项为假 / Locate a false test condition
+
+在同一份预约测试中，忽略间隔与取消后仍占用时段都指向 `reject_until_cancelled`。现在分别指向 `denied` 和 `freed` 的比较。六个错误候选原有三种诊断，补充位置后可区分五种。两处同时写错时，首个失败仍可能一样。无需重跑表达式。原测试成功时仍用 2,503 步。改动涉及[工具链清单](results/current-freeze.json)。更换可执行程序仍需重新核准部署。
+
+Both ignoring the gap and keeping a cancelled booking used to point to `reject_until_cancelled`. The new locations distinguish the comparisons of `denied` and `freed`. Six faulty candidates gave three distinct diagnostics before and five now. Two defects can share the same first failure. The evaluator uses the original execution. The passing suite still takes 2,503 steps. This changes the toolchain. Review the deployment again before switching executables.
+
 ## 冲突来自哪里 / Identify the source of a conflict
 
 在 `Upgrades.test_upgrade_conflict_identifies_the_suite_or_the_reviewed_snapshot` 中，候选规则误拒恰好相隔五分钟的预约。库中只有一笔预约时，测试样例报第 1、2 笔冲突。加入第二笔后，核验库中数据时出现完全相同的 `E_REJECT` 消息。前者现在附测试文件摘要，后者仍附原有快照信息。两次均未写库或返回核准值。

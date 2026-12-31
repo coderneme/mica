@@ -39,6 +39,7 @@ pub(super) struct Machine<'a> {
     pub limits: &'a Args,
     pub steps: usize,
     pub depth: usize,
+    pub false_at: Option<&'a Pos>,
     calls: usize,
     frames: usize,
     work: usize,
@@ -51,6 +52,7 @@ impl<'a> Machine<'a> {
             limits,
             steps: 0,
             depth: 0,
+            false_at: None,
             calls: 0,
             frames: 0,
             work: 0,
@@ -159,7 +161,7 @@ impl<'a> Machine<'a> {
         self.calls -= 1;
         result?.ok_or_else(|| p.error("E_TYPE", "no return value"))
     }
-    fn block(&mut self, env: &mut Env, body: &[Stmt]) -> Result<Option<Value>> {
+    fn block(&mut self, env: &mut Env, body: &'a [Stmt]) -> Result<Option<Value>> {
         if let Some(Stmt(p, _)) = body.first() {
             if self.frames >= 80 {
                 return Err(p.error("E_LIMIT", "block stack exhausted"));
@@ -170,7 +172,7 @@ impl<'a> Machine<'a> {
         self.frames -= 1;
         result
     }
-    fn statements(&mut self, env: &mut Env, body: &[Stmt]) -> Result<Option<Value>> {
+    fn statements(&mut self, env: &mut Env, body: &'a [Stmt]) -> Result<Option<Value>> {
         for Stmt(p, s) in body {
             self.tick(p)?;
             match s {
@@ -223,14 +225,23 @@ impl<'a> Machine<'a> {
         }
         Ok(())
     }
-    fn expr(&mut self, env: &Env, x: &Expr) -> Result<Value> {
+    fn expr(&mut self, env: &Env, x: &'a Expr) -> Result<Value> {
         self.check_expr(&x.0)?;
         self.frames += 1;
         let result = self.eval(env, x);
         self.frames -= 1;
+        if self.limits.action == Mode::Test && matches!(result, Ok(Value::Bool(false))) {
+            // These forms forward a false value from an expression we already visited.
+            // Comparisons, negation and disjunction make their own decision.
+            match &x.1 {
+                Kind::Binary(op, ..) if op == "&&" => {}
+                Kind::Call(n, _) if n == "recover" || self.project.defs.contains_key(n) => {}
+                _ => self.false_at = Some(&x.0),
+            }
+        }
         result
     }
-    fn eval(&mut self, env: &Env, Expr(p, k): &Expr) -> Result<Value> {
+    fn eval(&mut self, env: &Env, Expr(p, k): &'a Expr) -> Result<Value> {
         Ok(match k {
             Kind::Lit(v) => {
                 self.account(p, v, 0)?;

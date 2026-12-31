@@ -218,6 +218,37 @@ fn main(x: Request) -> int { return x.order.amount + identity(x.order).amount; }
         self.ok("test", *flags, "--steps", str(whole["steps"]), grant=False)
         self.refused("E_LIMIT", "runtime", "test", *flags, "--steps", str(whole["steps"] - 1), grant=False)
 
+    def test_failed_condition_follows_the_decisive_expression(self):
+        program = SMALL + """fn stop() -> bool { fail "unexpected"; }
+fn qualifies(n: int) -> bool {
+    return n > 0
+        && n == 1
+        && stop();
+}
+"""
+        self.entry.write_text(program)
+        suite = self.folder / "review.mica"
+        flags = ["--suite", suite]
+        suite.write_text("import main;\ntest decision { return qualifies(2) && stop(); }")
+        issue = self.refused("E_TEST", "runtime", "test", *flags, grant=False)
+        self.assertEqual((issue["file"], issue["line"]), ("@suite.mica", 2))
+        line = program.splitlines().index("        && n == 1") + 1
+        self.assertEqual(issue.get("condition"), dict(file="main.mica", line=line, column=14))
+
+        for expr, token in [("qualifies(2) || false", "||"), ("!true", "!"),
+                            ("qualifies(2) == true", "=="), ('ascii("é")', "ascii"),
+                            ("recover(stop(), false)", "false")]:
+            with self.subTest(expr=expr):
+                body = "    return " + expr + ";"
+                suite.write_text("import main;\ntest decision {\n" + body + "\n}")
+                issue = self.refused("E_TEST", "runtime", "test", *flags, grant=False)
+                self.assertEqual(issue["condition"], dict(file="@suite.mica", line=3,
+                                                          column=body.index(token) + 1))
+        suite.write_text("import main;\ntest decision { return qualifies(1); }")
+        for code, limits in [("E_REJECT", []), ("E_LIMIT", ["--steps", "1"])]:
+            issue = self.refused(code, "runtime", "test", *flags, *limits, grant=False)
+            self.assertNotIn("condition", issue)
+
     def test_external_suite_must_contribute_its_own_tests(self):
         self.entry.write_text(SMALL + "\ntest smoke { return true; }\n")
         suite = self.folder / "review.mica"
@@ -1587,6 +1618,9 @@ class Upgrades(StoreCase):
         error = self.call(*args, full_error=True)
         self.assertNotIn("approval", error)
         self.assertIn("reject_until_cancelled", error["message"])
+        condition = json.loads(error["message"])["condition"]
+        self.assertEqual(condition["file"], "@suite.mica")
+        self.assertIn("denied ==", suite.read_text().splitlines()[condition["line"] - 1])
         self.assertEqual(error["suite_sha256"], sha256(suite.read_bytes()).hexdigest())
         self.assertEqual(self.store.read_bytes(), before)
 

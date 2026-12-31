@@ -41,6 +41,7 @@ impl Pos {
             hint,
             phase: "static",
             impact: None,
+            condition: None,
             details: None,
             input_path: (code == "E_INPUT").then(Vec::new),
             output_path: None,

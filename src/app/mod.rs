@@ -30,6 +30,8 @@ struct Fault {
     #[serde(skip_serializing_if = "Option::is_none")]
     impact: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    condition: Option<Pos>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     details: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     input_path: Option<Vec<Value>>,
@@ -285,9 +287,11 @@ impl Args {
             for (name, def) in &project.defs {
                 if def.test {
                     if vm.call(&def.pos, name, vec![])? != true {
-                        return Err(def
+                        let mut error = def
                             .pos
-                            .error("E_TEST", format!("test {name} returned false")));
+                            .error("E_TEST", format!("test {name} returned false"));
+                        error.condition = vm.false_at.cloned();
+                        return Err(error);
                     }
                     if def.pos.file == SUITE {
                         suite_passed += 1;
