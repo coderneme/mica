@@ -3207,6 +3207,29 @@ return report(run, review, reply)"""
         self.assertEqual(job["summary"]["top"][0]["key"], "db")
         self.assertTrue(m.tool("resolve", id="late", request=job["request"], answer="review db")["committed"])
 
+        # The cap varies per invoice. Each overage costs at least
+        # 51, so two overages cannot fit in app's subtotal of 80.
+        over = "jsonl.group_by(.team,.amount,.sum,all,count_if(.amount > .cap))"
+        old = baseline("jsonl.require_range(.amount,0,100)\njsonl.require_range(.cap,50,60)\n" + over,
+                       b'{"team":"ops","amount":70,"cap":55}\n{"team":"ops","amount":70,"cap":60}\n'
+                       b'{"team":"app","amount":40,"cap":50}\n{"team":"app","amount":40,"cap":55}')
+        ops, app = old["top"]
+        self.assertEqual((ops["count"], app["count"], app["sum"]), (2, 0, 80))
+        swapped = dict(old, top=[dict(ops, count=0), dict(app, count=2)])
+        rule = over + "\njsonl.above(.count,same_metric($prior))\nawait llm.analyze()"
+        why = "reference count_if is inconsistent with the group sum"
+        self.assertIn(why, self.cli("check", "-e", rule, "--pin", "--arg", arg(swapped), code=1)["error"])
+        with self.assertRaisesRegex(ValueError, why):
+            m.tool("check", script=rule, args=[arg(swapped)], pin=True)
+        (self.inputs / "over.jsonl").write_bytes(
+            b'{"team":"app","amount":60,"cap":50}\n{"team":"ops","amount":45,"cap":52}')
+        pin = self.cli("check", "-e", rule, "--pin", "--arg", arg(old))
+        self.assertEqual(m.tool("check", script=rule, args=[arg(old)], pin=True), pin)
+        job = m.tool("submit", id="over", input="over.jsonl", program_sha256=pin["program_sha256"])
+        self.assertEqual(job["state"], "waiting")
+        self.assertEqual([r["key"] for r in job["summary"]["top"]], ["app"])
+        self.assertTrue(m.tool("resolve", id="over", request=job["request"], answer="review app")["committed"])
+
         # A host attached counts in key order to groups still ranked by sum.
         # The roster, hit total and all sums survive, but lint has net 9 with no charges.
         charges = "jsonl.group_by(.tool,.units,.sum,all,count_if(.units > 0))"

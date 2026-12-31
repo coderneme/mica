@@ -407,47 +407,55 @@ struct Report<'a> {
 
 const BAD_SUM: &str = "reference sum is inconsistent with the row filters and matched rows";
 
+// A variable threshold can make the same amount a hit in one row and
+// a miss in another. Only amounts certain to hit are excluded from misses.
+struct HitAmounts {
+    possible: IntegerBounds,
+    certain: Option<IntegerBounds>,
+}
+
+impl HitAmounts {
+    fn fixed(hit: IntegerBounds) -> Self {
+        Self {
+            possible: hit,
+            certain: Some(hit),
+        }
+    }
+}
+
 // The number of rows is missing from sum_by and from conditional counts.
-// If the test reads the summand, reserve the contribution of the known
-// hits. Misses lie outside the hit interval. For equality they can be on
-// either side, so keep the outer bounds rather than picking a side.
+// Reserve the known hits before bounding the number of remaining rows.
 fn rows_for_sum(
     count: u32,
     sum: i64,
     bounds: IntegerBounds,
-    hit: Option<IntegerBounds>,
+    hit: Option<HitAmounts>,
     group_size: Option<u32>,
 ) -> Result<(i128, i128)> {
     let mut low = i128::from(bounds.min);
     let mut high = i128::from(bounds.max);
+    let mut excluded = None;
     let mut residual_max = i128::from(sum);
     let mut residual_min = residual_max;
     let (hits, error) = if let Some(hit) = hit {
         let n = i128::from(count);
-        let first = low.max(i128::from(hit.min));
-        let last = high.min(i128::from(hit.max));
+        let first = low.max(i128::from(hit.possible.min));
+        let last = high.min(i128::from(hit.possible.max));
         let reason = "reference count_if is inconsistent with the group sum";
         ensure!(n == 0 || first <= last, reason);
         residual_max -= n * first;
         residual_min -= n * last;
-        if let Some(rows) = group_size.filter(|_| low < first && last < high) {
-            // Missing an equality leaves two disjoint integer intervals.
-            // Put as many misses as possible above the excluded value,
-            // then check that even this split can reach the required sum.
-            let misses = i128::from(rows) - n;
-            let above = (residual_max - misses * low)
-                .div_euclid(last + 1 - low)
-                .min(misses);
-            ensure!(
-                above >= 0 && residual_min <= above * high + (misses - above) * (first - 1),
-                reason
-            );
-        }
-        if hit.contains(bounds.min) {
-            low = last + 1;
-        }
-        if hit.contains(bounds.max) {
-            high = first - 1;
+        if let Some(hit) = hit.certain {
+            if low < first && last < high {
+                // Only a fixed equality can cut the interval in two.
+                excluded = Some(first);
+            }
+            if hit.contains(bounds.min) {
+                low = i128::from(hit.max) + 1;
+            }
+            if hit.contains(bounds.max) {
+                high = i128::from(hit.min) - 1;
+            }
         }
         (n, reason)
     } else {
@@ -466,6 +474,26 @@ fn rows_for_sum(
             std::cmp::Ordering::Less => least = least.max(limit.div_euclid(factor)),
             std::cmp::Ordering::Equal => ensure!(limit >= 0, error),
         }
+    }
+    if let Some(skip) = excluded {
+        // A known population must work exactly. Otherwise tighten the
+        // row bounds shared by all groups, without enumerating rows.
+        if let Some(rows) = group_size {
+            let misses = i128::from(rows) - hits;
+            least = least.max(misses);
+            most = most.min(misses);
+        }
+        ensure!(least <= most, error);
+        let fits = |misses: i128| {
+            // Place as many misses above the excluded value as the
+            // total permits. Can even that split reach the total?
+            let above = (residual_max - misses * low)
+                .div_euclid(skip + 1 - low)
+                .min(misses);
+            above >= 0 && residual_min <= above * high + (misses - above) * (skip - 1)
+        };
+        least += i128::from(!fits(least));
+        most -= i128::from(!fits(most));
     }
     ensure!(least <= most, error);
     Ok((hits + least, hits + most))
@@ -501,6 +529,55 @@ fn possible_amount(
 }
 
 impl CountIf {
+    fn hit_amounts(
+        &self,
+        group: &GroupColumns,
+        key: &ReferenceKey<'_>,
+        checks: &RowChecks,
+        value: &str,
+    ) -> Result<Option<HitAmounts>> {
+        let Self::CompareInt(test) = self else {
+            return Ok(self
+                .hit_bounds()
+                .filter(|_| self.field() == value)
+                .map(HitAmounts::fixed));
+        };
+        let left = test.field == value;
+        if !left && test.other != value {
+            return Ok(None);
+        }
+        let other = checks.operand(group, key, if left { &test.other } else { &test.field })?;
+        if test.op == ColumnOp::Equals {
+            return Ok(Some(HitAmounts {
+                possible: other,
+                certain: (other.min == other.max).then_some(other),
+            }));
+        }
+
+        // For x > y use the lowest y for possible hits and the highest
+        // y for certain hits. Reverse the endpoints when summing y.
+        let step = i64::from(test.op == ColumnOp::Above);
+        let over = |n: i64| {
+            Some(IntegerBounds {
+                min: n.checked_add(step)?,
+                ..UNBOUNDED
+            })
+        };
+        let under = |n: i64| {
+            Some(IntegerBounds {
+                max: n.checked_sub(step)?,
+                ..UNBOUNDED
+            })
+        };
+        let (possible, certain) = if left {
+            (over(other.min), over(other.max))
+        } else {
+            (under(other.max), under(other.min))
+        };
+        // An impossible hit has already been rejected by outcome.
+        Ok(possible.map(|possible| HitAmounts { possible, certain }))
+    }
+
     // Only prove a hit or miss if every contributing row agrees.
     fn outcome(
         &self,
@@ -514,11 +591,7 @@ impl CountIf {
             if value == Some(name) {
                 return Ok(amount);
             }
-            let Some(i) = group.position(name) else {
-                return Ok(checks.bounds(name));
-            };
-            let n = key.integer(i)?;
-            Ok(IntegerBounds { min: n, max: n })
+            checks.operand(group, key, name)
         };
         if let Some(hit) = checks.fixed_hit {
             return Ok(Some(hit));
@@ -803,6 +876,19 @@ impl RowChecks {
             .iter()
             .find(|c| c.field == name)
             .map_or(UNBOUNDED, |c| c.value)
+    }
+
+    fn operand(
+        &self,
+        group: &GroupColumns,
+        key: &ReferenceKey<'_>,
+        name: &str,
+    ) -> Result<IntegerBounds> {
+        let Some(i) = group.position(name) else {
+            return Ok(self.bounds(name));
+        };
+        let n = key.integer(i)?;
+        Ok(IntegerBounds { min: n, max: n })
     }
 
     fn group_bounds(
@@ -1220,12 +1306,6 @@ impl Report<'_> {
             .growth_index()
             .map(|i| &cols.per_group[i])
             .filter(|rule| rule.field() == name);
-        // Only a test on the historical summand constrains its contribution.
-        let hit_range = self
-            .count_if
-            .as_ref()
-            .filter(|test| self.value.as_deref() == Some(test.field()))
-            .and_then(CountIf::hit_bounds);
         // A cross-metric comparison can use a different summand today.
         // Only the reference's own value column fixes a historical amount.
         let value_key = self.value.as_deref().and_then(|v| group.position(v));
@@ -1312,6 +1392,10 @@ impl Report<'_> {
                 (i128::from(n), i128::from(n))
             } else if let Some(s) = sum {
                 let n = count.unwrap_or(0);
+                let hit_range = match (&self.count_if, self.value.as_deref()) {
+                    (Some(test), Some(value)) => test.hit_amounts(group, &key, &checks, value)?,
+                    _ => None,
+                };
                 if restricted || hit_range.is_some() {
                     rows_for_sum(n, s, bounds, hit_range, group_size)?
                 } else {

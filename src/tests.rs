@@ -4969,6 +4969,61 @@ jsonl.sum_by(.k,.fee,all)"#;
         }
     }
 
+    // The threshold can vary from row to row. Two identical charges
+    // can include both a hit and a miss, including for equality.
+    for (op, hits) in [(">", 1), (">=", 2), ("==", 1)] {
+        let rule = format!("jsonl.group_by(.k,.n,.sum,all,count_if(.n {op} .cap))");
+        let rows = br#"{"k":"a","n":55,"cap":50}
+{"k":"a","n":55,"cap":55}"#;
+        let prior = history(
+            "jsonl.require_range(.n,0,100)\njsonl.require_range(.cap,50,55)",
+            &rule,
+            rows,
+        )?;
+        assert_eq!(prior["top"][0]["count"], hits);
+        Template::compile(&format!("{rule}\njsonl.above(.count,same_metric($old))"))?
+            .bind(&[&format!("old={prior}")])?;
+    }
+
+    // The target is the left operand and part of each typed key.
+    // api needs at least two runs to reach 150. Moving its one
+    // on-time run to db makes db need two as well, to reach 100.
+    let fast = "jsonl.group_by([.service,.target:int],.ms,.sum,all,count_if(.target >= .ms))";
+    let attempts = br#"{"service":"api","ms":40,"target":50}
+{"service":"api","ms":110,"target":50}
+{"service":"db","ms":100,"target":60}"#;
+    let good = history("jsonl.require_range(.ms,0,120)", fast, attempts)?;
+    let mut wrong = good.clone();
+    wrong["top"][0]["count"] = json!(0);
+    wrong["top"][1]["count"] = json!(1);
+    for mode in ["same_metric", "per_group"] {
+        let rule = Template::compile(&format!("{fast}\njsonl.above(.count,{mode}($old))"))?;
+        let bind = |r: &Value| rule.bind(&[&format!("old={r}")]);
+        let error = bind(&wrong).err().expect("four runs in a three-row report");
+        assert!(format!("{error:#}").contains("count_if needs at least 4 matched rows"));
+        let today = br#"{"service":"api","ms":40,"target":50}
+{"service":"db","ms":100,"target":60}"#;
+        assert_eq!(bind(&good)?.counts(today.as_slice())?.groups, 0);
+    }
+
+    // Without any zero-valued records, a zero subtotal needs at
+    // least two contributions. The other group already needs two.
+    let units = "jsonl.group_by(.k,.n,.sum,all,count_if(.n == 0))";
+    let data = br#"{"k":"a","n":-1}
+{"k":"a","n":1}
+{"k":"b","n":1}
+{"k":"b","n":1}"#;
+    let mut summary = history("jsonl.require_range(.n,-1,1)", units, data)?;
+    let rule = Template::compile(&format!("{units}\njsonl.above(.sum,same_metric($old))"))?;
+    rule.bind(&[&format!("old={summary}")])?;
+    summary["rows"] = json!(3);
+    summary["matched"] = json!(3);
+    let error = rule
+        .bind(&[&format!("old={summary}")])
+        .err()
+        .expect("no zero row");
+    assert!(format!("{error:#}").contains("count_if needs at least 4 matched rows"));
+
     // One operand outside the key allows a partial hit. A different
     // current summand must not constrain the prior report.
     let rows = b"{\"ms\":7,\"limit\":5,\"fee\":3}\n{\"ms\":7,\"limit\":9,\"fee\":4}";
