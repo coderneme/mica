@@ -16,6 +16,14 @@ The application work started at `f57a14c` and was integrated with `34c08ad`. Its
 
 The integrated CLI replayed both policies on one build. Each implementation passed 14 baseline and 23 final cases. Replay checks the source manifest, application files, test names, case IDs, failure codes and binary stability within the run. Different machines can produce different binary digests. Historical timings below describe the development branch.
 
+## 同一份规则供多个入口使用 / Sharing a rule across entry points
+
+[显式选择模块](README.zh-CN.md#跨应用共用模块)省去了把导入文件复制到入口目录这一步。一个最小例子中，沿用旧副本会返回 4，指定新规则后返回 8。对四个应用入口做了 48 项对照，显式选择与旧版手工放入正确文件的结果一致，包含权限、输入和预算拒绝。两个已有数据库分别验证了升级、重放和回退。事务宿主仍核对部署身份。
+
+对预约核验入口，依次运行检查、上下文、影响分析和测试，计到宿主解码完成。两批各六轮交替测量。与每轮重新复制四个文件相比，直接选择在 12 轮都更快，两批配对中位节省 1.091 和 0.860 毫秒。与已备好文件的目录相比，只有 4 轮更快，中位多用 0.183 和 0.072 毫秒。本机构建的 CLI 增大 16,640 字节。未测模型成本。
+
+[Explicit module selection](README.md#share-modules-across-applications) changed three Rust files since the [previous manifest](https://github.com/coderneme/mica/blob/e5ea376d183b247c448a1efda647942e8079a64d/docs/apps/results/current-freeze.json). Replay uses the [current toolchain](results/current-freeze.json) for both policies. All 48 comparisons matched the earlier CLI with the intended sources in place. Selecting files directly saved time in all 12 local runs that included copying, but only four against a prepared directory. Keep the reviewed files fixed between commands.
+
 ## 定位规则冲突 / Locating a rejection
 
 三条有效预约中，冲突可能出现在第 1、2 条，第 1、3 条或第 2、3 条。原版对这三种输入返回完全相同的 `E_REJECT`。新版[预约核验](../../examples/transactions/checked/main.mica)在候选规则拒绝后复用 `conflicts` 找到第一对，报告从 1 开始的两个位置。只在拒绝路径查找。另一项金额累计检查报告首个越限行号和精确累计值。两种诊断都由 Mica 代码明确选取整数字段。
@@ -90,9 +98,9 @@ python3 tests/apps/compat.py
 
 [两次独立请求](results/independent.json) 对同一房间和时段都返回 booked。普通批量程序每次从空状态开始，继续保留这个行为。现在可以选择[本地事务宿主](README.zh-CN.md#跨进程共用一个预约簿)。[新入口](../../examples/transactions/main.mica)复用同一套预约规则和状态函数。原来的两次应用变更、合并版清单和 Rust 工具链没有改动。
 
-运行 `python3 tests/apps/e2e.py` 可复核 10 组应用检查、14 组事务检查、13 组预约序号和核验检查、20 组部署切换与迁移检查。交错测试在选定步骤启动另一个独立进程，等其提交后继续。使用实际 Mica 结果和两个独立数据库连接。
+运行 `python3 tests/apps/e2e.py` 可复核 13 组应用检查、14 组事务检查、13 组预约序号和核验检查、20 组部署切换与迁移检查。交错测试在选定步骤启动另一个独立进程，等其提交后继续。使用实际 Mica 结果和两个独立数据库连接。
 
-全量检查可选 `python3 tests/apps/e2e.py --parallel`。按发现顺序轮流分给三个进程，各 19 项。单项内部的进程重启、交错步骤和临时数据库保持独立。与串行逐项核对测试名和结果，57 项无缺漏或重复。用同一批测试检查 `e0023b0` 的预约应用，保留了两条缺少冲突详情的错误和一条应用测试名单不符的失败，整组非零退出。
+全量检查可选 `python3 tests/apps/e2e.py --parallel`。按发现顺序轮流分给三个进程，当前各 20 项。单项内部的进程重启、交错步骤和临时数据库保持独立。与串行逐项核对测试名和结果，60 项无缺漏或重复。下列计时和反例采集时是 57 项，每个进程 19 项。用当时的测试检查 `e0023b0` 的预约应用，保留了两条缺少冲突详情的错误和一条应用测试名单不符的失败，整组非零退出。
 
 用已构建的工作树交替执行两对。整轮从日常 `verify.sh source` 开始，接着运行端到端检查和 `replay.py`，包括核对结果的时间。没有计入打包、干净重建、手册和远端核对。
 
@@ -115,7 +123,7 @@ The optional `--parallel` run saved about 16.7 seconds per local verification cy
 
 另用没有 CLI 和应用源码的独立目录运行只读 `receipt` 查询。取消后能按原请求号和字节读回预约时的答复，未知号或不同字节被拒绝，数据库内容逐字节不变。跨构建复核中，`submit` 仍拒绝不同部署，`receipt` 返回原结果。这一步只读回历史决定。
 
-The [local host](README.md#one-booking-across-processes) keeps state and a byte-exact receipt in one SQLite transaction. The 57 end-to-end groups include 14 transaction and receipt checks, 13 booking ticket and review checks and 20 deployment and migration checks. Controlled interleavings cover stale writes and retries. Load, interruption during a write, remote services and delivery to third parties remain untested.
+The [local host](README.md#one-booking-across-processes) keeps state and a byte-exact receipt in one SQLite transaction. The 60 end-to-end groups include 13 application checks, 14 transaction and receipt checks, 13 booking ticket and review checks and 20 deployment and migration checks. Controlled interleavings cover stale writes and retries. Load, interruption during a write, remote services and delivery to third parties remain untested.
 
 ## 保留状态的部署切换 / State-preserving upgrades
 

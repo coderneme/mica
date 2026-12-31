@@ -20,7 +20,7 @@ jsonl.sum_by(.extension, .bytes, 3)
 
 两份输入的[计数报告](examples/files.mica)完全相同，都是 196 字节。求和能看出差别。换掉字段和门槛，同样两行还能汇总[工具用量](examples/usage.jsonl)或[测试耗时](examples/ci.jsonl)。
 
-**源码开发版 · 应用模式**　从 [构建审核](examples/apps/decision/main.mica) 或 [预约簿](examples/apps/booking/main.mica) 开始。从源码构建后可使用独立的 `mica app` 入口，普通脚本和已发布版本沿用原有接口。[运行、检查和修改两个应用](docs/apps/README.zh-CN.md)。[跨请求保存预约](docs/apps/README.zh-CN.md#跨进程共用一个预约簿)，[核对新规则并定位冲突](docs/apps/README.zh-CN.md#保留预约并更换规则)。 应用可用 [`fail` 的整数详情](docs/apps/README.zh-CN.md#指出需要修正的记录)标明需要复核的记录。
+**源码开发版 · 应用模式**　从 [构建审核](examples/apps/decision/main.mica) 或 [预约簿](examples/apps/booking/main.mica) 开始。从源码构建后可使用独立的 `mica app` 入口，普通脚本和已发布版本沿用原有接口。[运行、检查和修改两个应用](docs/apps/README.zh-CN.md)。用 `--module FILE` 逐个选择文件，即可[跨应用共用模块](docs/apps/README.zh-CN.md#跨应用共用模块)。[跨请求保存预约](docs/apps/README.zh-CN.md#跨进程共用一个预约簿)，[核对新规则并定位冲突](docs/apps/README.zh-CN.md#保留预约并更换规则)。 应用可用 [`fail` 的整数详情](docs/apps/README.zh-CN.md#指出需要修正的记录)标明需要复核的记录。
 
 从仓库根目录构建后，先运行 `./target/release/mica app check examples/apps/booking/main.mica --allow stdin`。检查不读取业务输入。执行时宿主再次授权。本地应用没有文件、网络、进程、模型或等待任务接口。用 `app context` 读取签名和关联测试，用 `app test` 运行完整测试。可以[按全库版本提交](docs/apps/README.zh-CN.md#只修改刚刚查看的版本)，也可以[只取消核对过的那笔预约](docs/apps/README.zh-CN.md#只取消核对过的那笔预约)。[更换规则后重新核对预约](docs/apps/README.zh-CN.md#更换规则后重新核对预约)，[恢复备份时核对缺失的回执](docs/apps/README.zh-CN.md#备份里查不到回执时)。[显式迁移已有预约并核对回退](docs/apps/README.zh-CN.md#给旧预约补上人数)。[变更记录和离线复核](docs/apps/report.md)。
 

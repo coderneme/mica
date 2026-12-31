@@ -44,10 +44,13 @@ enum Mode {
 #[derive(clap::Args, Debug, PartialEq)]
 pub(crate) struct Args {
     action: Mode,
-    /// Trusted main.mica. Imports are adjacent .mica files.
+    /// Trusted main.mica. Imports are adjacent by default.
     entry: PathBuf,
     /// Required for context and impact.
     symbol: Option<String>,
+    /// Select an imported file by basename. Repeat for all imports except main and tests.
+    #[arg(long, value_name = "FILE")]
+    module: Vec<PathBuf>,
     /// The only grant available in this development build is stdin.
     #[arg(long)]
     allow: Option<String>,
@@ -67,6 +70,32 @@ pub(crate) struct Args {
 }
 
 impl Args {
+    fn selected_modules(&self, start: &Pos) -> Result<Vec<(&str, &PathBuf)>> {
+        if self.module.len() >= 32 {
+            return Err(start.error("E_LIMIT", "at most 32 modules including main.mica"));
+        }
+        let mut selected = Vec::with_capacity(self.module.len());
+        for path in &self.module {
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default();
+            let stem = name.strip_suffix(".mica").unwrap_or_default();
+            if stem.len() > 80
+                || !stem.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                || !stem.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                || matches!(stem, "main" | "tests")
+            {
+                return Err(start.error("E_MODULE", "expected an import name such as rules.mica"));
+            }
+            if selected.iter().any(|(n, _)| *n == name) {
+                return Err(start.error("E_MODULE", format!("duplicate selection for {name}")));
+            }
+            selected.push((name, path));
+        }
+        Ok(selected)
+    }
+
     fn load(&self) -> Result<Project> {
         let start = Pos::start("main.mica");
         if self.entry.file_name().is_none_or(|f| f != "main.mica") {
@@ -87,6 +116,9 @@ impl Args {
         if inspect != self.symbol.is_some() || (self.expand && !inspect) {
             return Err(start.error("E_NAME", "specify a symbol only for context or impact"));
         }
+        // An explicit list replaces sibling lookup. A transitive import must
+        // never silently pick up another copy from either source directory.
+        let mut selected = self.selected_modules(&start)?;
         let mut project = Project::default();
         let mut todo = vec![];
         let tests = self.entry.with_file_name("tests.mica");
@@ -95,10 +127,10 @@ impl Args {
                 .try_exists()
                 .map_err(|_| start.error("E_MODULE", "cannot inspect tests.mica"))?
         {
-            todo.push("tests.mica".to_string());
+            todo.push(("tests.mica".to_string(), Pos::start("tests.mica")));
         }
-        todo.push("main.mica".into());
-        while let Some(file) = todo.pop() {
+        todo.push(("main.mica".into(), start.clone()));
+        while let Some((file, origin)) = todo.pop() {
             if project.imports.contains_key(&file) {
                 continue;
             }
@@ -106,8 +138,26 @@ impl Args {
             if project.imports.len() >= 32 {
                 return Err(p.error("E_LIMIT", "at most 32 modules"));
             }
-            let path = self.entry.with_file_name(&file);
-            let bad = |_: io::Error| p.error("E_MODULE", "cannot read module as UTF-8");
+            let path =
+                if self.module.is_empty() || matches!(file.as_str(), "main.mica" | "tests.mica") {
+                    self.entry.with_file_name(&file)
+                } else {
+                    let i = selected
+                        .iter()
+                        .position(|(name, _)| *name == file)
+                        .ok_or_else(|| {
+                            origin.error("E_MODULE", format!("no file selected for {file}"))
+                        })?;
+                    selected.swap_remove(i).1.clone()
+                };
+            let bad = |err: io::Error| {
+                let reason = if err.kind() == io::ErrorKind::NotFound {
+                    "cannot find"
+                } else {
+                    "cannot read"
+                };
+                origin.error("E_MODULE", format!("{reason} module {file}"))
+            };
             if !fs::symlink_metadata(&path).map_err(bad)?.is_file() {
                 return Err(p.error("E_MODULE", "imports must be regular files, not links"));
             }
@@ -124,7 +174,19 @@ impl Args {
             project.bytes += buf.len();
             let src =
                 std::str::from_utf8(&buf).map_err(|_| p.error("E_MODULE", "expected UTF-8"))?;
-            todo.extend(project.parse(&file, src)?);
+            let imports = project.parse(&file, src)?;
+            if !self.module.is_empty() {
+                if let Some(at) = imports.get("tests.mica") {
+                    return Err(at.error(
+                        "E_MODULE",
+                        "tests.mica is reserved for test discovery with --module",
+                    ));
+                }
+            }
+            todo.extend(imports);
+        }
+        if let Some((name, _)) = selected.first() {
+            return Err(start.error("E_MODULE", format!("selected file {name} is not imported")));
         }
         Ok(project)
     }

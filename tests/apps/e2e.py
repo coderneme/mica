@@ -176,6 +176,100 @@ fn main(x: Request) -> int { return x.order.amount + identity(x.order).amount; }
         self.entry.write_text(SMALL + "\ntest broken { return main(1) == 3; }\n")
         self.refused("E_TEST", "runtime", "test", grant=False)
 
+    def test_shared_sources_match_the_staged_ticket_application(self):
+        tickets = ROOT / "examples/transactions/tickets"
+        entry = tickets / "checked/main.mica"
+        modules = [tickets / "calendar.mica", APPS / "booking/rules.mica"]
+        selected = ["--module", modules[1], "--module", modules[0]]
+        data = b'{"state":[],"config":{},"contract":"","reviewing":false,' \
+               b'"request":{"action":{"op":"get","id":"x"}}}'
+        with host.application([entry, *modules, entry.with_name("tests.mica")]) as (staged, _):
+            for mode in ("check", "context", "impact", "test", "profile", "run"):
+                args = ["conflicts", "--expand"] if mode in ("context", "impact") else []
+                grant = mode in ("check", "profile", "run")
+                self.entry = staged
+                expected = self.ok(mode, *args, data=data, grant=grant)
+                self.entry = entry
+                actual = self.ok(mode, *args, *selected, data=data, grant=grant)
+                self.assertEqual(actual, expected, mode)
+                if mode == "context":
+                    self.assertEqual(actual["location"]["file"], "rules.mica")
+                    self.assertIn("review_gap_after_cancellation", actual["tests"])
+                if mode == "run":
+                    self.assertEqual(actual["result"][0]["event"], "missing")
+        self.refused("E_CAP", "static", "run", *selected, data=data, grant=False)
+
+    def test_explicit_imports_cannot_pick_up_an_unselected_rule(self):
+        shared = self.folder / "shared"
+        shared.mkdir()
+        self.entry.write_text("needs stdin;\nimport bill;\nfn main(n: int) -> int { return price(n); }\n")
+        bill = shared / "bill.mica"
+        bill.write_text("\n  import rate;\nfn price(n: int) -> int { return rate(n); }\n")
+        rate = self.folder / "rate.mica"
+        rate.write_text("fn rate(n: int) -> int { return n; }\n")
+        chosen = shared / "rate.mica"
+        chosen.write_text("fn rate(n: int) -> int { return n + n; }\n")
+        missing = self.refused("E_MODULE", "static", "check")
+        self.assertEqual((missing["file"], missing["line"]), ("main.mica", 2))
+        self.assertIn("bill.mica", missing["message"])
+        self.assertIn("--module", missing["hint"])
+        absent = self.refused("E_MODULE", "static", "impact", "price", "--module", bill, grant=False)
+        self.assertEqual((absent["file"], absent["line"], absent["column"]), ("bill.mica", 2, 3))
+        self.assertIn("rate.mica", absent["message"])
+        self.assertTrue(absent["impact"]["check_all"])
+        exact = ["--module", bill, "--module", chosen]
+        self.assertEqual(self.ok("run", *exact), 8)
+        self.assertEqual(self.ok("run", "--module", rate, "--module", bill), 4)
+        (self.folder / "unused.mica").write_text("fn unused() -> int { return 0; }\n")
+        for extra in (rate, chosen, self.entry, self.folder / "tests.mica", self.folder / "unused.mica"):
+            self.refused("E_MODULE", "static", "check", *exact, "--module", extra)
+        self.entry.write_text(self.entry.read_text().replace("price(n)", "rate(n)"))
+        issue = self.refused("E_MODULE", "static", "check", *exact)
+        self.assertIn("import rate;", issue["message"])
+        self.entry.write_text("import rate;\n" + self.entry.read_text())
+        self.assertEqual(self.ok("run", *exact), 8)
+
+    def test_shared_sources_keep_file_and_byte_limits(self):
+        shared = self.folder / "shared"
+        shared.mkdir()
+        rule = shared / "rule.mica"
+        self.entry.write_text("needs stdin;\nimport rule;\nfn main(n: int) -> int { return twice(n); }\n")
+        flags = ["--module", rule]
+        self.assertIn("rule.mica", self.refused("E_MODULE", "static", "check", *flags)["message"])
+        rule.write_bytes(b"\xff")
+        self.assertIn("UTF-8", self.refused("E_MODULE", "static", "check", *flags)["message"])
+        rule.write_text("fn twice(n: int) -> int { return n + n; }\n")
+        size = self.entry.stat().st_size + rule.stat().st_size
+        self.assertEqual(self.ok("check", *flags, "--source-bytes", str(size))["source_bytes"], size)
+        self.refused("E_LIMIT", "static", "check", *flags, "--source-bytes", str(size - 1))
+        link = self.folder / "rule.mica"
+        link.symlink_to(rule)
+        self.refused("E_MODULE", "static", "check", "--module", link)
+        self.entry.with_name("tests.mica").write_text("test bad { return false; }\n")
+        self.refused("E_TEST", "runtime", "test", *flags, grant=False)
+        self.assertEqual(self.ok("run", *flags, "--source-bytes", str(size)), 8)
+        # A dependency cannot make a sibling test file an implicit source for a run.
+        rule.write_text("import tests;\nfn twice(n: int) -> int { return old(n); }\n")
+        self.entry.with_name("tests.mica").write_text("fn old(n: int) -> int { return n; }\n")
+        for mode in ("check", "profile", "run"):
+            failure = self.refused("E_MODULE", "static", mode, *flags)
+            self.assertIn("tests.mica", failure["message"])
+            self.assertEqual(failure["file"], "rule.mica")
+
+        # The existing module budget includes the entry and any discovered tests.
+        flags = []
+        imports = []
+        for i in range(31):
+            path = shared / f"part{i}.mica"
+            path.write_text(f"fn value{i}() -> int {{ return {i}; }}\n")
+            flags.extend(["--module", path])
+            imports.append(f"import part{i};\n")
+        self.entry.write_text("".join(imports) + SMALL)
+        self.assertEqual(self.ok("run", *flags), 8)
+        self.refused("E_LIMIT", "static", "check", *flags)
+        self.entry.write_text("".join(imports[:-1]) + SMALL)
+        self.assertEqual(len(self.ok("check", *flags[:-2])["modules"]), 32)
+
     def test_scope_and_mutation(self):
         shutil.copytree(APPS / "booking", self.folder, dirs_exist_ok=True)
         (self.folder / "other.mica").write_text(

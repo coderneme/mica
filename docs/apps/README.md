@@ -37,10 +37,33 @@ $m app test "$d"
 
 ## Editing a rule
 
-- The host selects `main.mica`. Direct imports like `import rules;` load sibling modules. Symbol names are unique across loaded modules. Capitalize record names. A `record` has named fields and optional scalar defaults. Use checked signed 64-bit `int`, `text`, `bool` and `[T]`. Wrap nested collections in records. JSON records reject duplicate, unknown and missing required fields.
+- The host selects `main.mica`. By default, direct imports like `import rules;` load sibling modules. Symbol names are unique across loaded modules. Capitalize record names. A `record` has named fields and optional scalar defaults. Use checked signed 64-bit `int`, `text`, `bool` and `[T]`. Wrap nested collections in records. JSON records reject duplicate, unknown and missing required fields.
 - Each `fn` has typed parameters and an explicit result. Declare typed locals with `let` and update them with assignment. Branches use `if` and `else`. Each `for x in xs` traverses a snapshot of the list with block-local bindings. Expressions include integer addition, subtraction, multiplication, comparisons, equality, short-circuit logic and negation. `append` returns a new list, `sorted` orders text, and `ascii` checks text. `matched` takes raw text, a literal JSONL query and a record of integer parameters. Checking parses the template. Execution binds arguments and validates rows. `recover(expr, fallback)` catches explicit `fail` rejections only. Limits, overflow, permission and scan errors stop delivery.
 - `app check` checks declarations and all bodies including an optional sibling `tests.mica`, without reading the request or running business code. `app run` loads just the entry and imports. `app test` runs every boolean `test` against a shared budget without stdin. Application failures exit nonzero with empty stdout and JSON on stderr containing code, phase, file, line, column, reason and repair hint. Invalid CLI syntax uses the existing CLI diagnostics.
 - `context` shows the signature, direct definitions, callers and transitively affected tests. Add `--expand` for the selected body. `impact` uses the same graph. A type failure includes a conservative impact report. For incomplete or truncated analysis check the entire project. Always run the full tests after repair.
+
+## Share modules across applications
+
+The [ticket entry](../../examples/transactions/tickets/checked/main.mica) uses a calendar from its parent directory and the [same booking rules](../../examples/apps/booking/rules.mica) as the batch application. Select the files once in the shell to check the entry, inspect a shared function and run all three tests in place.
+
+```sh
+m=./target/release/mica
+dir=examples/transactions/tickets
+entry="$dir/checked/main.mica"
+set -- --module "$dir/calendar.mica" --module examples/apps/booking/rules.mica
+"$m" app check "$entry" "$@" --allow stdin
+"$m" app context "$entry" conflicts "$@"
+"$m" app impact "$entry" conflicts "$@"
+"$m" app test "$entry" "$@"
+```
+
+The `modules` list should contain `main.mica`, `calendar.mica`, `rules.mica` and `tests.mica`. The location for `conflicts` names `rules.mica`. Edit the selected file with that basename.
+
+- One `--module FILE` switches the command to explicit imports. Repeat it for every direct and indirect dependency, even a sibling. Use absolute paths or paths relative to the working directory. An old copy in either directory cannot fill in a missing selection.
+- Each module using a symbol from `rules.mica` must still declare `import rules;`. A missing selection reports `E_MODULE` at the import. Duplicate basenames and unused selections fail. Each module counts once toward the source and module limits.
+- Keep optional `tests.mica` beside the entry for `check`, `test`, `context` and `impact`. With explicit imports, `main.mica` and `tests.mica` are reserved and code cannot import `tests`. For `run` and `profile`, omit files used only by tests and supply `--allow stdin`.
+
+These commands work on the selected sources without opening a store. Keep the files immutable during review. The [transaction host](#one-booking-across-processes) continues to stage and identify its own approved files. Changing the binary or a deployed module still requires a reviewed upgrade.
 
 ## Locate a rejected record
 
@@ -54,7 +77,7 @@ Write a nonempty record literal at the rejection site. Specify every field, even
 
 ## Authority, budgets and replay
 
-`needs stdin;` declares a requirement. The host supplies `--allow stdin` separately for check and execution. Use a trusted, immutable source directory. Imports must be regular sibling files. Application expressions have no ambient file, network, process, model or stored-job API. Legacy entry points, the embedding library and MCP keep their previous scope. Pass `--quote-wide-ints` to encode wide output integers as decimal strings.
+`needs stdin;` declares a requirement. The host supplies `--allow stdin` separately for check and execution. Use trusted, immutable source directories. Imports must be regular files. The loader rejects symbolic links to modules. Application expressions have no ambient file, network, process, model or stored-job API. Legacy entry points, the embedding library and MCP keep their previous scope. Pass `--quote-wide-ints` to encode wide output integers as decimal strings.
 
 | Option | Default | Maximum |
 | --- | ---: | ---: |

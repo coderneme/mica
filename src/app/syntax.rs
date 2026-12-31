@@ -30,7 +30,7 @@ impl Pos {
             "E_REJECT" => "Correct the rejected value or handle this rejection with recover.",
             "E_TEST" => "Inspect this test and the functions it calls.",
             "E_ARITH" => "Keep integer calculations inside the signed 64-bit range.",
-            "E_MODULE" => "Use a regular sibling module and a direct import.",
+            "E_MODULE" => "Import the module directly. Keep files beside main.mica or select each import with --module FILE.",
             _ => "Check this declaration and nearby delimiters."
         };
         Box::new(Fault {
@@ -425,7 +425,7 @@ impl Parser {
 }
 
 impl Project {
-    pub fn parse(&mut self, file: &str, src: &str) -> Result<Vec<String>> {
+    pub fn parse(&mut self, file: &str, src: &str) -> Result<Map<String, Pos>> {
         let mut tokens = lex(file, src)?.into_iter();
         let now = tokens.next().unwrap();
         let mut p = Parser {
@@ -433,12 +433,12 @@ impl Project {
             now,
             deps: Set::new(),
         };
-        let mut imports = Set::new();
+        let mut imports = Map::new();
         while !p.peek().is_empty() {
             let pos = p.at();
             if p.eat("import") {
                 let id = p.name()?;
-                if !imports.insert(format!("{id}.mica")) {
+                if imports.insert(format!("{id}.mica"), pos.clone()).is_some() {
                     return Err(pos.error("E_MODULE", "duplicate import"));
                 }
                 p.need(";")?;
@@ -490,8 +490,10 @@ impl Project {
             };
             self.defs.insert(name, def);
         }
-        let children = imports.iter().cloned().collect();
-        self.imports.insert(file.into(), imports);
-        Ok(children)
+        let names = self.imports.entry(file.into()).or_default();
+        for name in imports.keys() {
+            names.insert(name.clone());
+        }
+        Ok(imports)
     }
 }

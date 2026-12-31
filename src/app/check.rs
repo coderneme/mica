@@ -78,7 +78,8 @@ impl Project {
                 )
             })?;
         if p.file != def.pos.file && !self.imports[&p.file].contains(&def.pos.file) {
-            return Err(p.error("E_MODULE", format!("import {} to use {name}", def.pos.file)));
+            let module = def.pos.file.trim_end_matches(".mica");
+            return Err(p.error("E_MODULE", format!("add `import {module};` to use {name}")));
         }
         Ok(def)
     }

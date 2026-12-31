@@ -19,7 +19,7 @@ jsonl.sum_by(.extension, .bytes, 3)
 
 In [this build](examples/files.jsonl), one source map takes up more space than both JavaScript files combined. Try [the next build](examples/files-grown.jsonl) with the [same script](examples/size-short.mica). One file grew by 4 KiB. The counts are unchanged, and JavaScript now leads with **10,240 bytes**.
 
-**Experimental applications**　Start with [build review](examples/apps/decision/main.mica) or [room booking](examples/apps/booking/main.mica). Build from source to use the separate `mica app` entry. Released builds and ordinary scripts keep their existing interfaces. [Run, check and modify the applications](docs/apps/README.md). [Keep bookings across requests](docs/apps/README.md#one-booking-across-processes) and [locate conflicts under a new policy](docs/apps/README.md#change-a-policy-without-losing-bookings).
+**Experimental applications**　Start with [build review](examples/apps/decision/main.mica) or [room booking](examples/apps/booking/main.mica). Build from source to use the separate `mica app` entry. Released builds and ordinary scripts keep their existing interfaces. [Run, check and modify the applications](docs/apps/README.md). [Share modules across applications](docs/apps/README.md#share-modules-across-applications). [Keep bookings across requests](docs/apps/README.md#one-booking-across-processes) and [locate conflicts under a new policy](docs/apps/README.md#change-a-policy-without-losing-bookings).
 
 ## Quickstart
 

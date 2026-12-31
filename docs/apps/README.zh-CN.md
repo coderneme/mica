@@ -37,10 +37,33 @@ $m app test "$d"
 
 ## 如何修改
 
-- 一份应用以 `main.mica` 为根，同层文件用 `import rules;` 直接引入。模块共享唯一符号名。记录名首字母大写。`record` 声明具名字段，支持标量默认值。`int` 是有溢出检查的有符号 64 位整数，另有 `bool`、`text`、`[T]`。更深集合用记录包装。JSON 记录拒绝多余字段、重复字段及缺少的必填字段。
+- 一份应用以 `main.mica` 为根，默认情况下，同层文件用 `import rules;` 直接引入。模块共享唯一符号名。记录名首字母大写。`record` 声明具名字段，支持标量默认值。`int` 是有溢出检查的有符号 64 位整数，另有 `bool`、`text`、`[T]`。更深集合用记录包装。JSON 记录拒绝多余字段、重复字段及缺少的必填字段。
 - `fn` 声明参数和返回类型。`let` 带类型，赋值只更新局部值。`if`、`else` 分支和 `for x in xs` 遍历使用块作用域。遍历使用开始时的列表。运算支持整数加减乘、比较、相等、短路逻辑和取反。`append` 产生新列表，`sorted` 对文本列表升序排列，`ascii` 检查字符范围。`matched` 接收原始文本、字面量查询和整数字段记录。模板在检查期解析，运行期绑定实参、核验每行。`recover(expr, fallback)` 仅捕获 `fail` 的显式拒绝。权限、扫描、预算和溢出错误继续终止。
 - `app check` 检查入口、导入模块和可选的 `tests.mica`，不执行业务或读取 stdin。`app run` 只加载入口及其导入。`app test` 在同一个预算内执行所有返回布尔值的 `test`，不读取请求。应用错误非零退出，stdout 为空，stderr 输出一份带错误码、阶段、文件、行列、原因和修正建议的 JSON。命令行参数格式错误仍由 CLI 报告。
 - `context` 给出签名、直接依赖、调用者和传递影响的测试。`--expand` 展开所选定义。`impact` 采用同一依赖图。静态类型检查失败时，错误对象带 `impact` 并扩大范围。解析失败或输出截断时按 `incomplete` 提示复核全部。修复后始终跑完整测试。没有按选择性测试结果放行的机制。
+
+## 跨应用共用模块
+
+[带序号的核验入口](../../examples/transactions/tickets/checked/main.mica)使用上一级目录的日历模块，与批量应用共用[预约规则](../../examples/apps/booking/rules.mica)。在终端选好文件后，就能原地检查入口、查看共享函数和影响范围、运行全部三项测试。
+
+```sh
+m=./target/release/mica
+dir=examples/transactions/tickets
+entry="$dir/checked/main.mica"
+set -- --module "$dir/calendar.mica" --module examples/apps/booking/rules.mica
+"$m" app check "$entry" "$@" --allow stdin
+"$m" app context "$entry" conflicts "$@"
+"$m" app impact "$entry" conflicts "$@"
+"$m" app test "$entry" "$@"
+```
+
+检查结果的 `modules` 应包含 `main.mica`、`calendar.mica`、`rules.mica` 和 `tests.mica`。`conflicts` 的位置指向 `rules.mica`，据此找到本次选中的同名文件进行修改。
+
+- 传入一次 `--module FILE`，本次命令就只使用明确指定的导入文件。直接和间接依赖每个文件各传一次，同目录的也要列出。可用绝对路径或相对当前工作目录的路径。遗漏文件时，不会自动补入任一目录的同名旧文件。
+- 每个使用 `rules.mica` 中符号的模块都要写 `import rules;`。缺少文件时，`E_MODULE` 会指出导入语句的位置。选中同名文件或未用到的文件会报错。同一模块只计入一次源码字节数和模块数。
+- 可选的 `tests.mica` 放在入口旁，由 `check`、`test`、`context` 和 `impact` 自动发现。显式选择文件时，`main.mica` 和 `tests.mica` 是保留文件名，程序不能导入 `tests`。运行 `run` 或 `profile` 时，去掉仅测试使用的文件，并传入 `--allow stdin`。
+
+以上命令无需打开数据库。核对期间请保持所选源码不变。[事务宿主](#跨进程共用一个预约簿)仍会暂存并核对获准部署的文件。更换可执行程序或部署模块仍需预览并核准升级。
 
 ## 指出需要修正的记录
 
@@ -54,7 +77,7 @@ $m app test "$d"
 
 ## 授权、上限和重放
 
-`needs stdin;` 只作声明。宿主在检查和执行时分别授予 `--allow stdin`。可读取的应用源码由宿主选择，导入只接受同层常规文件。部署时固定并保护源码目录。应用只能计算值，不能读写文件、访问网络、启动进程、调用模型或修改持久任务。旧 CLI、嵌入库、MCP 沿用原入口。显式传入 `--quote-wide-ints` 可将超宽输出整数写成十进制字符串。
+`needs stdin;` 只作声明。宿主在检查和执行时分别授予 `--allow stdin`。可读取的应用源码由宿主选择，导入只接受常规文件，拒绝指向模块的符号链接。部署时固定并保护源码目录。应用只能计算值，不能读写文件、访问网络、启动进程、调用模型或修改持久任务。旧 CLI、嵌入库、MCP 沿用原入口。显式传入 `--quote-wide-ints` 可将超宽输出整数写成十进制字符串。
 
 | 选项 | 默认 | 硬上限 |
 | --- | ---: | ---: |

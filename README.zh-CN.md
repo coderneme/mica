@@ -19,7 +19,7 @@ jsonl.sum_by(.extension, .bytes, 3)
 
 [原始清单](examples/files.jsonl)中，一份源码映射文件就比两份 JavaScript 脚本加起来还大。用[同一段脚本](examples/size-short.mica)试试[下一次构建](examples/files-grown.jsonl)。只有一个文件增大了 4 KiB，各类文件的数量没变，JavaScript 却以 **10,240 字节**排到了第一。
 
-**源码开发版 · 应用模式**　从 [构建审核](examples/apps/decision/main.mica) 或 [预约簿](examples/apps/booking/main.mica) 开始。从源码构建后可使用独立的 `mica app` 入口，普通脚本和已发布版本沿用原有接口。[运行、检查和修改两个应用](docs/apps/README.zh-CN.md)。[跨请求保存预约](docs/apps/README.zh-CN.md#跨进程共用一个预约簿)，[核对新规则并定位冲突](docs/apps/README.zh-CN.md#保留预约并更换规则)。
+**源码开发版 · 应用模式**　从 [构建审核](examples/apps/decision/main.mica) 或 [预约簿](examples/apps/booking/main.mica) 开始。从源码构建后可使用独立的 `mica app` 入口，普通脚本和已发布版本沿用原有接口。[运行、检查和修改两个应用](docs/apps/README.zh-CN.md)。[跨应用共用模块](docs/apps/README.zh-CN.md#跨应用共用模块)。[跨请求保存预约](docs/apps/README.zh-CN.md#跨进程共用一个预约簿)，[核对新规则并定位冲突](docs/apps/README.zh-CN.md#保留预约并更换规则)。
 
 ## 快速上手
 
