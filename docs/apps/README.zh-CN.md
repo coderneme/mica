@@ -255,6 +255,10 @@ printf '%s' '{"op":"cancel","id":"b"}' | python3 "$host" submit "$store" late --
 
 带条件的回执额外包含 `if_revision`。重试必须保留原请求号、原字节和原条件。宿主先核对已提交的回执，即使成功操作本身推进了版本，也会返回原答复。只读 `receipt` 仍按请求号和原字节取回历史结果。
 
+要确认某次提交，在 `receipt` 上加 `--if-revision N` 核对**原提交的条件**。原来没有版本条件时用 `--unguarded`。例如，依据第 1 版确认的取消可能返回第 2 版。即使库已到第 3 版，确认这次取消仍用 `--if-revision 1`。不匹配时标准输出为空。`submit` 和 `receipt` 都拒绝重复指定条件，即使两个数字相同。
+
+在 Python 中用只读连接调用 `host.replay(db, key, raw, if_revision)`。原提交无条件时传 `None`。匹配返回回执字节，未知请求号返回 `None`，不匹配抛出 `ValueError`。只查历史而不核对条件时用 `host.receipt(db, key, raw)`。两种读法都不能证明当前预约状态。
+
 ## 只取消核对过的那笔预约
 
 如果其他房间的变化不影响取消决定，可在**新库**中使用[按笔发号的入口](../../examples/transactions/tickets/main.mica)。它沿用现有宿主和[预约准入规则](../../examples/apps/booking/rules.mica)。构建 CLI 后，在仓库根目录单独运行下面的例子。

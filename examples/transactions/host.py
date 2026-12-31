@@ -264,18 +264,24 @@ def validate(key, raw):
         raise ValueError("invalid request ID or size")
 
 
-def replay(db, key, raw, if_revision):
+def validate_revision(if_revision):
+    if if_revision is not None and (type(if_revision) is not int or not 0 <= if_revision < 2**63):
+        raise ValueError("invalid state revision")
+
+
+def replay(db, key, raw, if_revision, *, quote_wide_ints=False):
+    """Match the original condition, including None for an unguarded request."""
+    validate_revision(if_revision)
     saved = receipt(db, key, raw)
     if saved is not None and json.loads(saved).get("if_revision") != if_revision:
         raise ValueError("request ID already used with a different revision condition")
-    return saved
+    return _delivery(saved, quote_wide_ints) if saved is not None else None
 
 
 def submit(db, app, key, raw, *, if_revision=None, quote_wide_ints=False):
     entry, identity = app
     validate(key, raw)
-    if if_revision is not None and (type(if_revision) is not int or not 0 <= if_revision < 2**63):
-        raise ValueError("invalid state revision")
+    validate_revision(if_revision)
     raw = json_input(raw, "request", INPUT_LIMIT)
 
     config = None
@@ -288,9 +294,9 @@ def submit(db, app, key, raw, *, if_revision=None, quote_wide_ints=False):
                 raise ValueError("store or deployment mismatch")
             _, config, revision, state = row
             # A completed request may itself have advanced the revision.
-            saved = replay(db, key, raw, if_revision)
+            saved = replay(db, key, raw, if_revision, quote_wide_ints=quote_wide_ints)
             if saved is not None:
-                return _delivery(saved, quote_wide_ints)
+                return saved
             if if_revision is not None and if_revision != revision:
                 raise ValueError("state revision changed, review the current state")
         contract = contract_id(db, identity, config)
@@ -302,9 +308,9 @@ def submit(db, app, key, raw, *, if_revision=None, quote_wide_ints=False):
                                  "WHERE id=1 AND deployment=? AND config=?", (identity, config))
             if current.fetchone() != (revision,):
                 continue
-            saved = replay(db, key, raw, if_revision)
+            saved = replay(db, key, raw, if_revision, quote_wide_ints=quote_wide_ints)
             if saved is not None:
-                return _delivery(saved, quote_wide_ints)
+                return saved
             changed = updated != state
             if changed:
                 revision += 1
@@ -502,7 +508,8 @@ def main():
             cmd.add_argument("--check", help="JSON request to review the initial configuration on empty state")
         else:
             cmd.add_argument("request_id")
-            cmd.add_argument("--if-revision", type=int, help="only apply a new request to this state revision")
+            cmd.add_argument("--if-revision", type=int, action="append",
+                             help="only apply a new request to this state revision")
         cmd.add_argument("sources", nargs="+", type=Path)
     for action in ("upgrade", "rollback"):
         cmd = sub.add_parser(action, help="preview a transition or apply a reviewed approval")
@@ -519,6 +526,10 @@ def main():
     history = sub.add_parser("receipt", help="read a past response from the selected store only")
     history.add_argument("store", type=Path)
     history.add_argument("request_id")
+    history.add_argument("--if-revision", type=int, action="append",
+                         help="require this condition on the original request")
+    history.add_argument("--unguarded", dest="if_revision", action="append_const", const=None,
+                         help="require an original request without a revision condition")
     changes = sub.add_parser("change-receipt", help="read a committed upgrade or rollback by approval")
     changes.add_argument("store", type=Path)
     changes.add_argument("approval")
@@ -532,6 +543,10 @@ def main():
         sub.choices[command].add_argument("--context", action="store_true",
                                           help="supply the contract digest and separate review from replies")
     args = parser.parse_args()
+    if args.action in ("submit", "receipt"):
+        if args.if_revision and len(args.if_revision) != 1:
+            raise ValueError("expected only one revision condition")
+        revision = args.if_revision[0] if args.if_revision else None
     if args.action == "change-receipt":
         with closing(connect(args.store, readonly=True)) as db:
             saved = change_receipt(db, args.approval)
@@ -543,7 +558,10 @@ def main():
         raw = sys.stdin.buffer.read(INPUT_LIMIT + 1)
         validate(args.request_id, raw)
         with closing(connect(args.store, readonly=True)) as db:
-            saved = receipt(db, args.request_id, raw, quote_wide_ints=args.quote_wide_ints)
+            if args.if_revision:
+                saved = replay(db, args.request_id, raw, revision, quote_wide_ints=args.quote_wide_ints)
+            else:
+                saved = receipt(db, args.request_id, raw, quote_wide_ints=args.quote_wide_ints)
         if saved is None:
             raise ValueError("no committed receipt for this request ID")
         sys.stdout.buffer.write(saved)
@@ -586,7 +604,7 @@ def main():
         else:
             raw = sys.stdin.buffer.read(INPUT_LIMIT + 1)
             with closing(connect(args.store)) as db:
-                response = submit(db, app, args.request_id, raw, if_revision=args.if_revision,
+                response = submit(db, app, args.request_id, raw, if_revision=revision,
                                   quote_wide_ints=args.quote_wide_ints)
             sys.stdout.buffer.write(response)
 

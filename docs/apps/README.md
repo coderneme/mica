@@ -255,6 +255,10 @@ The condition covers the entire store, starting at revision 0. A different room 
 
 A guarded response includes `if_revision`. Retry with the original request ID, bytes and condition. The host checks for a committed receipt first, so even an operation that advanced the revision can replay its original response. Read-only `receipt` still retrieves history using the request ID and original bytes.
 
+To verify a particular request, add `--if-revision N` to `receipt` for the **original condition** or `--unguarded` if the original submission had none. A cancellation reviewed at revision 1 can return revision 2. Use `--if-revision 1` to confirm that decision even if the store has since reached revision 3. A mismatch leaves stdout empty. Both `submit` and `receipt` reject repeated conditions, even when the numbers agree.
+
+In Python use `host.replay(db, key, raw, if_revision)` on a read-only connection, passing `None` for an unguarded request. It returns the receipt bytes or `None` for an unknown ID and raises `ValueError` on mismatch. Use `host.receipt(db, key, raw)` for history regardless of condition. Neither operation establishes the current booking status.
+
 ## Cancel the booking you reviewed
 
 If a change in another room should leave a cancellation valid, start a **fresh store** with the [ticket entry](../../examples/transactions/tickets/main.mica). It uses the existing host and [admission rules](../../examples/apps/booking/rules.mica). Run this independent example from the repository root after building the CLI.

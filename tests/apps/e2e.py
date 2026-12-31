@@ -616,6 +616,11 @@ class Transactions(StoreCase):
         before = self.store.read_bytes()
         stale = ("submit", "cancel", "--if-revision", "1")
         self.assertIn("revision", self.call(*stale, data=cancel, error=True))
+        # Adding a second condition must never authorize the replacement.
+        for first, second in [(1, 3), (3, 1), (3, 3)]:
+            error = self.call("submit", "cancel", "--if-revision", str(first),
+                              "--if-revision", str(second), data=cancel, error=True)
+            self.assertIn("one revision condition", error)
         self.assertEqual(self.store.read_bytes(), before)
         self.assertEqual(self.saved()[1], [replacement])
         # A match against a rejected request must not look like a committed receipt.
@@ -628,6 +633,17 @@ class Transactions(StoreCase):
         before = self.store.read_bytes()
         self.assertEqual(self.call(*current, data=cancel), reply)
         self.assertEqual(self.call("receipt", "confirmed", data=cancel), reply)
+        self.assertEqual(self.call("receipt", "confirmed", "--if-revision", "3", data=cancel), reply)
+        self.assertEqual(json.loads(self.call("receipt", "other", "--unguarded", data=cancel))["revision"], 2)
+        self.call("receipt", "other", "--if-revision", "1", data=cancel, error=True)
+        for flags in [("--if-revision", "4"), ("--unguarded",), ("--if-revision", "5", "--if-revision", "3"),
+                      ("--unguarded", "--if-revision", "3"), ("--if-revision", "3", "--unguarded")]:
+            self.call("receipt", "confirmed", *flags, data=cancel, error=True)
+        with closing(host.connect(self.store, readonly=True)) as db:
+            self.assertEqual(host.replay(db, "confirmed", cancel, 3), reply)
+            for invalid in (True, 3.0, -1, 2**63):
+                with self.assertRaisesRegex(ValueError, "invalid state revision"):
+                    host.replay(db, "confirmed", cancel, invalid)
         for flags in [(), ("--if-revision", "5")]:
             self.call("submit", "confirmed", *flags, data=cancel, error=True)
         self.call("submit", "other", "--if-revision", "1", data=cancel, error=True)
@@ -676,6 +692,9 @@ class Transactions(StoreCase):
                 reply = host.submit(db, app, "one", raw, if_revision=0)
             self.assertEqual(replies, [reply])
             self.assertEqual(json.loads(reply), {"revision": 1, "if_revision": 0, "result": "booked"})
+            self.assertEqual(host.replay(db, "one", raw, 0), reply)
+            with self.assertRaisesRegex(ValueError, "different revision condition"):
+                host.replay(db, "one", raw, None)
             self.assertEqual(db.total_changes, 0)
         self.assertEqual(len(self.saved()[2]), 1)
 
@@ -849,6 +868,9 @@ fn main(input: Input) -> Commit {
         reader.parent.mkdir(parents=True)
         shutil.copyfile(host.__file__, reader)
         self.assertEqual(self.call("receipt", "second", flag, data=raw, program=reader), shown)
+        self.assertEqual(self.call("receipt", "second", flag, "--if-revision", "1",
+                                   data=raw, program=reader), shown)
+        self.call("receipt", "second", flag, "--if-revision", "2", data=raw, program=reader, error=True)
         self.assertEqual(self.store.read_bytes(), before)
 
     @contextmanager

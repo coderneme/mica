@@ -16,6 +16,12 @@ The application work started at `f57a14c` and was integrated with `34c08ad`. Its
 
 The integrated CLI replayed both policies on one build. Each implementation passed 14 baseline and 23 final cases. Replay checks the source manifest, application files, test names, case IDs, failure codes and binary stability within the run. Different machines can produce different binary digests. Historical timings below describe the development branch.
 
+## 取消前只接受一个版本条件 / One revision condition per decision
+
+第 1 版的预约被取消，原编号在第 3 版重新使用。要求第 1 版的迟到取消原本就会失败，但再附一个第 3 版条件，旧宿主会按最后一个条件删除替换后的预约。现在[提交或查询](README.zh-CN.md#只修改刚刚查看的版本)时只能指定一个条件。44 项额外核对中，18 次重复条件和 16 次条件不符均无写入，8 次历史查询或条件匹配返回原件，2 次在核对后只带第 3 版条件成功提交。
+
+After a booking ID was reused at revision 3, a delayed cancellation for revision 1 failed as intended. Adding a second condition for revision 3 used to cancel the replacement. [Submissions and lookups](README.md#act-on-the-revision-you-reviewed) now reject repeated conditions. In 44 additional checks, all 18 repeated conditions and 16 mismatches left the database unchanged. Eight history or matching lookups returned the original answers and two corrected submissions used only the approved condition.
+
 ## 写入前核对状态 / Check state before commit
 
 两个能通过静态检查的程序分别将整数保存为文本、将订单保存为只有编号的记录。首次请求成功，重启后原请求号也能读回成功回执，新请求却无法读取状态。[复用字段检查](README.zh-CN.md#写入前检查下一次要读取的字段)让两者都在首次写入前停止。另将 20 个候选字段交给旧版程序实际读回，8 个可读的全部通过，12 个不可读的全部拒绝且位置一致。旧版建库的预约经升级和回退仍能重放，回退后旧版继续拒绝重复预约。
