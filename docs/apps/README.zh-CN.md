@@ -400,4 +400,6 @@ PY
 
 `python3 tests/apps/replay.py` 重放两版 Mica、应用测试和同输入的两版 Python。`python3 tests/apps/e2e.py` 另测权限、错误和预算。`python3 tests/apps/score.py` 显示目前缺失的 Agent 指标。[计量办法](evaluation.md) 单列真实变更总成本。公开用例只做回归。
 
+需要缩短全量端到端检查的等待时，可用 `python3 tests/apps/e2e.py --parallel`。最多三个独立进程分组执行，按组依次输出报告。任意一组失败，整个命令就失败。串行运行或指定个别测试时省略该选项。
+
 后续需要评估数据结构转换、回执保留、本地服务、显式授权的包接口、跨模块十次盲改以及不指定语言时的自主选择率。

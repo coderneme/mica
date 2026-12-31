@@ -1,5 +1,5 @@
 """Exercise the installed Rust CLI, independently of the public Python oracle."""
-from contextlib import closing
+from contextlib import closing, ExitStack
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -1343,5 +1343,31 @@ fn main(x: Input) -> Commit {
                          {"revision": 2, "result": "conflict"})
 
 
+def parallel():
+    # Each case owns its temporary directory. Keep the host patches and all
+    # steps of each transaction test together in one interpreter.
+    suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
+    names = [test.id().removeprefix("__main__.") for group in suite for test in group]
+    if not names or len(names) != len(set(names)):
+        raise SystemExit("expected a nonempty list of distinct application tests")
+    with ExitStack() as stack:
+        children = []
+        for i in range(min(3, len(names))):
+            out = stack.enter_context(tempfile.TemporaryFile())
+            command = [sys.executable, __file__, *names[i::3]]
+            proc = stack.enter_context(subprocess.Popen(command, stdout=out, stderr=subprocess.STDOUT))
+            children.append((proc, out))
+        # Drain every group in order, including failures after the first one.
+        failed = False
+        for proc, out in children:
+            if proc.wait():
+                failed = True
+            out.seek(0)
+            shutil.copyfileobj(out, sys.stderr.buffer)
+        return int(failed)
+
+
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--parallel"]:
+        sys.exit(parallel())
     unittest.main(verbosity=2)

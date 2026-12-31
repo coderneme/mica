@@ -92,6 +92,18 @@ python3 tests/apps/compat.py
 
 运行 `python3 tests/apps/e2e.py` 可复核 10 组应用检查、14 组事务检查、13 组预约序号和核验检查、20 组部署切换与迁移检查。交错测试在选定步骤启动另一个独立进程，等其提交后继续。使用实际 Mica 结果和两个独立数据库连接。
 
+全量检查可选 `python3 tests/apps/e2e.py --parallel`。按发现顺序轮流分给三个进程，各 19 项。单项内部的进程重启、交错步骤和临时数据库保持独立。与串行逐项核对测试名和结果，57 项无缺漏或重复。用同一批测试检查 `e0023b0` 的预约应用，保留了两条缺少冲突详情的错误和一条应用测试名单不符的失败，整组非零退出。
+
+用已构建的工作树交替执行两对。整轮从日常 `verify.sh source` 开始，接着运行端到端检查和 `replay.py`，包括核对结果的时间。没有计入打包、干净重建、手册和远端核对。
+
+| 同机检查 | 串行 1 | 并行 1 | 并行 2 | 串行 2 |
+| --- | ---: | ---: | ---: | ---: |
+| 整轮墙钟，秒 | 34.76 | 18.01 | 17.96 | 34.61 |
+| 端到端检查墙钟，秒 | 27.67 | 10.88 | 10.86 | 27.64 |
+| 端到端检查 CPU，秒 | 26.36 | 28.91 | 28.71 | 26.62 |
+
+The optional `--parallel` run saved about 16.7 seconds per local verification cycle in these two pairs. It used more CPU. The end-to-end command's single peak RSS reading from `wait4` was 40–41 MiB in each run. Combined memory across workers was not measured. The default serial command and individual test selectors are unchanged.
+
 | 场景 | 核对结果 |
 | --- | --- |
 | 同房间同一时段 | 两个初始判断都是 booked。先提交的一笔生效，另一笔重算为 conflict，状态版本为 1 |

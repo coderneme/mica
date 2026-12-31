@@ -400,4 +400,6 @@ Pass the original JSON as `bytes` or `bytearray`. The host snapshots mutable inp
 
 `python3 tests/apps/replay.py` runs both versions with their Mica tests and Python controls. Run `python3 tests/apps/e2e.py` for negative checks and `python3 tests/apps/score.py` for the current unmeasured Agent metrics. The [evaluation protocol](evaluation.md) separates application regression from complete change cost.
 
+To run the full end-to-end suite with up to three independent workers, use `python3 tests/apps/e2e.py --parallel`. Each worker reports its group in turn. Any failed group fails the command. Leave off the flag for a serial run or to select individual tests.
+
 Open questions include schema conversion, receipt retention, local services, capability-scoped versioned packages, ten blind multi-module changes and autonomous language selection.
