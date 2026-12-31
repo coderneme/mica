@@ -18,7 +18,8 @@ use std::{
 pub fn expected_digest<'de, D: serde::Deserializer<'de>>(
     de: D,
 ) -> Result<Option<InputSha256>, D::Error> {
-    String::deserialize(de)?
+    stream::Text::deserialize(de)?
+        .0
         .parse()
         .map(Some)
         .map_err(serde::de::Error::custom)

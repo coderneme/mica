@@ -69,7 +69,7 @@ const ROW_LIMIT: usize = 16384;
 const COUNT_TAG: &str = "rows";
 
 #[derive(Deserialize)]
-struct Text<'a>(#[serde(borrow)] Cow<'a, str>);
+pub(crate) struct Text<'a>(#[serde(borrow)] pub(crate) Cow<'a, str>);
 
 #[derive(Deserialize)]
 #[serde(rename_all = "lowercase")]

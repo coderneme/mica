@@ -726,7 +726,7 @@ impl RequestPlan {
                     let list = PartialList::from_json(job.input.get(), job.input_sha256.as_ref())?;
                     self.for_partials(&job.id, &list, job.ttl_seconds)?
                 } else {
-                    let input: String = serde_json::from_str(job.input.get())?;
+                    let stream::Text(input) = serde_json::from_str(job.input.get())?;
                     let digest = job
                         .input_sha256
                         .context("input_sha256 required for request")?;
@@ -1307,8 +1307,16 @@ await llm.analyze("positions")"#;
             {"input":"usage.jsonl","id":"cost","ttl_seconds":600,"input_sha256":hash.as_str().to_uppercase()},
             {"id":"all","input":parts,"input_sha256":list.sha256()?}
         ]);
+        let jobs = manifest.to_string();
+        let predicted = binding.requests(&jobs)?;
+        // Escapes in the file name and uppercase digest must decode to
+        // the same approved bytes as their unescaped counterparts.
+        let escaped = jobs
+            .replace("usage.jsonl", r"usage\u002ejsonl")
+            .replace('F', r"\u0046");
+        assert_eq!(binding.requests(&escaped)?, predicted);
         assert_eq!(
-            binding.requests(&manifest.to_string())?,
+            predicted,
             [
                 ExpectedRequest {
                     id: "cost".to_owned(),
