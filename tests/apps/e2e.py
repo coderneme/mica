@@ -359,6 +359,95 @@ class StoreCase(unittest.TestCase):
             return state[0], json.loads(state[1]), rows
 
 
+class DeploymentChecks(StoreCase):
+    def command(self, *args, data=b"", error=None):
+        p = subprocess.run([sys.executable, host.__file__, *args], input=data,
+                           capture_output=True, cwd=self.folder, timeout=10)
+        if error:
+            self.assertEqual((p.returncode, p.stdout), (1, b""), p.stderr)
+            problem = json.loads(p.stderr)
+            self.assertEqual(problem["code"], error)
+            return problem
+        self.assertEqual((p.returncode, p.stderr), (0, b""), p.stderr)
+        return p.stdout
+
+    def test_reviewed_initialization(self):
+        rule = self.folder / "rules.mica"
+        original = self.sources[1].read_bytes()
+        rule.write_bytes(original)
+        self.sources[1] = rule
+        review = json.loads(self.command("check", *self.sources))
+        files = {path.name: sha256(path.read_bytes()).hexdigest() for path in self.sources}
+        binary = sha256(CLI.read_bytes()).hexdigest()
+        identity = host.encode(["v1", binary, sorted(files.items())])
+        pin = sha256(identity).hexdigest()
+        self.assertEqual(review["deployment"], pin)
+        self.assertEqual(review["sources"], files)
+        self.assertEqual(review["executable"], binary)
+        self.assertFalse(review["context"])
+        self.assertFalse(self.store.exists())
+
+        rule.write_bytes(original.replace(b"a.room == b.room", b"a.room != b.room"))
+        changed = json.loads(self.command("check", *self.sources))
+        self.assertEqual(review["check"], changed["check"])
+        self.assertNotEqual(changed["deployment"], pin)
+        self.assertIn("deployment", self.call("init", "--deployment", pin, error=True))
+        self.assertFalse(self.store.exists())
+        rule.write_bytes(original)
+        self.assertIn("deployment", self.call("init", "--context", "--deployment", pin, error=True))
+        self.assertFalse(self.store.exists())
+        self.call("init", "--deployment", pin)
+        with closing(host.connect(self.store)) as db:
+            self.assertEqual(db.execute("SELECT deployment FROM snapshot").fetchone()[0], identity)
+        self.request("first", self.first, "booked", 1)
+        self.request("second", self.second, "conflict", 1)
+        revision, active, receipts = self.saved()
+        self.assertEqual((revision, active, len(receipts)), (1, [self.first], 2))
+
+    def test_checked_run_binds_imports_before_input(self):
+        main = self.folder / "main.mica"
+        main.write_text("needs stdin; import fee; fn main(n: int) -> int { return price(n); }")
+        module = self.folder / "fee.mica"
+        code = "fn price(n: int) -> int { return n + n; }"
+        module.write_text(code)
+        reviewed = json.loads(self.command("check", main, module))
+        pin = reviewed["deployment"]
+        run = ["run", "--deployment", pin, module, main]
+        self.assertEqual(self.command(*run, data=b"4"), b"8\n")
+        self.assertEqual(self.command(*run, "--quote-wide-ints", data=b"4503599627370497"),
+                         b'"9007199254740994"\n')
+        self.command(*run, data=b"invalid", error="E_INPUT")
+        module.write_text(code.replace("+", "-"))
+        current = json.loads(self.command("check", module, main))
+        self.assertEqual(reviewed["check"], current["check"])
+        self.assertNotEqual(pin, current["deployment"])
+        for data in (b"4", b"invalid"):
+            err = self.command(*run, data=data, error="E_TRANSACTION")
+            self.assertIn("deployment", err["message"])
+        self.command(*run, "--deployment", current["deployment"], data=b"4", error="E_TRANSACTION")
+        self.assertFalse(self.store.exists())
+
+    def test_same_size_entry_edit_and_context_selection(self):
+        main = self.folder / "main.mica"
+        code = (APPS / "decision/main.mica").read_text()
+        main.write_text(code)
+        review = json.loads(self.command("check", main))
+        cmd = ["run", main, "--deployment", review["deployment"]]
+        request = host.encode({"minimum": 4, "jsonl": '{"extension":"js","bytes":4}\n'})
+        self.assertEqual(json.loads(self.command(*cmd, data=request)), {"decision": "review"})
+        main.write_text(code.replace("hits <= limit", "hits <  limit"))
+        changed = json.loads(self.command("check", main))
+        self.assertEqual(review["check"], changed["check"])
+        self.command(*cmd, data=request, error="E_TRANSACTION")
+
+        self.sources = [ROOT / "examples/transactions/checked/main.mica", *self.sources[1:]]
+        context = json.loads(self.command("check", "--context", *self.sources))
+        self.assertTrue(context["context"])
+        self.command("run", *self.sources, "--deployment", context["deployment"], error="E_TRANSACTION")
+        self.call("init", "--context", "--deployment", context["deployment"])
+        self.assertEqual(self.saved(), (0, [], []))
+
+
 class Transactions(StoreCase):
     def test_delayed_cancel_cannot_remove_a_reused_id_with_a_revision_guard(self):
         self.call("init")

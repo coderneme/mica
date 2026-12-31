@@ -1,4 +1,4 @@
-"""Explicit local transaction host for a pure Mica application. Python 3.10+."""
+"""Review, run or transact with a local Mica application. Python 3.10+."""
 import argparse
 from contextlib import closing, contextmanager
 from hashlib import sha256
@@ -435,6 +435,12 @@ def change(db, app, approval, *, check=None, config=None, state_change=None, set
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="action", required=True)
+    review = sub.add_parser("check", help="check a snapshot and show its deployment digest")
+    review.add_argument("sources", nargs="+", type=Path)
+    run = sub.add_parser("run", help="send stdin to a reviewed stateless application")
+    run.add_argument("sources", nargs="+", type=Path)
+    run.add_argument("--quote-wide-ints", action="store_true")
+    run.set_defaults(context=False)
     for action in ("init", "submit"):
         cmd = sub.add_parser(action)
         cmd.add_argument("store", type=Path)
@@ -462,7 +468,10 @@ def main():
     changes = sub.add_parser("change-receipt", help="read a committed upgrade or rollback by approval")
     changes.add_argument("store", type=Path)
     changes.add_argument("approval")
-    for command in ("init", "submit", "upgrade", "rollback"):
+    for command in ("run", "init"):
+        sub.choices[command].add_argument("--deployment", action="append", required=command == "run",
+                                          help="require the exact deployment digest reviewed with check")
+    for command in ("check", "init", "submit", "upgrade", "rollback"):
         sub.choices[command].add_argument("--context", action="store_true",
                                           help="supply the contract digest and separate review from replies")
     args = parser.parse_args()
@@ -483,6 +492,23 @@ def main():
         sys.stdout.buffer.write(saved)
         return
     with application(args.sources, context=args.context) as app:
+        entry, identity = app
+        if args.action == "check":
+            _, executable, files = json.loads(identity)
+            report = dict(check=invoke(entry, "check"), deployment=digest(identity),
+                          executable=executable, sources=dict(files), context=args.context)
+            sys.stdout.buffer.write(encode(report) + b"\n")
+            return
+        if args.action in ("init", "run") and args.deployment is not None:
+            if args.deployment != [digest(identity)]:
+                raise ValueError("expected one matching deployment digest")
+        if args.action == "run":
+            # Only the reviewed snapshot gets the request. Preserve the CLI's
+            # input limits, output bytes, diagnostics and exit status.
+            import subprocess
+            flags = ["--quote-wide-ints"] if args.quote_wide_ints else []
+            cmd = [CLI, "app", "run", entry, "--allow", "stdin", *flags]
+            raise SystemExit(subprocess.run(cmd).returncode)
         if args.action == "init":
             initialize(args.store, app, args.config.encode())
         elif args.action in ("upgrade", "rollback"):

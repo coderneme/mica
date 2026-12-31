@@ -65,6 +65,40 @@ The `modules` list should contain `main.mica`, `calendar.mica`, `rules.mica` and
 
 These commands work on the selected sources without opening a store. Keep the files immutable during review. The [transaction host](#one-booking-across-processes) continues to stage and identify its own approved files. Changing the binary or a deployed module still requires a reviewed upgrade.
 
+## Run the files you reviewed
+
+Changing `a.room == b.room` to `a.room != b.room` leaves the module names, byte count and static check output unchanged. The edited rule can accept two overlapping bookings. If the source directory can change, use the [example host](../../examples/transactions/host.py) to identify a specific deployment.
+
+```sh
+host=examples/transactions/host.py
+set -- examples/apps/booking/main.mica examples/apps/booking/rules.mica examples/apps/booking/state.mica
+python3 "$host" check "$@"
+```
+
+Check the executable and every named file against trusted originals. The report includes their SHA-256 digests, the context mode and the static check. Save the **independently approved** `deployment` value as `approved`. Do not automatically accept the current candidate's digest.
+
+```sh
+printf '%s\n' '{"ops":[{"op":"book","room":"A","id":"a","start":60,"end":90}]}' |
+  python3 "$host" run "$@" --deployment "${approved:?}"
+```
+
+This grants stdin to the stateless application and returns `{"active":["a"],"events":["booked"]}`. The host stages the files once, checks the deployment before forwarding stdin and uses the same copy for execution. Missing, conflicting or stale approvals stop the run. Keep the host, executable and temporary directory protected. The deployment covers all selected files by name and content, the executable and context mode. Review the request, configuration, destination and output options such as `--quote-wide-ints` separately.
+
+For [a new store](#one-booking-across-processes), check the **transaction** entry and its sources separately. Pass its reviewed digest with `init --deployment "$approved"` and use the same `--context` choice on both commands. A mismatch leaves the store uncreated. Omitting this option retains the original trusted initialization. Existing stores already verify deployment on submission.
+
+An existing Python process can avoid starting Python for every request. Pass the filenames, approved digest and JSON bytes to this function from the checkout root.
+
+```python
+from pathlib import Path
+from examples.transactions import host
+
+def run_reviewed(paths, approved, request):
+    with host.application([Path(p) for p in paths]) as (entry, identity):
+        if host.digest(identity) != approved:
+            raise ValueError("deployment changed")
+        return host.invoke(entry, "run", request)
+```
+
 ## Locate a rejected record
 
 Existing statements such as `fail "conflict";` still work. When several records can cause the same error, select the integers the caller may see. For example, declare `record Pair { prior: int, current: int }` in a module and use `fail "conflict", Pair { prior: 2, current: 3 };` in a function. The code remains `E_REJECT`. The following excerpt shows the extra diagnostic field.

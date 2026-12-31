@@ -65,6 +65,40 @@ set -- --module "$dir/calendar.mica" --module examples/apps/booking/rules.mica
 
 以上命令无需打开数据库。核对期间请保持所选源码不变。[事务宿主](#跨进程共用一个预约簿)仍会暂存并核对获准部署的文件。更换可执行程序或部署模块仍需预览并核准升级。
 
+## 只运行核准过的文件
+
+把 `a.room == b.room` 改成 `a.room != b.room` 后，模块名、源码字节数和静态检查结果完全相同，但同一间房可能被重复订入。如果审核后目录仍会变动，可以让[示例宿主](../../examples/transactions/host.py)标明具体部署。
+
+```sh
+host=examples/transactions/host.py
+set -- examples/apps/booking/main.mica examples/apps/booking/rules.mica examples/apps/booking/state.mica
+python3 "$host" check "$@"
+```
+
+对照可信原件逐一核对可执行程序和全部文件。报告列出它们的 SHA-256、上下文模式和静态检查结果。将**独立核准**的 `deployment` 值保存为变量 `approved`。不要自动采纳当前候选返回的摘要。
+
+```sh
+printf '%s\n' '{"ops":[{"op":"book","room":"A","id":"a","start":60,"end":90}]}' |
+  python3 "$host" run "$@" --deployment "${approved:?}"
+```
+
+这条命令向无状态应用授予标准输入，返回 `{"active":["a"],"events":["booked"]}`。宿主暂存一份文件，核对部署后才转交输入，并用同一份文件执行。缺少核准、重复指定或核准过期都不能运行。宿主、可执行程序和暂存目录需要受保护。部署摘要覆盖全部所选文件的名称和内容、可执行程序与上下文模式。请求、配置、目标位置和 `--quote-wide-ints` 等输出选项要另行核准。
+
+[新建预约库](#跨进程共用一个预约簿)时，请单独检查**事务入口**及其依赖，用该部署的核准值给 `init` 增加 `--deployment "$approved"`，两次选择相同的 `--context` 模式。摘要不符就不建库。省略该选项保留原有的可信初始化。已有库在提交时仍会核对部署。
+
+已有 Python 进程可省去每次启动 Python 的时间。在仓库根目录使用下面的函数，传入文件名列表、已核准的摘要和请求 JSON 字节。
+
+```python
+from pathlib import Path
+from examples.transactions import host
+
+def run_reviewed(paths, approved, request):
+    with host.application([Path(p) for p in paths]) as (entry, identity):
+        if host.digest(identity) != approved:
+            raise ValueError("deployment changed")
+        return host.invoke(entry, "run", request)
+```
+
 ## 指出需要修正的记录
 
 原来的 `fail "conflict";` 仍然可用。如果同一错误可能涉及不同记录，在 `fail` 后列出允许交给调用者的整数。例如在模块中声明 `record Pair { prior: int, current: int }`，在函数中写 `fail "conflict", Pair { prior: 2, current: 3 };`。错误码仍为 `E_REJECT`，诊断会多出一个字段。
