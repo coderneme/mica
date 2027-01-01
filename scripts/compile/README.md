@@ -240,6 +240,46 @@ check on sensitivity to layout.
 首次计划 B 减 A 为 +0.417 µs，复跑时方向反转。这个对照可以发现相同程序之间的波动。
 它无法证明编译提速或给出每次缺页的耗时。还需用不同源码目录的独立构建复核布局影响。
 
+### Does the result depend on the preceding file? · 区分沿用与切换
+
+For each metric in a grouped report, compare B with A twice in each
+group. Use `BB − AA` when both processes repeat the preceding file and
+`AB − BA` when both switch. The second letter identifies the current
+file. The two medians can have opposite signs even for identical
+builds. Check both before attributing a small difference to a change.
+
+每组按前序文件分别算两次 B 减 A。第二个字母表示本次计时的进程。
+前后沿用同一文件时取 `BB − AA`，都切换文件时取 `AB − BA`。
+即使两份程序字节相同，两种结果也可能方向相反。判断小幅改进前先核对两者。
+
+| Field in `noise.py` and `layout.py` | Across groups · 跨组统计 |
+| --- | --- |
+| `median_b_minus_a_same_ns` | Median of repeat differences · 沿用时的差值中位数 |
+| `median_b_minus_a_switch_ns` | Median of switch differences · 切换时的差值中位数 |
+| `median_b_minus_a_ns` | Median of the two differences averaged **within each group** · 两种差先在组内平均，再跨组取中位数 |
+| `mad_b_minus_a_ns` | Median absolute deviation of those group averages · 组内平均差与其中位数的绝对距离，再取中位数 |
+
+Run the `whole` command above with `--fixed-path`. In two controls on one
+arm64 Mac with Rust 1.92.0, A and B were byte-identical within each run. Each row is
+the paired difference for **48 whole compilations** in µs across 16 groups.
+The unscaled MAD describes variation between groups. It gives no confidence
+level or threshold for accepting a change.
+
+在上文 `whole` 命令中加 `--fixed-path`。同一台 arm64 Mac、Rust 1.92.0，
+两轮各自独立构建的 A 和 B 字节相同。
+下表为每进程 **48 次完整编译累计** 的配对差，单位微秒，每轮 16 组。
+MAD 原值描述组间波动，不能据此判定显著性或设定合入门槛。
+
+| Source · 源码 | Repeat · 沿用 | Switch · 切换 | Balanced · 组内平均再取中位数 | MAD |
+| --- | ---: | ---: | ---: | ---: |
+| [27111d1](https://github.com/coderneme/mica/tree/27111d158a7b5e41678aacc1c24fc60769a36bdb) | +0.709 | −2.710 | −0.573 | 6.707 |
+| [8b135d6](https://github.com/coderneme/mica/tree/8b135d6bf4e47b091cfb991395df2eb9e60e3c3d) | +2.544 | −3.641 | −2.387 | 4.573 |
+
+Recompute these fields on saved `groups` with `summarize` as shown below.
+The separate `--file-use` report uses a different design.
+可用下文的 `summarize` 从已有 `groups` 重算，无需重编。
+单独的 `--file-use` 报告使用另一种排列。
+
 ### Separate file identity and first use · 区分文件身份和首次使用
 
 On a scratch volume supporting hard links, run either command above with
@@ -716,3 +756,45 @@ input and these builds.
 四个目录的首次计划和完整首编都更快，但一个目录的 48 次完整编译累计
 **慢了 5.170 微秒**。另取 48 对交替样本，bbench 对首编未给出确定结论。
 计划少申请 192 字节，完整编译活跃堆增量峰值仍为 18,638 字节。结论限于本样例和本机构建。
+
+### Field registration in the order file · 排序表中的字段登记
+
+After [8b135d6](https://github.com/coderneme/mica/commit/8b135d6bf4e47b091cfb991395df2eb9e60e3c3d),
+the old order-file check stopped the optional build at
+`missing InputRequirements.field`. The release map now places field
+registration in `RequiredLayout.field`. Both layout modes check for this
+symbol and include `RequiredLayout` alongside `InputRequirements`.
+
+8b135d6 调整字段登记后，旧检查仍查找 `InputRequirements.field`，导致可选构建
+中止。两种排序方式现按发布版映射核对 `RequiredLayout.field`，
+同时保留 `InputRequirements` 和 `RequiredLayout` 中的编译函数。
+
+One fixed-path run per row on arm64 macOS with Rust 1.92.0 and the compiler
+from 8b135d6. Values are paired medians in µs for B minus A across 16 groups.
+The 50 selected function entries occupied 11 pages in A and 4 in B.
+Both layouts reduced first-compile time. In the single-pass run, whole
+compilations 17–48 together took longer in 13 of 16 groups.
+
+同一 arm64 Mac、Rust 1.92.0 和 8b135d6 的编译器。每行固定路径运行一次，
+取 16 组 B 减 A 的配对中位数，单位微秒。50 个函数入口覆盖的页数从 11 降到 4。
+两种排序都缩短了首编。单次排序时，完整编译第 17 至 48 次累计有 13 组更慢。
+
+| Mode · 方式 | First · 首次 | Later · 后续 | Σ1–5 | Σ1–16 | Σ17–48 | Σ1–48 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Map, plan · 映射排序，计划 | −5.156 | +0.0005 | −5.459 | −5.146 | +0.448 | −4.905 |
+| Map, whole · 映射排序，完整 | −3.500 | −0.010 | −6.052 | −7.854 | −0.011 | −8.406 |
+| Single pass, plan · 单次排序，计划 | −4.042 | +0.0005 | −4.261 | −4.832 | +0.729 | −3.511 |
+| Single pass, whole · 单次排序，完整 | −3.906 | +0.083 | −5.855 | −9.562 | +3.812 | −6.575 |
+
+An exploratory bbench 0.1.0 replay split each group into repeats and
+switches. Both subsets favored the ordered build for the first plan.
+For the first whole compile with single-pass ordering, both were
+inconclusive. The timing samples have no output hashes. In separate
+release builds without timers, Blood 0.0.30 and byte comparisons agreed
+on 60 plans and 114 output and diagnostic checks, including 70 expected
+rejections. The ordered executable grew by 32 bytes. Ordering remains opt-in.
+
+bbench 0.1.0 分开复算沿用和切换两组，首次计划均支持排序版更快。
+单次排序的完整首编在两组中都未定。计时样本没有逐次产物摘要。
+另用无计时标记的发布版经 Blood 0.0.30 和字节比对核对 60 份计划及
+114 组输出与诊断，含 70 组预期拒绝，均一致。排序版多 32 字节，仍需显式启用。

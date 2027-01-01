@@ -15,7 +15,7 @@ import noise
 # Pick compiler functions by role, without pinning a hash, address or page.
 FRONT_END = (
     "syntax", "pipeline", "Predicates.step", "identifier", "Fields",
-    "InputRequirements", "IntegerBounds", "lower_bound", "upper_bound",
+    "InputRequirements", "RequiredLayout", "IntegerBounds", "lower_bound", "upper_bound",
     "exact_integer", "key_literal", "text_literal", "Aggregate.set_key",
     "Comparison.parse", "RowRequirement", "RowFilter", "add", "pairs",
     "params.Prepared.parse_with_partials", "params.Parameters.operand",
@@ -43,7 +43,7 @@ def plan_name(raw):
 
 
 def check_names(symbols, source="symbols"):
-    for path in ("pipeline", "Predicates.step", "InputRequirements.field", "Fields.get", "syntax"):
+    for path in ("pipeline", "Predicates.step", "RequiredLayout.field", "Fields.get", "syntax"):
         if not any(name.startswith(prefix(path)) for name in symbols):
             raise ValueError(f"missing {path} in compiler {source}, check the Rust version")
 

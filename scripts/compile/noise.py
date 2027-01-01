@@ -114,6 +114,7 @@ def metrics(ns):
 def summarize(groups):
     # Each group has one observation for every (preceding file, current file) pair.
     same, switched, builds, order_effect = [], [], [], []
+    same_delta, switch_delta = [], []
     windows = {bounds: [] for bounds in WINDOWS}
     for group in groups:
         order, samples = group["order"], group["ns"]
@@ -131,18 +132,28 @@ def summarize(groups):
         same.extend((aa, bb))
         switched.extend((ab, ba))
         cols = list(zip(aa, ab, ba, bb, strict=True))
+        # Compare B with A separately after repeats and after switches.
+        # A single balanced average can hide opposite effects.
+        same_delta.append([bb - aa for aa, _, _, bb in cols])
+        switch_delta.append([ab - ba for _, ab, ba, _ in cols])
         builds.append([(ab + bb - aa - ba) / 2 for aa, ab, ba, bb in cols])
         order_effect.append([(ab + ba - aa - bb) / 2 for aa, ab, ba, bb in cols])
 
     def medians(values):
         return dict(zip(COLUMNS, map(median, zip(*values, strict=True)), strict=True))
 
+    center = medians(builds)
+    deviations = [[abs(x - center[key]) for key, x in zip(COLUMNS, row, strict=True)]
+                  for row in builds]
     paired = {f"{start}-{end}": dict(median_b_minus_a_ns=median(ds),
                                      faster=sum(d < 0 for d in ds), slower=sum(d > 0 for d in ds),
                                      tied=ds.count(0))
               for (start, end), ds in windows.items()}
     return dict(same_ns=medians(same), switch_ns=medians(switched), paired_windows=paired,
-                median_b_minus_a_ns=medians(builds), median_switch_minus_same_ns=medians(order_effect))
+                median_b_minus_a_ns=center, mad_b_minus_a_ns=medians(deviations),
+                median_b_minus_a_same_ns=medians(same_delta),
+                median_b_minus_a_switch_ns=medians(switch_delta),
+                median_switch_minus_same_ns=medians(order_effect))
 
 
 def file_use(root, tools, expected):
