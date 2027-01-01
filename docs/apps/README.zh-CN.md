@@ -105,7 +105,7 @@ printf '%s' '"{\"service\":\"a\"}\n{\"service\":\"b\"}\n"' |
 
 ## 跨应用共用模块
 
-[带序号的核验入口](../../examples/transactions/tickets/checked/main.mica)使用上一级目录的日历模块，与批量应用共用[预约规则](../../examples/apps/booking/rules.mica)。在终端选好文件后，就能原地检查入口、查看共享函数和影响范围、运行全部三项测试。
+[带序号的核验入口](../../examples/transactions/tickets/checked/main.mica)使用上一级目录的日历模块，与批量应用共用[预约规则](../../examples/apps/booking/rules.mica)。在终端选好文件后，就能原地检查入口、查看共享函数和影响范围、运行该入口的全部测试。
 
 ```sh
 m=./target/release/mica
@@ -332,6 +332,8 @@ printf '%s' "$b" | python3 "$host" receipt "$store" r2
 运行 `python3 tests/apps/e2e.py` 覆盖进程重启、确定性交错、回执重放、拒交和另一款整数累计程序。详见[验证记录](report.md)。
 
 ### 排队前核对目标库
+
+将本地库的原始路径作为一个参数传入，例如 `"$store"`。宿主负责转义。在 POSIX 上，文件名中的 `%2F`、`#` 和 `?mode=ro` 都按字面处理。读写模式由命令决定。
 
 两个账户的上限和版本号可以相同，余额却不同。独立确认可信库后，把库标识和排队请求一起保存。接上面的预约示例，在确认原库时读取标识。
 

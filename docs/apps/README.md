@@ -105,7 +105,7 @@ The unit must be literal so that request data cannot change what a threshold com
 
 ## Share modules across applications
 
-The [ticket entry](../../examples/transactions/tickets/checked/main.mica) uses a calendar from its parent directory and the [same booking rules](../../examples/apps/booking/rules.mica) as the batch application. Select the files once in the shell to check the entry, inspect a shared function and run all three tests in place.
+The [ticket entry](../../examples/transactions/tickets/checked/main.mica) uses a calendar from its parent directory and the [same booking rules](../../examples/apps/booking/rules.mica) as the batch application. Select the files once in the shell to check the entry, inspect a shared function and run the full test suite for this entry in place.
 
 ```sh
 m=./target/release/mica
@@ -332,6 +332,8 @@ This returns the original conflict at revision 1. An unknown ID or different byt
 Run `python3 tests/apps/e2e.py` for process restarts, deterministic interleavings, receipt replay, refusals and an independent integer accumulator. See the [verification record](report.md).
 
 ### Pin the store before queuing a request
+
+Pass the local database path as a single quoted argument such as `"$store"`. The host handles URI escaping. On POSIX, `%2F`, `#` and `?mode=ro` in a filename are literal characters. The command selects the access mode.
 
 Two accounts can share a quota and revision but have different balances. Once you have independently selected the trusted store, record its ID with the queued work. In the booking example above, capture it while the original file is known.
 

@@ -1141,6 +1141,9 @@ class Transactions(StoreCase):
         self.assertEqual(self.saved(), saved)
 
     def test_history_without_an_installed_application(self):
+        if sys.platform != "win32":
+            # These are literal filename characters, including the percent escape.
+            self.store = self.folder / "预约 %2F #1?mode=ro.sqlite"
         raw = host.encode(self.first)
         self.call("init")
         original = self.request("r1", self.first, "booked", 1)

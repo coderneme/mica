@@ -16,6 +16,23 @@ The application work started at `f57a14c` and was integrated with `34c08ad`. Its
 
 The integrated CLI replayed both policies on one build. Each implementation passed 14 baseline and 23 final cases. Replay checks the source manifest, application files, test names, case IDs, failure codes and binary stability within the run. Different machines can produce different binary digests. Historical timings below describe the development branch.
 
+## 本地库的启动开销 / Opening a local store
+
+100 项应用验收占上一轮复用旧版后两次总耗时的约 70%。在 POSIX 上用 Python 3.14.4 检查 `receipt` 与 `store-id`，发现旧宿主每次启动时，光是为 SQLite 构造本地文件地址就会载入 `urllib.request`。两条命令的导入记录各有 150 个不同模块。改为直接转义文件系统字节后各为 113 个。其他平台保留原路径，本轮未测。
+
+The [store selection test](README.md#pin-the-store-before-queuing-a-request) uses a POSIX filename containing spaces, non-ASCII text, `%2F`, `#` and `?mode=ro`. It writes and cancels a booking, then recovers the original receipt with only the host installed. Ten additional synthetic filenames matched the original URI in both modes. The host rejected a different store ID on every path.
+
+关闭导入计时，用同一份 CLI 和新版测试交替比较 `ce447f0` 的宿主与新实现。每轮按下一节的命令依次执行日常检查、并行应用验收、策略回放和复用旧版的恢复检查，包含核对结果的时间。保留所有子进程和重启步骤。另一次尝试在回放中重新构建了不同摘要的 CLI，未计入。首次构建、打包和手册复验另计。[核对目标库](README.zh-CN.md#排队前核对目标库)的步骤保持不变。
+
+| Order | Host | Whole run (s) | CPU (s) | Highest single-process RSS (MiB) | Application checks within run (s) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 1 | Original | 25.920 | 57.399 | 97.50 | 18.101 |
+| 2 | POSIX bytes | 22.898 | 50.841 | 97.45 | 15.162 |
+| 3 | POSIX bytes | 22.852 | 50.503 | 97.48 | 15.111 |
+| 4 | Original | 25.429 | 57.414 | 99.06 | 17.437 |
+
+Mica grouped the timings and Python independently checked the sums. Elapsed time fell by 3.022 and 2.577 seconds. Application checks accounted for 2.939 and 2.326 seconds of the savings. These two local pairs measure a workflow that repeatedly starts Python. They do not establish gains for a resident host, the Rust engine or other Python versions.
+
 ## 复用固定的旧版构建 / Reuse the pinned baseline build
 
 每次运行 [跨版本检查](README.zh-CN.md#重复核对跨版本恢复) 都要用 `f57a14c` 建立等待任务，删除原始输入后用当前版恢复。首次答复提交一次，重复答复不再写入，冲突被拒绝，旧版读回相同结果。选择可信的 `--build-dir` 可以复用旧程序的源码目录和 Cargo 构建。每次仍与 Git 归档比对文件名和内容并调用 Cargo。使用少文件、多文件、内容变化的副本分别复核，三次均在构建前停止。关闭 Python 断言时也会停止。
@@ -444,7 +461,7 @@ python3 tests/apps/compat.py
 
 运行 `python3 tests/apps/e2e.py` 可复核 28 组应用检查、10 组部署、输入诊断与初始配置检查、21 组事务检查、13 组预约序号和核验检查、28 组部署切换与迁移检查。交错测试在选定步骤启动另一个独立进程，等其提交后继续。使用实际 Mica 结果和两个独立数据库连接。
 
-全量检查可选 `python3 tests/apps/e2e.py --parallel`。按发现顺序轮流分给三个进程，本次分别为 34、33、33 项。单项内部的进程重启、交错步骤和临时数据库保持独立。与串行逐项核对测试名和结果，100 项无缺漏或重复。下列计时和反例采集时是 57 项，每个进程 19 项。用当时的测试检查 `e0023b0` 的预约应用，保留了两条缺少冲突详情的错误和一条应用测试名单不符的失败，整组非零退出。
+全量检查可选 `python3 tests/apps/e2e.py --parallel`。三个进程各先运行一项耗时较长的检查，剩余项目按发现顺序轮流分配，本次分别为 34、33、33 项。单项内部的进程重启、交错步骤和临时数据库保持独立。与串行逐项核对测试名和结果，100 项无缺漏或重复。下列计时和反例采集时是 57 项，每个进程 19 项。用当时的测试检查 `e0023b0` 的预约应用，保留了两条缺少冲突详情的错误和一条应用测试名单不符的失败，整组非零退出。
 
 用已构建的工作树交替执行两对。整轮从日常 `verify.sh source` 开始，接着运行端到端检查和 `replay.py`，包括核对结果的时间。没有计入打包、干净重建、手册和远端核对。
 

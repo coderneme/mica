@@ -132,8 +132,16 @@ def connect(path, *, readonly=False, expected_store=None):
     if path.is_symlink() or not path.is_file():
         raise ValueError("expected an existing local store")
     mode = "ro" if readonly else "rw"
-    db = sqlite3.connect(path.absolute().as_uri() + "?mode=" + mode, uri=True,
-                         isolation_level=None, timeout=1)
+    absolute = path.absolute()
+    if os.name == "posix":
+        # Escape the filesystem bytes directly. Path.as_uri can load urllib.request
+        # on every fresh process, even for a local receipt lookup.
+        from urllib.parse import quote_from_bytes
+
+        uri = "file://" + quote_from_bytes(os.fsencode(absolute))
+    else:
+        uri = absolute.as_uri()
+    db = sqlite3.connect(uri + "?mode=" + mode, uri=True, isolation_level=None, timeout=1)
     if expected_store is not None:
         try:
             if type(expected_store) is not str or store_id(db, required=True) != expected_store:
