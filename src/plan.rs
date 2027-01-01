@@ -1906,6 +1906,25 @@ pub fn valid_key(name: &str) -> bool {
     nonblank
 }
 
+fn key_literal(literal: &str, line: usize) -> Result<Box<str>> {
+    // Check ordinary quoted names before allocating the owned key.
+    if let Some(name) = literal.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        let mut nonblank = false;
+        if name.len() <= TEXT_LIMIT
+            && name.bytes().all(|b| {
+                nonblank |= b != b' ';
+                (b' '..=b'~').contains(&b) && !matches!(b, b'"' | b'\\')
+            })
+            && nonblank
+        {
+            return Ok(name.into());
+        }
+    }
+    let name = text_literal(literal, line)?;
+    ensure!(valid_key(&name), "line {line}: invalid group name");
+    Ok(name.into_boxed_str())
+}
+
 fn text_literal(literal: &str, line: usize) -> Result<String> {
     let plain = literal.strip_prefix('"').and_then(|s| s.strip_suffix('"'));
     let value = match plain {
@@ -3235,9 +3254,7 @@ impl Predicates {
             "jsonl.count_value" | "jsonl.sum_value" => {
                 let n = last.line;
                 let last = params.operand(last.text, n, position, || Slot::Key)?;
-                let wanted = text_literal(last, n)?;
-                ensure!(valid_key(&wanted), "line {n}: invalid group name");
-                aggregate.set_key(wanted.into_boxed_str());
+                aggregate.set_key(key_literal(last, n)?);
                 GroupLimit::Top(1)
             }
             _ => GroupLimit::parse(last, position, params)?,
