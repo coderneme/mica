@@ -653,8 +653,14 @@ impl Serialize for RowFilter {
 
 // Most bindings change only the query. Share its input contract until
 // a bound range, required row, inventory or selection actually changes.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Requirements(Arc<InputRequirements>);
+
+impl Default for Requirements {
+    fn default() -> Self {
+        Self(Arc::new(InputRequirements::default()))
+    }
+}
 
 impl std::ops::Deref for Requirements {
     type Target = InputRequirements;
