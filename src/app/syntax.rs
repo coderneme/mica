@@ -298,12 +298,17 @@ impl<'a> Parser<'a> {
     fn fields(&mut self, record: bool) -> Result<Vec<Field>> {
         let end = if record { "}" } else { ")" };
         self.need(if record { "{" } else { "(" })?;
-        let mut fields = Vec::new();
-        let mut names = Set::new();
+        // Check a bounded prefix in the field list itself. Only longer lists
+        // need a separate index, which holds names after that prefix.
+        const DIRECT: usize = 4;
+        let mut fields = Vec::<Field>::new();
+        let mut rest = Set::new();
         while !self.eat(end) {
             let pos = self.at();
             let name = self.identifier()?;
-            if !names.insert(name) {
+            if fields.iter().take(DIRECT).any(|f| f.name == name)
+                || (fields.len() >= DIRECT && !rest.insert(name))
+            {
                 return Err(pos.error("E_NAME", "duplicate field or parameter"));
             }
             self.need(":")?;
