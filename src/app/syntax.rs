@@ -105,12 +105,26 @@ pub(super) enum Kind {
     Not(Box<Expr>),
 }
 
-struct Token {
-    pos: Pos,
-    word: String,
+// Lexing only needs spans. Own names and file paths when they outlive parsing.
+struct Token<'a> {
+    word: &'a str,
+    line: usize,
+    column: usize,
+    offset: usize,
 }
 
-fn lex(file: &str, src: &str) -> Result<Vec<Token>> {
+impl<'a> Token<'a> {
+    fn new(pos: &Pos, word: &'a str) -> Self {
+        Self {
+            word,
+            line: pos.line,
+            column: pos.column,
+            offset: pos.offset,
+        }
+    }
+}
+
+fn lex<'a>(file: &str, src: &'a str) -> Result<Vec<Token<'a>>> {
     let mut tokens = Vec::new();
     let mut pos = Pos::start(file);
     while pos.offset < src.len() {
@@ -159,38 +173,38 @@ fn lex(file: &str, src: &str) -> Result<Vec<Token>> {
             return Err(pos.error("E_PARSE", "unexpected source character"));
         };
         let word = &tail[..n];
-        tokens.push(Token {
-            pos: pos.clone(),
-            word: word.into(),
-        });
+        tokens.push(Token::new(&pos, word));
         pos.offset += n;
         pos.column += word.chars().count();
     }
-    tokens.push(Token {
-        pos,
-        word: String::new(),
-    });
+    tokens.push(Token::new(&pos, ""));
     Ok(tokens)
 }
 
-struct Parser {
-    tokens: std::vec::IntoIter<Token>,
-    now: Token,
+struct Parser<'a> {
+    file: &'a str,
+    tokens: std::vec::IntoIter<Token<'a>>,
+    now: Token<'a>,
     // Byte just past the last consumed token, before any following comments.
     end: usize,
     deps: Set<String>,
 }
-impl Parser {
+impl<'a> Parser<'a> {
     fn at(&self) -> Pos {
-        self.now.pos.clone()
+        Pos {
+            file: self.file.into(),
+            line: self.now.line,
+            column: self.now.column,
+            offset: self.now.offset,
+        }
     }
     fn peek(&self) -> &str {
-        &self.now.word
+        self.now.word
     }
-    fn take(&mut self) -> String {
+    fn take(&mut self) -> &'a str {
         let next = self.tokens.next().expect("non-EOF token");
         let token = std::mem::replace(&mut self.now, next);
-        self.end = token.pos.offset + token.word.len();
+        self.end = token.offset + token.word.len();
         token.word
     }
     fn eat(&mut self, w: &str) -> bool {
@@ -237,7 +251,7 @@ impl Parser {
         if self.peek().len() > 80 {
             return Err(self.at().error("E_LIMIT", "name exceeds 80 bytes"));
         }
-        Ok(self.take())
+        Ok(self.take().into())
     }
     fn ty(&mut self) -> Result<String> {
         let list = self.eat("[");
@@ -258,11 +272,9 @@ impl Parser {
         if self.peek().is_empty() {
             return Err(pos.error("E_PARSE", "expected literal"));
         }
-        let mut s = self.take();
-        if minus {
-            s.insert(0, '-');
-        }
-        serde_json::from_str::<Value>(&s)
+        let word = self.take();
+        let signed = minus.then(|| format!("-{word}"));
+        serde_json::from_str::<Value>(signed.as_deref().unwrap_or(word))
             .ok()
             .filter(|v| v.is_i64() || v.is_boolean() || v.is_string())
             .ok_or_else(|| pos.error("E_PARSE", "expected text, bool or signed 64-bit integer"))
@@ -429,7 +441,11 @@ impl Parser {
             } else {
                 Expr(
                     at,
-                    Kind::Binary(op, Box::new(lhs), Box::new(self.expr(prec + 1, count)?)),
+                    Kind::Binary(
+                        op.into(),
+                        Box::new(lhs),
+                        Box::new(self.expr(prec + 1, count)?),
+                    ),
                 )
             };
         }
@@ -446,6 +462,7 @@ impl Project {
         let mut tokens = lex(file, src)?.into_iter();
         let now = tokens.next().unwrap();
         let mut p = Parser {
+            file,
             tokens,
             now,
             end: 0,
