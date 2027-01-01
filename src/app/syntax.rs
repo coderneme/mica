@@ -43,6 +43,7 @@ impl Pos {
             phase: "static",
             impact: None,
             condition: None,
+            difference_path: Vec::new(),
             details: None,
             input_path: (code == "E_INPUT").then(Vec::new),
             output_path: None,

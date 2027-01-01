@@ -34,6 +34,8 @@ struct Fault {
     impact: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     condition: Option<Pos>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    difference_path: Vec<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     details: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -296,7 +298,10 @@ impl Args {
                         let mut error = def
                             .pos
                             .error("E_TEST", format!("test {name} returned false"));
-                        error.condition = vm.false_at.cloned();
+                        if let Some((at, path)) = vm.false_at {
+                            error.condition = Some(at.clone());
+                            error.difference_path = path;
+                        }
                         return Err(error);
                     }
                     if def.pos.file == SUITE {

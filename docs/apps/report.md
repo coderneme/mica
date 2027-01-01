@@ -16,6 +16,16 @@ The application work started at `f57a14c` and was integrated with `34c08ad`. Its
 
 The integrated CLI replayed both policies on one build. Each implementation passed 14 baseline and 23 final cases. Replay checks the source manifest, application files, test names, case IDs, failure codes and binary stability within the run. Different machines can produce different binary digests. Historical timings below describe the development branch.
 
+## 在测试中定位不同的字段 / Locate a difference inside a test
+
+把[改期与调额](README.zh-CN.md#一次请求改期或调额)的 17 份候选交给同一版测试。与 `d138845` 一样，6 份有效候选通过，11 份错误候选在相同条件处失败。按文件、行、列分组只有 4 处。再区分 `difference_path` 后有 8 处。原有 8 个误放行案例还可用重开库后的记录和回执独立复算，路径全部吻合。其余 3 个案例按测试的操作逐项核对。
+
+A failed [replacement check](README.md#replace-a-booking-or-allocation-in-one-request) can now point to the retained job’s ticket or the replacement booking’s end time. The first differing field can also be a consequence of an earlier error. For instance, losing the second booking shifts another record into its position. Two bugs that leave the same counter unchanged still share one diagnostic. The path contains neither operand.
+
+另用 24 次比较和 11 种表达式核对两边交换、嵌套记录、前缀列表、短路、辅助函数及错误恢复。步骤上限为 20 时通过，降到 19 时两版都拒绝。原预约和额度测试仍为 5,160 和 8,332 步。用旧版 CLI 建立的预约库和额度库都拒绝未核准的新部署。核准切换后可重放原答复，立即回退可恢复原部署和状态。
+
+The release CLI grew from 3,850,784 to 3,867,328 bytes on one build. Two alternating pairs used the same 100 parallel application checks from `d138845`, switching only the executable. The first pair took 17.088 s before and 17.627 s after. The second took 16.730 s before and 16.318 s after. CPU time increased by 1.852 and 0.362 s. Peak single-process RSS changed by +496 and −208 KiB. These runs include fresh Python processes and local storage. They do not isolate the cost of locating differences. Agent repair time remains unmeasured.
+
 ## 同时核对替换结果与归属 / Check ownership after a replacement
 
 两笔等额申请 A 和 B 各占 4，编号分别为 1 和 2。把 A 调为 3 后，某个合成候选返回正确的总额 7 和新编号 3，却把 B 改成了 1 号。另一个候选返回改期成功，重开库后另一笔预约却消失了。两份候选均通过 `fb6573e` 的原验收。相同请求号和字节能重放原答复，无法证明其余状态正确。

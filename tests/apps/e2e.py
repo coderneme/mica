@@ -313,6 +313,34 @@ fn qualifies(n: int) -> bool {
         for code, limits in [("E_REJECT", []), ("E_LIMIT", ["--steps", "1"])]:
             issue = self.refused(code, "runtime", "test", *flags, *limits, grant=False)
             self.assertNotIn("condition", issue)
+            self.assertNotIn("difference_path", issue)
+
+        self.entry.write_text(program + """record Grant { job: text, units: int }
+record Book { active: [Grant] }
+fn same() -> bool {
+    let a: Grant = Grant { job: "private-name", units: 3 };
+    let b: Grant = Grant { job: "private-name", units: 4 };
+    return Book { active: [a, b] } == Book { active: [a, a] };
+}
+""")
+        for expr, path in [
+            ("true && same() && stop()", ["active", 1, "units"]),
+            ("recover(stop(), same())", ["active", 1, "units"]),
+            ("[1, 2] == [1]", [1]),
+            ("[1] == [3, 2]", [0]),
+            ("same() || false", None),
+            ("same() == true", None),
+            ("[1] != [1]", None),
+            ("saved", None),
+        ]:
+            with self.subTest(expr=expr):
+                suite.write_text("import main; test decision { let saved: bool = same(); return " + expr + "; }")
+                issue = self.refused("E_TEST", "runtime", "test", *flags, grant=False)
+                self.assertNotIn("private-name", json.dumps(issue))
+                if path is None:
+                    self.assertNotIn("difference_path", issue)
+                else:
+                    self.assertEqual(issue.get("difference_path"), path)
 
     def test_external_suite_must_contribute_its_own_tests(self):
         self.entry.write_text(SMALL + "\ntest smoke { return true; }\n")
@@ -1937,6 +1965,7 @@ test check_gap {
         condition = problem["condition"]
         self.assertEqual(condition["file"], "@suite.mica")
         self.assertIn("denied ==", probe.read_text().splitlines()[condition["line"] - 1])
+        self.assertEqual(problem.get("difference_path"), ["result"])
         self.assertEqual(self.store.read_bytes(), before)
 
         self.sources = self.target

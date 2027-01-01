@@ -36,12 +36,49 @@ impl<'de> Deserialize<'de> for Object<'de> {
     }
 }
 
+// Only a failed test comparison needs this walk. The checked operands share
+// one type, so records have identical, fully populated fields. Retain no values.
+#[cold]
+fn difference_path(left: &Value, right: &Value) -> Vec<Value> {
+    fn visit(left: &Value, right: &Value, path: &mut Vec<Value>) -> bool {
+        match (left, right) {
+            (Value::Object(a), Value::Object(b)) => {
+                for (key, value) in a {
+                    if visit(value, &b[key], path) {
+                        path.push(key.as_str().into());
+                        return true;
+                    }
+                }
+            }
+            (Value::Array(a), Value::Array(b)) => {
+                for (i, (x, y)) in a.iter().zip(b).enumerate() {
+                    if visit(x, y, path) {
+                        path.push(i.into());
+                        return true;
+                    }
+                }
+                if a.len() != b.len() {
+                    path.push(a.len().min(b.len()).into());
+                    return true;
+                }
+            }
+            _ => return left != right,
+        }
+        false
+    }
+
+    let mut path = Vec::new();
+    visit(left, right, &mut path);
+    path.reverse();
+    path
+}
+
 pub(super) struct Machine<'a> {
     pub project: &'a Project,
     pub limits: &'a Args,
     pub steps: usize,
     pub depth: usize,
-    pub false_at: Option<&'a Pos>,
+    pub false_at: Option<(&'a Pos, Vec<Value>)>,
     calls: usize,
     frames: usize,
     work: usize,
@@ -245,12 +282,12 @@ impl<'a> Machine<'a> {
         let result = self.eval(env, x);
         self.frames -= 1;
         if self.limits.action == Mode::Test && matches!(result, Ok(Value::Bool(false))) {
-            // These forms forward a false value from an expression we already visited.
-            // Comparisons, negation and disjunction make their own decision.
+            // Equality records its own location while both operands are available.
+            // Conjunction and direct calls forward the deciding expression.
             match &x.1 {
-                Kind::Binary(op, ..) if op == "&&" => {}
+                Kind::Binary(op, ..) if op == "&&" || op == "==" => {}
                 Kind::Call(n, _) if n == "recover" || self.project.defs.contains_key(n) => {}
-                _ => self.false_at = Some(&x.0),
+                _ => self.false_at = Some((&x.0, Vec::new())),
             }
         }
         result
@@ -299,7 +336,13 @@ impl<'a> Machine<'a> {
                 }
                 let rhs = self.expr(env, b)?;
                 match op.as_str() {
-                    "==" => Value::Bool(lhs == rhs),
+                    "==" => {
+                        let equal = lhs == rhs;
+                        if !equal && self.limits.action == Mode::Test {
+                            self.false_at = Some((p, difference_path(&lhs, &rhs)));
+                        }
+                        Value::Bool(equal)
+                    }
                     "!=" => Value::Bool(lhs != rhs),
                     "&&" | "||" => rhs,
                     _ => {
