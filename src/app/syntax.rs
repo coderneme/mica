@@ -132,7 +132,9 @@ impl<'a> Token<'a> {
 
 fn lex<'a>(file: &str, src: &'a str) -> Result<(Vec<Token<'a>>, Vec<String>)> {
     let mut strings = Vec::new();
-    let mut tokens = Vec::new();
+    // Start with roughly one token per four bytes. Cap the initial allocation
+    // so a long comment or string doesn't reserve space for a large token list.
+    let mut tokens = Vec::with_capacity((src.len() / 4).min(256));
     let mut pos = Pos::start(file);
     while pos.offset < src.len() {
         let tail = &src[pos.offset..];
@@ -181,6 +183,8 @@ fn lex<'a>(file: &str, src: &'a str) -> Result<(Vec<Token<'a>>, Vec<String>)> {
         pos.column += if c == b'"' { word.chars().count() } else { n } as u32;
     }
     tokens.push(Token::new(&pos, &src[pos.offset..]));
+    // The parser keeps the entire token buffer while building the syntax tree.
+    tokens.shrink_to_fit();
     Ok((tokens, strings))
 }
 
