@@ -1,5 +1,6 @@
 //! Check every body, including branches that the current input would skip.
 use super::*;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 type Scope<'a> = BTreeMap<&'a str, &'a str>;
@@ -54,12 +55,11 @@ impl Project {
             }
         }
         for def in self.defs.values().filter(|d| !d.record()) {
-            let mut scope = def
-                .fields
-                .iter()
-                .map(|f| (f.name.as_str(), f.ty.as_str()))
-                .collect();
-            if !self.block(&mut scope, &def.body, &def.result)? {
+            let mut scope = Scope::new();
+            for field in &def.fields {
+                scope.insert(&field.name, &field.ty);
+            }
+            if !self.block(Cow::Owned(scope), &def.body, &def.result)? {
                 return Err(def
                     .pos
                     .error("E_TYPE", "not all paths return a value or fail"));
@@ -92,7 +92,12 @@ impl Project {
         }
         Ok(())
     }
-    fn block<'a>(&self, env: &mut Scope<'a>, body: &'a [Stmt], result: &str) -> Result<bool> {
+    fn block<'a>(
+        &self,
+        mut env: Cow<'_, Scope<'a>>,
+        body: &'a [Stmt],
+        result: &str,
+    ) -> Result<bool> {
         let mut ends = false;
         for Stmt(p, action) in body {
             if ends {
@@ -107,38 +112,38 @@ impl Project {
                         self.ty(p, ty)?;
                         ty
                     } else {
-                        lookup(env, p, name)?
+                        lookup(&env, p, name)?
                     };
-                    self.want(env, x, ty)?;
+                    self.want(&env, x, ty)?;
                     if let Some(t) = ann {
-                        env.insert(name, t);
+                        env.to_mut().insert(name, t);
                     }
                 }
                 Action::If(cond, a, b) => {
-                    self.want(env, cond, "bool")?;
-                    let left = !a.is_empty() && self.block(&mut env.clone(), a, result)?;
-                    let right = !b.is_empty() && self.block(&mut env.clone(), b, result)?;
+                    self.want(&env, cond, "bool")?;
+                    let left = self.block(Cow::Borrowed(&env), a, result)?;
+                    let right = self.block(Cow::Borrowed(&env), b, result)?;
                     ends = left && right;
                 }
                 Action::For(name, x, block) => {
-                    let ty = self.infer(env, x, None)?;
+                    let ty = self.infer(&env, x, None)?;
                     let elem =
                         item(&ty).ok_or_else(|| x.0.error("E_TYPE", "for requires a list"))?;
-                    let mut inner = env.clone();
+                    let mut inner = (*env).clone();
                     if inner.insert(name, elem).is_some() {
                         return Err(p.error("E_NAME", "loop variable shadows an existing name"));
                     }
-                    self.block(&mut inner, block, result)?;
+                    self.block(Cow::Owned(inner), block, result)?;
                 }
                 Action::Return(x) => {
-                    self.want(env, x, result)?;
+                    self.want(&env, x, result)?;
                     ends = true;
                 }
                 Action::Fail(x, details) => {
-                    self.want(env, x, "text")?;
+                    self.want(&env, x, "text")?;
                     if let Some(expr) = details {
                         // Never export a whole input record or pick up new fields by default.
-                        let ty = self.infer(env, expr, None)?;
+                        let ty = self.infer(&env, expr, None)?;
                         let valid = match &expr.1 {
                             Kind::Make(_, fields) if !fields.is_empty() => {
                                 let def = &self.defs[&ty];
