@@ -146,7 +146,7 @@ impl Project {
                         let ty = self.infer(&env, expr, None)?;
                         let valid = match &expr.1 {
                             Kind::Make(_, fields) if !fields.is_empty() => {
-                                let def = &self.defs[&ty];
+                                let def = &self.defs[ty.as_ref()];
                                 fields.len() == def.fields.len()
                                     && def.fields.iter().all(|f| f.ty == "int")
                             }
@@ -168,7 +168,13 @@ impl Project {
     fn want(&self, env: &Scope, x: &Expr, ty: &str) -> Result<()> {
         expect(&x.0, &self.infer(env, x, Some(ty))?, ty)
     }
-    fn infer(&self, env: &Scope, Expr(p, k): &Expr, hint: Option<&str>) -> Result<String> {
+    // Borrow declared and built-in types. A list literal can synthesize a new type.
+    fn infer<'a>(
+        &'a self,
+        env: &'a Scope,
+        Expr(p, k): &'a Expr,
+        hint: Option<&str>,
+    ) -> Result<Cow<'a, str>> {
         Ok(match k {
             Kind::Lit(v) => literal_type(v).into(),
             Kind::Var(n) => lookup(env, p, n)?.into(),
@@ -179,11 +185,12 @@ impl Project {
             Kind::Get(x, f) => {
                 let t = self.infer(env, x, None)?;
                 self.defs
-                    .get(&t)
+                    .get(t.as_ref())
                     .and_then(|d| d.fields.iter().find(|field| &field.name == f))
                     .ok_or_else(|| p.error("E_NAME", format!("no field {f} on {t}")))?
                     .ty
-                    .clone()
+                    .as_str()
+                    .into()
             }
             Kind::Binary(op, x, y) => {
                 let arg = match op.as_str() {
@@ -223,11 +230,11 @@ impl Project {
                         return Err(p.error("E_TYPE", format!("missing {ty}.{}", f.name)));
                     }
                 }
-                ty.clone()
+                ty.as_str().into()
             }
             Kind::List(xs) => {
                 let t = if let Some(t) = hint.and_then(item) {
-                    t.to_owned()
+                    Cow::Borrowed(t)
                 } else if let Some(x) = xs.first() {
                     self.infer(env, x, None)?
                 } else {
@@ -239,7 +246,7 @@ impl Project {
                 for x in xs {
                     self.want(env, x, &t)?;
                 }
-                format!("[{t}]")
+                Cow::Owned(format!("[{t}]"))
             }
             Kind::Matched(args, prepared) => {
                 let (data, src, params) = match args.as_slice() {
@@ -317,7 +324,7 @@ impl Project {
                     for (arg, f) in args.iter().zip(&def.fields) {
                         self.want(env, arg, &f.ty)?;
                     }
-                    def.result.clone()
+                    def.result.as_str().into()
                 }
             },
         })
