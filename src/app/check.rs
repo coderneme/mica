@@ -2,7 +2,7 @@
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 
-type Scope = BTreeMap<String, String>;
+type Scope<'a> = BTreeMap<&'a str, &'a str>;
 
 fn literal_type(v: &Value) -> &'static str {
     if v.is_string() {
@@ -57,7 +57,7 @@ impl Project {
             let mut scope = def
                 .fields
                 .iter()
-                .map(|f| (f.name.clone(), f.ty.clone()))
+                .map(|f| (f.name.as_str(), f.ty.as_str()))
                 .collect();
             if !self.block(&mut scope, &def.body, &def.result)? {
                 return Err(def
@@ -92,7 +92,7 @@ impl Project {
         }
         Ok(())
     }
-    fn block(&self, env: &mut Scope, body: &[Stmt], result: &str) -> Result<bool> {
+    fn block<'a>(&self, env: &mut Scope<'a>, body: &'a [Stmt], result: &str) -> Result<bool> {
         let mut ends = false;
         for Stmt(p, action) in body {
             if ends {
@@ -101,7 +101,7 @@ impl Project {
             match action {
                 Action::Bind(name, ann, x) => {
                     let ty = if let Some(ty) = ann {
-                        if env.contains_key(name) {
+                        if env.contains_key(name.as_str()) {
                             return Err(p.error("E_NAME", format!("already bound {name}")));
                         }
                         self.ty(p, ty)?;
@@ -111,13 +111,13 @@ impl Project {
                     };
                     self.want(env, x, ty)?;
                     if let Some(t) = ann {
-                        env.insert(name.clone(), t.clone());
+                        env.insert(name, t);
                     }
                 }
                 Action::If(cond, a, b) => {
                     self.want(env, cond, "bool")?;
-                    let left = self.block(&mut env.clone(), a, result)?;
-                    let right = self.block(&mut env.clone(), b, result)?;
+                    let left = !a.is_empty() && self.block(&mut env.clone(), a, result)?;
+                    let right = !b.is_empty() && self.block(&mut env.clone(), b, result)?;
                     ends = left && right;
                 }
                 Action::For(name, x, block) => {
@@ -125,7 +125,7 @@ impl Project {
                     let elem =
                         item(&ty).ok_or_else(|| x.0.error("E_TYPE", "for requires a list"))?;
                     let mut inner = env.clone();
-                    if inner.insert(name.clone(), elem.into()).is_some() {
+                    if inner.insert(name, elem).is_some() {
                         return Err(p.error("E_NAME", "loop variable shadows an existing name"));
                     }
                     self.block(&mut inner, block, result)?;
@@ -320,7 +320,7 @@ impl Project {
 }
 fn lookup<'a>(env: &'a Scope, p: &Pos, n: &str) -> Result<&'a str> {
     env.get(n)
-        .map(String::as_str)
+        .copied()
         .ok_or_else(|| p.error("E_NAME", format!("unknown local {n}")))
 }
 fn expect(p: &Pos, actual: &str, expected: &str) -> Result<()> {
