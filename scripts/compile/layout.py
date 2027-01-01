@@ -24,11 +24,28 @@ FRONT_END = (
 )
 
 
-def plan_symbols(link_map):
-    def prefix(path):
-        return "__ZN11mica_engine4plan" + "".join(f"{len(x)}{x}" for x in path.split("."))
+def prefix(path):
+    return "__ZN11mica_engine4plan" + "".join(f"{len(x)}{x}" for x in path.split("."))
 
-    wanted = tuple(prefix(path) for path in FRONT_END)
+
+WANTED = tuple(prefix(path) for path in FRONT_END)
+
+
+def plan_name(raw):
+    if raw.startswith(b"__ZN11mica_engine4plan"):
+        name = raw.decode("ascii").split(".llvm.", 1)[0]
+        if name.startswith(WANTED) and not any(s in name for s in ("closure", "serialize", "7explain")):
+            return name
+    return None
+
+
+def check_names(symbols):
+    for path in ("pipeline", "Predicates.step", "InputRequirements.field", "Fields.get", "syntax"):
+        if not any(name.startswith(prefix(path)) for name in symbols):
+            raise ValueError(f"missing {path} in compiler symbols, check the Rust version")
+
+
+def plan_symbols(link_map):
     symbols = {}
     # Literal data in a link map may not be UTF-8. Only decode matching symbol lines.
     records = link_map.read_bytes().split(b"# Symbols:\n", 1)
@@ -36,10 +53,8 @@ def plan_symbols(link_map):
         raise ValueError("expected an Apple linker symbol map")
     for line in records[1].split(b"# Dead Stripped Symbols:", 1)[0].split(b"\n"):
         location, _, raw = line.partition(b"] ")
-        if not raw.startswith(b"__ZN11mica_engine4plan"):
-            continue
-        name = raw.decode("ascii").split(".llvm.", 1)[0]
-        if not name.startswith(wanted) or any(s in name for s in ("closure", "serialize", "7explain")):
+        name = plan_name(raw)
+        if not name:
             continue
         address, size, _ = location.split(b"\t", 2)
         if int(size, 16):
@@ -52,7 +67,7 @@ def plan_symbols(link_map):
     return symbols
 
 
-def collect(tmp, mode):
+def collect(tmp, mode, *, single_pass=False):
     if platform.system() != "Darwin" or platform.machine() != "arm64":
         raise ValueError("this experiment requires macOS on arm64")
     root = tmp / "source"
@@ -60,27 +75,33 @@ def collect(tmp, mode):
     order = tmp / "plan.order"
     tools, builds = {}, {}
     page = os.sysconf("SC_PAGE_SIZE")
-    for key in "AB":
+    # Build B first in single-pass mode so it has no map or objects from A.
+    for key in ("BA" if single_pass else "AB"):
         link_map = tmp / f"{key}.map"
         flags = ["-map", str(link_map)]
-        if key == "B":
-            flags += ["-order_file", str(order)]
+        target = tmp / (f"target-{key}" if single_pass else "target")
         cmd = ["cargo", "rustc", "--release", "--offline", "--locked", "--bin", "mica",
-               "--jobs", "4", "--target-dir", str(tmp / "target"), "--"]
+               "--jobs", "4", "--target-dir", str(target), "--"]
+        if key == "B":
+            if single_pass:
+                cmd.extend(["-C", f"linker={Path(__file__).resolve().with_name('plan-cc')}"])
+            else:
+                flags += ["-order_file", str(order)]
         for arg in flags:
             cmd.extend(["-C", "link-arg=-Xlinker", "-C", f"link-arg={arg}"])
         start = time.monotonic_ns()
         subprocess.run(cmd, cwd=root, check=True)
         elapsed = time.monotonic_ns() - start
         tools[key] = tmp / key
-        shutil.copy2(tmp / "target/release/mica", tools[key])
+        shutil.copy2(target / "release/mica", tools[key])
         found = plan_symbols(link_map)
         sizes = {name: size for name, (_, size) in found.items()}
-        if key == "A":
+        if not builds:
             original = sizes
-            order.write_text("".join(name + "\n" for name in found), encoding="ascii")
         elif sizes != original:
             raise ValueError("selected functions or sizes changed across builds")
+        if key == "A" and not single_pass:
+            order.write_text("".join(name + "\n" for name in found), encoding="ascii")
         builds[key] = dict(sha256=noise.digest(tools[key]), build_ns=elapsed,
                            executable_bytes=tools[key].stat().st_size,
                            entries=len(found), selected_bytes=sum(sizes.values()),
@@ -104,9 +125,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=["plan", "whole"])
     parser.add_argument("--scratch", type=Path, required=True, help="existing directory for temporary builds")
+    parser.add_argument("--single-pass", action="store_true",
+                        help="derive B's order from its own objects and build A independently")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(dir=args.scratch.resolve(strict=True)) as tmp:
-        result = collect(Path(tmp), args.mode)
+        result = collect(Path(tmp), args.mode, single_pass=args.single_pass)
+    if args.single_pass:
+        result["single_pass"] = True
     print(json.dumps(result))
 
 

@@ -1,0 +1,30 @@
+#!/usr/bin/env python3
+"""Opt-in linker driver for the Mica release binary on arm64 macOS."""
+from pathlib import Path
+import platform
+import subprocess
+import sys
+import tempfile
+
+import layout
+
+
+def link(args):
+    if platform.system() != "Darwin" or platform.machine() != "arm64":
+        raise SystemExit("plan-cc requires macOS on arm64")
+    # Use only this link's engine objects, in input order. ThinLTO may
+    # leave multiple definitions of a function or remove it at link time.
+    objects = [arg for arg in args if arg.endswith(".o") and ".mica_engine-" in Path(arg).name]
+    if not objects:
+        raise SystemExit("no Mica engine objects found, use the release profile with ThinLTO")
+    output = subprocess.check_output(["/usr/bin/nm", "-n", "-j", "-U", *objects])
+    names = dict.fromkeys(name for raw in output.splitlines() if (name := layout.plan_name(raw)))
+    layout.check_names(names)
+    with tempfile.TemporaryDirectory() as tmp:
+        order = Path(tmp) / "plan.order"
+        order.write_text("".join(name + "\n" for name in names), encoding="ascii")
+        return subprocess.call(["/usr/bin/cc", *args, "-Xlinker", "-order_file", "-Xlinker", str(order)])
+
+
+if __name__ == "__main__":
+    sys.exit(link(sys.argv[1:]))

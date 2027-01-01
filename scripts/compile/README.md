@@ -360,3 +360,95 @@ agreed on 60 plan records and 114 outputs and diagnostics, including
 完整首编未定。48 次完整编译累计反向变慢 1.206 微秒。计时样本没有逐次结果摘要。
 另用无计时标记的构建经 Blood 和逐字节比对，60 份计划与 114 份输出及诊断
 均一致，含 70 份预期失败。以上结果仅适用于本次构建与样例。
+
+### Build the grouped binary in one pass · 单次构建排序版
+
+For the same arm64 macOS toolchain, [plan-cc](plan-cc) is an optional
+linker driver for the release binary. Run from the repository root with
+Python 3.10+, Apple developer tools and the existing Cargo cache. Set
+`SCRATCH` to an existing directory with room for a clean release build.
+
+在同一 arm64 macOS 环境，从仓库根目录运行。需要 Python 3.10 或更高版本、
+Apple 开发工具和已有 Cargo 缓存。`SCRATCH` 指向有足够空间的现有临时目录。
+
+```sh
+out=$(mktemp -d "$SCRATCH/mica-order.XXXXXXXX")
+cargo rustc --offline --locked --release --bin mica --jobs 4 --target-dir "$out" -- \
+    -C "linker=$PWD/scripts/compile/plan-cc"
+```
+
+The resulting `$out/release/mica` has no timers. The driver reads symbol
+names from this link's ThinLTO engine objects with `nm`, writes a temporary
+order file and invokes Apple's `cc` once. No earlier executable, link map or
+saved symbol hashes are needed. This depends on Rust's object names and
+symbol format. Use a fresh target directory after changing the driver or its
+selection rules. The regular `cargo build` path stays unchanged.
+
+产物 `$out/release/mica` 不含计时标记。驱动用 `nm` 读取本次链接的引擎目标文件，
+生成临时顺序表，调用一次 Apple 的 `cc`。无需旧可执行文件、链接映射或预存的符号哈希。
+本方法依赖 Rust 的目标文件名和符号格式。改动驱动或选择规则后换用空目标目录。
+普通 `cargo build` 沿用原路径。
+
+To measure it, add `--single-pass` to either `layout.py` command above.
+The comparison still needs two binaries. It builds B first and A second
+in independent empty targets. Both emit maps for verification. The
+original two-pass experiment remains available without this flag.
+
+复测时在上方任一 `layout.py` 命令后追加 `--single-pass`。对照需要两份程序。
+先生成 B，再生成 A，分别使用空目标目录。两份链接映射仅用于核对。省略该选项
+仍可复跑原有的两次构建实验。
+
+On the same arm64 host with Rust 1.92.0, both build paths produced the same
+grouped machine code in the release binary's `__text` section. The one-pass
+path eliminated the second build. The regular build remained 48 bytes
+smaller. We built two pairs without probes in B A A B order. Each
+cell gives A → B. Peak RSS is the largest single process reported by
+`wait4`. Adding a newline to `src/plan.rs` rebuilt two packages.
+
+本机 Rust 1.92.0 的单次排序版与原两次排序版的发布程序 `__text` 段逐字节相同。
+普通版比排序版小 48 字节。下表不含 Mica 计时探针，按 B、A、A、B 顺序构建。
+每格为普通版 A → 单次排序版 B。峰值是最高单进程 RSS。
+重编通过在 `src/plan.rs` 末尾增加换行触发，涉及两个包。
+
+| Release build · 发布构建 | Wall s · 墙钟秒 | CPU s · CPU 秒 | Peak MiB · 峰值 |
+| --- | ---: | ---: | ---: |
+| Clean 1 · 干净 1 | 18.550 → 19.476 | 58.43 → 58.50 | 524.17 → 524.64 |
+| Clean 2 · 干净 2 | 18.803 → 18.650 | 58.78 → 58.67 | 524.05 → 527.19 |
+| Rebuild 1 · 重编 1 | 11.606 → 11.775 | 34.94 → 35.15 | 526.77 → 526.09 |
+| Rebuild 2 · 重编 2 | 11.447 → 11.581 | 34.72 → 35.04 | 526.41 → 527.11 |
+
+Two independent runs per mode of `--single-pass` again placed 46 entries on
+4 pages instead of 10. The following paired median differences in µs use
+the same groups and timing boundaries as above.
+
+每种模式独立运行两轮，46 个函数入口仍从 10 页集中到 4 页。沿用上面的分组和
+计时边界。单位微秒，合计行汇集两轮的 32 组配对差后取中位数。
+
+| B − A | First · 首次 | Second · 第二次 | Later · 后续 | Σ5 | Σ16 | Σ48 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Plan 1 · 计划 1 | −3.406 | −0.010 | 0 | −3.625 | −3.165 | −2.468 |
+| Plan 2 · 计划 2 | −4.500 | −0.00025 | +0.021 | −4.292 | −5.176 | −3.086 |
+| Plan pooled · 计划合计 | −3.927 | −0.00025 | +0.021 | −3.687 | −4.207 | −2.718 |
+| Whole 1 · 完整 1 | −3.271 | −1.730 | −0.021 | −5.001 | −2.927 | −1.540 |
+| Whole 2 · 完整 2 | −4.063 | +0.355 | +0.010 | −5.386 | −2.448 | −2.615 |
+| Whole pooled · 完整合计 | −3.542 | −1.344 | −0.021 | −5.178 | −2.801 | −2.134 |
+
+The first plan improved in 32/32 groups, the first whole compile in 30/32.
+Later plans slowed in 22/32. Over 48 whole compiles only 20/32 groups
+improved. The two clean build pairs moved in opposite directions and both
+rebuilds were slower. The driver remains opt-in.
+
+首次计划 32 组都更快，完整首编 30 组更快。后续计划有 22 组变慢。
+完整编译 48 次累计只有 20 组更快。两对干净构建方向相反，两对重编都更慢。
+排序驱动保持可选。
+
+In another 48 pairs alternating A/B and B/A, bbench 0.1.0 rated the first
+plan faster (ratio 1.339, interval 1.256–1.464) and the first whole
+compilation inconclusive due to noise. This timing-only check used no
+per-sample digests. Separately, Blood 0.0.30 and byte comparisons matched
+60 plans and 114 outputs and diagnostics from the uninstrumented release
+binaries, including 70 expected failures.
+
+另做 48 对交替测量，bbench 判定首次计划更快，完整首编因波动未定。
+计时样本无逐次摘要。另用 Blood 和逐字节比对，普通版和单次排序版的
+60 份计划及 114 份输出与诊断均一致，包含 70 份预期失败。
