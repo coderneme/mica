@@ -113,7 +113,6 @@ struct Token<'a> {
     word: &'a str,
     line: u32,
     column: u32,
-    offset: usize,
 }
 
 impl<'a> Token<'a> {
@@ -122,8 +121,12 @@ impl<'a> Token<'a> {
             word,
             line: pos.line,
             column: pos.column,
-            offset: pos.offset,
         }
+    }
+
+    // Every word, including EOF, is a slice of the same input.
+    fn offset(&self, src: &str) -> usize {
+        self.word.as_ptr().addr() - src.as_ptr().addr()
     }
 }
 
@@ -177,11 +180,12 @@ fn lex<'a>(file: &str, src: &'a str) -> Result<(Vec<Token<'a>>, Vec<String>)> {
         // Outside strings the grammar admits only ASCII tokens.
         pos.column += if c == b'"' { word.chars().count() } else { n } as u32;
     }
-    tokens.push(Token::new(&pos, ""));
+    tokens.push(Token::new(&pos, &src[pos.offset..]));
     Ok((tokens, strings))
 }
 
 struct Parser<'a> {
+    src: &'a str,
     file: Rc<str>,
     tokens: std::vec::IntoIter<Token<'a>>,
     now: Token<'a>,
@@ -197,7 +201,7 @@ impl<'a> Parser<'a> {
             file: self.file.clone(),
             line: self.now.line,
             column: self.now.column,
-            offset: self.now.offset,
+            offset: self.now.offset(self.src),
         }
     }
     fn peek(&self) -> &str {
@@ -206,7 +210,7 @@ impl<'a> Parser<'a> {
     fn take(&mut self) -> &'a str {
         let next = self.tokens.next().expect("non-EOF token");
         let token = std::mem::replace(&mut self.now, next);
-        self.end = token.offset + token.word.len();
+        self.end = token.offset(self.src) + token.word.len();
         token.word
     }
     fn eat(&mut self, w: &str) -> bool {
@@ -468,6 +472,7 @@ impl Project {
         let mut tokens = tokens.into_iter();
         let now = tokens.next().unwrap();
         let mut p = Parser {
+            src,
             file: file.into(),
             tokens,
             strings: strings.into_iter(),
