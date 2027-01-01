@@ -1,7 +1,7 @@
 //! Check every body, including branches that the current input would skip.
 use super::*;
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 type Scope<'a> = BTreeMap<&'a str, &'a str>;
 
@@ -212,20 +212,29 @@ impl Project {
             }
             Kind::Make(ty, fields) => {
                 let def = self.resolve(p, ty, true)?;
-                let mut seen = BTreeSet::new();
+                // The lookup below already identifies a unique field slot.
+                let mut local = [false; 16];
+                let mut spill;
+                let seen = if def.fields.len() <= local.len() {
+                    &mut local[..def.fields.len()]
+                } else {
+                    spill = vec![false; def.fields.len()];
+                    &mut spill[..]
+                };
                 for (n, x) in fields {
-                    let f = def
+                    let (index, f) = def
                         .fields
                         .iter()
-                        .find(|f| f.name == *n)
+                        .enumerate()
+                        .find(|(_, f)| f.name == *n)
                         .ok_or_else(|| x.0.error("E_NAME", format!("no field {n} on {ty}")))?;
-                    if !seen.insert(n) {
+                    if std::mem::replace(&mut seen[index], true) {
                         return Err(x.0.error("E_NAME", format!("duplicate field {n}")));
                     }
                     self.want(env, x, &f.ty)?;
                 }
-                for f in &def.fields {
-                    if !seen.contains(&f.name) && f.default.is_none() {
+                for (f, given) in def.fields.iter().zip(seen) {
+                    if !*given && f.default.is_none() {
                         return Err(p.error("E_TYPE", format!("missing {ty}.{}", f.name)));
                     }
                 }
