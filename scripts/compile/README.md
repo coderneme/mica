@@ -664,3 +664,55 @@ the reversal. The default compiler layout stays unchanged.
 2 至 16 次累计反而慢了 **7.838 和 7.470 微秒**。沿用这两对产物，换回上表的双文件顺序，
 仍慢了 7.415 和 7.686 微秒。只调整顺序没有消除分歧，原因尚未确定。
 默认编译器布局保持原样。
+
+## Register a leading input range · 登记首条输入范围
+
+When a range introduces the input contract, the compiler can register its
+fields before sharing the contract and layout. Later declarations use the
+existing copy-on-write path. The first range now reserves one slot. A second
+range may require earlier growth.
+
+如果第一条输入约束是范围声明，编译器先登记字段，再共享输入约束和字段布局。
+后续声明沿用写时复制。首个范围只分配一个位置，第二条可能更早触发扩容。
+
+We used the same 849-byte decision example and the two timing boundaries in
+[noise.py](noise.py). The baseline was [5189d35](https://github.com/coderneme/mica/tree/5189d35430c44d3d08d7d8c4e307352056353b9e).
+Only the compiler changed. Each process compiled 48 fresh projects.
+Later is the median of compiles 2–48. The last two columns are cumulative.
+Times are in µs, with negative differences favoring the change.
+
+沿用 849 字节的审核样例，分别计时嵌入查询和未分段的完整编译。每进程独立编译
+48 次，后续单次取第 2 至 48 次的中位数，末两列为累计时间。单位为微秒，负差表示更快。
+
+| Measurement · 计时 | First · 首次 | Second · 第二次 | Later · 后续 | 1–16 | 1–48 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Plan before · 原计划 | 19.573 | 1.687 | 0.651 | 36.802 | 58.229 |
+| Plan after · 新计划 | 17.724 | 1.693 | 0.646 | 35.022 | 56.523 |
+| Paired change · 计划配对差 | −1.786 | −0.011 | −0.010 | −1.474 | −2.268 |
+| Whole before · 原完整编译 | 46.609 | 15.296 | 5.771 | 180.067 | 367.348 |
+| Whole after · 新完整编译 | 45.339 | 15.396 | 5.771 | 174.757 | 363.656 |
+| Paired change · 完整配对差 | −1.344 | −0.057 | 0.000 | −4.477 | −4.641 |
+
+This comparison used four build directories on one arm64 Mac. For each
+pair of directories, six batches each included five sequences of 17
+processes. Exclude file first use and the initial process per sequence.
+Average each executable's four observations across all predecessors,
+then compare within each directory. Take the median across sequences,
+then across the 24 directory and batch combinations. Pairs share batches.
+Compute differences before either median.
+
+四个目录分两对，每对六批，每批五组，每组 17 个进程。文件首用和组首单列。
+每个程序在四种前序下各测一次，先取均值，再在同一目录内相减。组间取中位数后，
+再对 24 个目录与批次组合取中位数。每对目录共享批次，各列的配对差均先于两次
+中位数计算。
+
+First plan and first whole compile improved in all four directories.
+In one directory, 48 whole compiles cost **5.170 µs more**. A separate
+48-pair check with bbench found first-compile timing inconclusive.
+The plan requested 192 fewer heap bytes. Peak live heap growth across
+the whole compile remained 18,638 bytes. Results are specific to this
+input and these builds.
+
+四个目录的首次计划和完整首编都更快，但一个目录的 48 次完整编译累计
+**慢了 5.170 微秒**。另取 48 对交替样本，bbench 对首编未给出确定结论。
+计划少申请 192 字节，完整编译活跃堆增量峰值仍为 18,638 字节。结论限于本样例和本机构建。

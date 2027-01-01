@@ -539,7 +539,7 @@ impl DigestTarget {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 struct InputRequirements {
     #[serde(skip_serializing_if = "Option::is_none")]
     require_selection: Option<Box<RequiredSelection>>,
@@ -565,9 +565,15 @@ struct RequiredLayout {
     comparisons: Vec<ColumnCheck>,
 }
 
-impl InputRequirements {
+impl Default for InputRequirements {
+    fn default() -> Self {
+        Self::new(RequiredLayout::default(), Vec::new())
+    }
+}
+
+impl RequiredLayout {
     fn field(&mut self, name: &str, kind: Kind) -> &mut RequiredField {
-        let fields = &mut Arc::make_mut(&mut self.layout).fields;
+        let fields = &mut self.fields;
         let i = match fields.binary_search_by(|f| f.name.as_str().cmp(name)) {
             Ok(i) => i,
             Err(i) => {
@@ -588,6 +594,42 @@ impl InputRequirements {
         };
         debug_assert_eq!(fields[i].kind, kind);
         &mut fields[i]
+    }
+
+    fn register_range(&mut self, range: &InputRange, index: usize, line: usize) -> Result<()> {
+        let slot = self.field(&range.field, Kind::Int);
+        ensure!(
+            slot.range.is_none(),
+            "line {line}: duplicate jsonl.require_range on .{}",
+            range.field
+        );
+        slot.range = Some(index);
+        for bound in [&range.bounds.min, &range.bounds.max] {
+            if let InputBound::Field { field } = bound {
+                self.field(field, Kind::Int);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl InputRequirements {
+    fn field(&mut self, name: &str, kind: Kind) -> &mut RequiredField {
+        Arc::make_mut(&mut self.layout).field(name, kind)
+    }
+
+    // A leading range can finish registration before either structure is shared.
+    fn new(layout: RequiredLayout, require_ranges: Vec<InputRange>) -> Self {
+        Self {
+            require_selection: None,
+            require_unique: Vec::new(),
+            inventory_sha256: None,
+            require_pairs: Vec::new(),
+            pair_before_filter: false,
+            require_rows: Vec::new(),
+            require_ranges,
+            layout: Arc::new(layout),
+        }
     }
 
     fn push(&mut self, row: RowRequirement) {
@@ -3019,23 +3061,21 @@ impl Predicates {
                     complete,
                     params,
                 )?;
-                let required: &mut InputRequirements = self.required.get_or_insert_default();
-                let slot = required.field(&field, Kind::Int);
-                ensure!(
-                    slot.range.is_none(),
-                    "line {n}: duplicate jsonl.require_range on .{field}"
-                );
-                slot.range = Some(index);
-                for bound in [&bounds.min, &bounds.max] {
-                    if let InputBound::Field { field } = bound {
-                        required.field(field, Kind::Int);
-                    }
-                }
-                required.require_ranges.push(InputRange {
+                let range = InputRange {
                     field,
                     bounds,
                     complete,
-                });
+                };
+                if let Some(required) = &mut self.required {
+                    let required: &mut InputRequirements = required;
+                    Arc::make_mut(&mut required.layout).register_range(&range, index, n)?;
+                    required.require_ranges.push(range);
+                } else {
+                    let mut layout = RequiredLayout::default();
+                    layout.register_range(&range, index, n)?;
+                    let input = InputRequirements::new(layout, vec![range]);
+                    self.required = Some(Requirements(Arc::new(input)));
+                }
                 return Ok(None);
             }
             ("jsonl.require_range", _) => {
