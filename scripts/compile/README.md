@@ -183,3 +183,59 @@ We kept the original check.
 轮换上述四种顺序，首个进程只决定前序，后四个进程按版本各取两次均值再相减（B 减 A）。
 每进程累计 48 次完整编译，关闭分段计时。两个构建目录共 128 组的中位差为 −2.592 µs，
 换两个新目录复测 128 组为 +0.897 µs。保留原检查。
+
+### Run the identical-build control · 复跑同版本对照
+
+Use [noise.py](noise.py) on macOS with Python 3.10+, the Rust toolchain and
+cached dependencies. Run each command separately from the repository root.
+Set `SCRATCH` to an existing directory with room for two release builds.
+
+```sh
+python3 scripts/compile/noise.py whole --scratch "$SCRATCH" > whole.json
+python3 scripts/compile/noise.py plan --scratch "$SCRATCH" > plan.json
+```
+
+Each command copies the working sources once and adds timers in that temporary
+copy only. It runs two offline Cargo builds with separate empty target
+directories and requires two distinct files with identical bytes. The probe
+checks the fixed input digest. It runs 48 fresh compilations per process,
+timing either parse through check (`whole`) or just the one embedded query
+(`plan`). The same executable digest is required within a command. The two
+modes produce different executables. Keep the JSON for local analysis.
+
+在仓库根目录分别运行两条命令。`SCRATCH` 指向能放下两套发布构建的现有临时目录。
+每条命令只在一份临时源码副本中插入计时，离线构建两次，要求产物是字节相同的独立文件。
+工具核对固定输入的摘要，每进程从空项目编译 48 次。`whole` 计解析到检查结束，
+`plan` 仅计一次内嵌查询的编译。两种模式各用一套程序。原始 JSON 留在本地。
+
+Each run records the first use of both files separately, then 16 groups of
+five processes using the four orders above. For each metric, AA means file
+A ran just after A. Compare B to A with `(AB + BB − AA − BA) / 2`. Compare
+switching to repeating with `(AB + BA − AA − BB) / 2`. Take the median of
+each contrast across groups. All output times are in nanoseconds.
+
+两个文件各自首次使用的数据单列。随后按上文四种顺序各跑四组，每组五个进程。
+AA 表示前一进程和当前进程都用 A。分别按上式计算B 相对 A、切换文件相对沿用文件的差，
+再在 16 组中取中位数。输出以纳秒计，表中换算为微秒。
+
+On the same host with [6bef25d](https://github.com/coderneme/mica/tree/6bef25d398afebb6016bc766754b6f53f4caf13b)
+and Rust 1.92.0, one run of each mode gave the following medians in µs.
+The first two columns group by the preceding file. The final two are
+paired first-compilation contrasts, so they can differ from subtraction
+of the first two columns.
+
+| Mode · 计时段 | First, same · 首次沿用 | First, switch · 首次切换 | Later, same · 后续沿用 | First B − A · 首次文件差 | First switch − same · 首次切换差 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Plan · 计划 | 16.916 | 20.583 | 0.667 | −0.552 | +3.208 |
+| Whole · 完整编译 | 34.083 | 37.271 | 5.813 | +0.292 | +3.271 |
+
+An earlier run before adding the order summary gave +0.417 µs for the first
+plan's B − A difference. Even the sign changed between runs. This control
+can reveal variation between identical programs. It cannot establish a speedup
+or isolate the cost of a page fault. Keep separate source builds as a further
+check on sensitivity to layout.
+
+同机使用 6bef25d 和 Rust 1.92.0，每种模式各测一轮。前两列按前序文件分组，
+末两列为组内配对差的中位数，不能直接由前两列相减得到。增加顺序汇总前的试跑中，
+首次计划 B 减 A 为 +0.417 µs，复跑时方向反转。这个对照可以发现相同程序之间的波动。
+它无法证明编译提速或给出每次缺页的耗时。还需用不同源码目录的独立构建复核布局影响。
