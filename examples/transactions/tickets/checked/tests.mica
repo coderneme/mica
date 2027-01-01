@@ -74,9 +74,18 @@ test move_keeps_the_original_on_conflict {
     let denied: Outcome = submit(both.state, policy, Intent { action: near, ticket: 1, contract: "current" });
     let next: Intent = Intent { action: exact, ticket: 1, contract: "current" };
     let moved: Outcome = submit(denied.state, policy, next);
+    // A successful reply must describe the saved booking and leave b on ticket 2.
+    let saved: Op = Op { op: "book", id: "a", room: "A", start: 10, end: 25 };
+    let after: Calendar = Calendar { issued: 3, live: [
+        Slot { ticket: 2, booking: b }, Slot { ticket: 3, booking: saved }
+    ] };
+    let crossed: Intent = Intent { action: exact, ticket: 2, contract: "current" };
     let check: Intent = Intent { action: Op { op: "verify", id: "all" } };
     return denied == Outcome { state: both.state, result: [Reply { event: "conflict" }] }
-        && moved.result == [Reply { event: "moved", ticket: 3, room: "A", start: 10, end: 25 }]
+        && !recover(returned(submit(both.state, policy, crossed)), false)
+        && moved == Outcome {
+            state: [after], result: [Reply { event: "moved", ticket: 3, room: "A", start: 10, end: 25 }]
+        }
         && recover(submit(moved.state, policy, next).review, "stale") == "stale"
         && recover(submit(both.state, policy, Intent { action: exact, ticket: 1 }).review, "stop") == "stop"
         && main(Message { state: moved.state, config: policy, request: check, contract: "", reviewing: true }).review == "compatible";

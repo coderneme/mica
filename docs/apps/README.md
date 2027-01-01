@@ -514,6 +514,8 @@ Review the job, total and current `contract` before a new decision. Use a new re
 
 ## Replace a booking or allocation in one request
 
+When reviewing a rule change, check the replacement and the other live tickets together. A correct new total can hide a reassigned ticket. The [upgrade tests](report.md#同时核对替换结果与归属--check-ownership-after-a-replacement) check the full saved state. If you change the suite supplied to `--suite`, preview again and review the new approval.
+
 If a new booking conflicts, the caller should keep the old slot. A cancellation followed by another request leaves a gap during which someone else can take the resource. A revision check on the second request cannot undo the first one.
 
 Use the current `contract` and ticket from a reviewed grant or observation. Each example evaluates the change in Mica and hands the host one proposed state and one decision.

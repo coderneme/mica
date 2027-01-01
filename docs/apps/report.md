@@ -16,6 +16,21 @@ The application work started at `f57a14c` and was integrated with `34c08ad`. Its
 
 The integrated CLI replayed both policies on one build. Each implementation passed 14 baseline and 23 final cases. Replay checks the source manifest, application files, test names, case IDs, failure codes and binary stability within the run. Different machines can produce different binary digests. Historical timings below describe the development branch.
 
+## 同时核对替换结果与归属 / Check ownership after a replacement
+
+两笔等额申请 A 和 B 各占 4，编号分别为 1 和 2。把 A 调为 3 后，某个合成候选返回正确的总额 7 和新编号 3，却把 B 改成了 1 号。另一个候选返回改期成功，重开库后另一笔预约却消失了。两份候选均通过 `fb6573e` 的原验收。相同请求号和字节能重放原答复，无法证明其余状态正确。
+
+The [booking](../../examples/transactions/tickets/checked/tests.mica) and [allocation](../../examples/transactions/total/allocations/tests.mica) suites now compare the full expected state and reply after a successful replacement. They also try A with B’s live ticket. A move must fail and a resize must return `stale` with the original ledger. Only the two Mica suites changed. Both deployed programs stayed the same.
+
+用相同的工具链、初始两笔记录和候选，分别把原测试与新测试作为 `--suite` 传给升级预览。每次使用独立临时库。没有附加测试时，这些候选都能通过现有状态核验。通过附加测试后才应用、提交变更、重新打开库、重放并对照独立预期。核对失败必须来自执行期 `E_TEST`，原库字节不变。
+
+| Synthetic candidates | Valid accepted before and after | Faulty accepted before | Faulty accepted after |
+| --- | ---: | ---: | ---: |
+| Initial comparison | 4/4 | 5/7 | 0/7 |
+| Additional checks | 2/2 | 3/4 | 0/4 |
+
+The additional checks included saving the old interval under a new ticket, assigning the replacement to another ID and changing the other job’s name. Three faulty cases across the two sets already failed the old tests. These examples do not establish a general detection rate. Running the four calendar tests took 5,160 steps, up from 4,929. The seven ledger tests took 8,332 steps, up from 8,007. Each new suite needed a fresh approval. Both upgrades rolled back before a new request and retained the original receipts.
+
 ## 本地库的启动开销 / Opening a local store
 
 100 项应用验收占上一轮复用旧版后两次总耗时的约 70%。在 POSIX 上用 Python 3.14.4 检查 `receipt` 与 `store-id`，发现旧宿主每次启动时，光是为 SQLite 构造本地文件地址就会载入 `urllib.request`。两条命令的导入记录各有 150 个不同模块。改为直接转义文件系统字节后各为 113 个。其他平台保留原路径，本轮未测。
