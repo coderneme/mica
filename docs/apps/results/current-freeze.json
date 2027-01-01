@@ -1,5 +1,5 @@
 {
-  "binary_sha256": "f83996c4828ee1d52bc5d405082b3c7bc307efae154b44ab4085ffa8a77c98e2",
+  "binary_sha256": "ec810671d04fbd855e94337f0a46a8fcafb18d0c9d0d27601d8687e1d054e69d",
   "toolchain": {
     "Cargo.toml": "d2aeca1261e67e6bedced7df314d06dd8e2df6401e4ab495f3f8313e005b23cb",
     "Cargo.lock": "58fddca5bb61fb9e5b82136a9a3833918f1fa8e3d2953987c1ffec78ae7faffb",
@@ -28,7 +28,7 @@
     "src/plan/params.rs": "cd6993a1b5b0e86cdbd21c5b184bbbaad344eaec6cc5ce6812c115fa4d87f51e",
     "src/plan/partials.rs": "85af47f8353cc8e34cd309b39b5e1e3e283b31986c4cc0b511a0c0161398d8b4",
     "src/plan/reference.rs": "959d4288cf8a83cb535c621c505a9f5681f54de2e34c9e2355b3b23c64f15e56",
-    "src/plan/syntax.rs": "42b7d9e99344cd499aaa0bab977f80fefe6b39c4e8346c3a89e441170cd11540",
+    "src/plan/syntax.rs": "f2d098ed53296d9bb5068dbe08635fb10de6b507334518e1096a20ed37e91e9f",
     "src/plan/thresholds.rs": "d79ad9684d69c2b5d1719885f0182b3acbddfc42213e840e56e9942f638a2160",
     "src/plan.rs": "c6a47004be58aa2537b160345300697378683ef9faddc944c3cbb0f694227b09",
     "src/program.rs": "8aac9e8c1ab82b9bf233dddedbeaa4532c9d629808fd60672c97f42c164a42b2",

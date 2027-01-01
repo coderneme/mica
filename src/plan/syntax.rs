@@ -168,14 +168,14 @@ impl<'a> Calls<'a> {
                         args.push(arg);
                     }
                     if b == b')' {
-                        let after = &text[i + 1..];
-                        let (end, rest) = after.split_once('\n').unwrap_or((after, ""));
+                        // Skip whitespace once. Another call must start on a later line.
+                        let next = Self::new(&text[i + 1..], self.line);
                         ensure!(
-                            end.trim().is_empty(),
+                            next.rest.is_empty() || next.line > self.line,
                             "line {}: unexpected text after call",
                             self.line
                         );
-                        *self = Self::new(rest, self.line + 1);
+                        *self = next;
                         return Ok(Some(Call { line, head, args }));
                     }
                     start = i + 1;
