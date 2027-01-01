@@ -290,3 +290,73 @@ to compiler code. These controls do not identify a specific OS mechanism.
 沿用文件和切换到另一份已用过的构建时，首次计划分别为 16.708 和 21.375 微秒，
 后续都约为 0.667 微秒。比较编译器改动时要匹配前序文件和文件使用历史。
 这些对照无法识别具体的系统机制。
+
+## Does compiler layout affect the first plan? · 函数布局对首次计划的影响
+
+On arm64 macOS with the Apple linker, use the same scratch directory as above.
+[layout.py](layout.py) calls the existing [compiler probe](noise.py) on two temporary
+release builds of the same source. A emits a link map. B uses an order file
+derived from that map to bring plan parsing, field registration, operand
+handling and constraint checks together. No ordering applies to normal builds.
+
+在使用 Apple 链接器的 arm64 macOS 上，指定已有临时目录。A 构建生成链接映射，
+B 据此将计划解析、字段登记、操作数和约束检查函数排到一起。两版源码相同。
+普通构建保持原样。Rust 符号格式和链接器行为依赖工具链版本。
+
+```sh
+python3 scripts/compile/layout.py plan --scratch "$SCRATCH"
+python3 scripts/compile/layout.py whole --scratch "$SCRATCH"
+```
+
+The probe checks selected symbol names and sizes and requires fewer pages
+containing their entry points. It reports the first process for each file
+separately. In each of 16 groups the first process sets the predecessor.
+Average the two B times and subtract the mean of the two A times across
+AA, AB, BA, BB. Each process compiles from scratch 48 times. “Later” is
+the median of 2–48. Startup, reading, teardown and execution are outside
+the timers. Use the raw groups to pool runs before taking medians.
+
+脚本核对所选函数的名称、大小和入口页数。每个文件的首用进程单列。
+每次测量有 16 组，每组先运行一个进程确定前序文件，然后覆盖四种前后组合。
+组内 B 的两次均值减去 A 的两次均值。每进程独立编译 48 次，后续取第 2 至
+48 次的中位数。计时不含启动、读取、销毁与执行。合并时先汇集各组差值再取中位数。
+
+Two runs per mode on one host with [c8c9bf9](https://github.com/coderneme/mica/tree/c8c9bf96bd3d367d0026d55a5508599c967292bd)
+and Rust 1.92.0 placed 46 entries on 4 instead of 10 pages of 16 KiB.
+Paired medians in µs over 32 groups per mode follow. Negative is faster.
+The plan is part of the whole compilation and is timed in a separate build.
+
+同机每种模式各两轮。46 个函数入口从分布在 10 页变为 4 页，每页 16 KiB。
+表内为各 32 组的配对中位差，单位微秒，负值表示更快。单独测量的计划段已包含在完整编译中。
+
+| B − A | First · 首次 | Second · 第二次 | Later · 后续 | Σ5 | Σ16 | Σ48 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Plan · 查询计划 | −4.021 | −0.052 | −0.0005 | −3.792 | −6.575 | −7.072 |
+| Whole · 完整编译 | −3.521 | +0.105 | +0.021 | −5.697 | −3.198 | −1.854 |
+
+The first plan improved in 32/32 groups and the first whole compile in
+30/32. Whole compilations 6–16 together cost an extra 1.970 µs at the
+median. Only 20/32 groups improved over all 48. Build B reused dependencies
+and still took an additional 7.60–7.69 seconds. Linking also moves other
+code. Entry pages do not measure faults or identify the cause of every
+first-use cost. These timings alone do not verify output equivalence.
+
+首次计划 32 组都更快，完整首编 30 组更快。完整编译第 6 至 16 次累计反而慢了
+1.970 微秒，全部 48 次仅 20 组更快。B 复用依赖后仍需额外构建约 7.60 至 7.69 秒。
+链接也会移动其他代码。入口页数不能直接换算为缺页次数，首次开销仍有其他来源。
+仅凭计时无法验证编译结果一致性。
+
+A separate 48-pair run with alternating order used the same grouping and
+independent timers. The first plan's median minor-fault count fell from
+15 to 12. bbench 0.1.0 flagged the first plan as faster and the first
+whole compile as inconclusive. Whole compilation over 48 calls moved
+the other way (+1.206 µs). These timings lack per-sample result hashes.
+In a separate check without timers, Blood 0.0.30 and a byte comparison
+agreed on 60 plan records and 114 outputs and diagnostics, including
+70 expected failures. No production compiler settings changed.
+
+另做 48 对交替测量，沿用相同的函数分组，单独构建计时版与计数版。
+首次计划的轻微缺页中位数从 15 降到 12。bbench 判定首次计划更快，
+完整首编未定。48 次完整编译累计反向变慢 1.206 微秒。计时样本没有逐次结果摘要。
+另用无计时标记的构建经 Blood 和逐字节比对，60 份计划与 114 份输出及诊断
+均一致，含 70 份预期失败。以上结果仅适用于本次构建与样例。
