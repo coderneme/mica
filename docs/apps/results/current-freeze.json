@@ -1,5 +1,5 @@
 {
-  "binary_sha256": "6b46f42b20297dfd2a7f1640e401bb6a6bb8f442a96e4ce35ab2c84adea1f6c4",
+  "binary_sha256": "3e6dff347028e99ebd3b8389a94106e9d0afdccad9cc8837152ae935070ca0e7",
   "toolchain": {
     "Cargo.toml": "d2aeca1261e67e6bedced7df314d06dd8e2df6401e4ab495f3f8313e005b23cb",
     "Cargo.lock": "58fddca5bb61fb9e5b82136a9a3833918f1fa8e3d2953987c1ffec78ae7faffb",
@@ -14,7 +14,7 @@
     "src/app/check.rs": "a10f27c8b963356c3348a166a5eb8db9316de542282ef44af399dc1a17cd4aaf",
     "src/app/eval.rs": "8325db92e7b7ed8c36297e9b35369ba1690a5e56f1755281f69936fcd22fe6df",
     "src/app/mod.rs": "146b2c3ebb6e17ddf802adb1c5e5ab632fc16cfec6f9678ab25c61af36dd044c",
-    "src/app/syntax.rs": "e5dbc3ba7209c1ceab6bbd09ee5d87cb3c560c8a3b846a58c70f8c850027776e",
+    "src/app/syntax.rs": "c1287bcc6d6b3bc60195a6dc850d8c828f61b439a582134f1dc89af3ed4ed529",
     "src/app/tools.rs": "6bd22fff50fde8ed24416790c71356fd161940cfe7621ae91258d0b78b6ad263",
     "src/cli_tests.rs": "5123b2d5b1dbb4b77f298ff52c97ff69901676b2c1c71c932572aa41b47f3bdb",
     "src/engine_tests.rs": "e965a56beabeb140a858972aadd65cc69ccc7e306209276a7c50ef925443284a",

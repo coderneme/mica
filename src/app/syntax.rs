@@ -281,14 +281,29 @@ impl<'a> Parser<'a> {
             return Err(pos.error("E_PARSE", "expected literal"));
         }
         let word = self.take();
-        if !minus && word.starts_with('"') {
-            return Ok(Value::String(self.strings.next().expect("lexed string")));
+        if !minus {
+            match word {
+                "true" => return Ok(Value::Bool(true)),
+                "false" => return Ok(Value::Bool(false)),
+                _ if word.starts_with('"') => {
+                    return Ok(Value::String(self.strings.next().expect("lexed string")));
+                }
+                _ => {}
+            }
+        }
+        let invalid = || pos.error("E_PARSE", "expected text, bool or signed 64-bit integer");
+        // The lexer separates the sign from decimal digits. As in JSON,
+        // reject leading zeroes and keep -0 outside the integer domain.
+        if word.starts_with('0') && (minus || word.len() != 1) {
+            return Err(invalid());
         }
         let signed = minus.then(|| format!("-{word}"));
-        serde_json::from_str::<Value>(signed.as_deref().unwrap_or(word))
-            .ok()
-            .filter(|v| v.is_i64() || v.is_boolean() || v.is_string())
-            .ok_or_else(|| pos.error("E_PARSE", "expected text, bool or signed 64-bit integer"))
+        signed
+            .as_deref()
+            .unwrap_or(word)
+            .parse::<i64>()
+            .map(Value::from)
+            .map_err(|_| invalid())
     }
     fn fields(&mut self, record: bool) -> Result<Vec<Field>> {
         let end = if record { "}" } else { ")" };
