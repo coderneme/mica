@@ -21,7 +21,6 @@ pub(super) fn item(ty: &str) -> Option<&str> {
 
 impl Project {
     pub fn check(&self) -> Result<()> {
-        let first = Pos::start("main.mica");
         for (cap, pos) in &self.needs {
             if cap != "stdin" {
                 return Err(pos.error("E_CAP", format!("unsupported capability {cap}")));
@@ -30,7 +29,7 @@ impl Project {
         let main = self
             .defs
             .get("main")
-            .ok_or_else(|| first.error("E_NAME", "define main in main.mica"))?;
+            .ok_or_else(|| Pos::start("main.mica").error("E_NAME", "define main in main.mica"))?;
         if main.pos.file.as_ref() != "main.mica"
             || main.record()
             || main.test

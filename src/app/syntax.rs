@@ -5,21 +5,18 @@ use std::rc::Rc;
 #[derive(Clone, Debug, Serialize)]
 pub(super) struct Pos {
     #[serde(serialize_with = "str::serialize")]
-    pub file: Rc<str>,
+    pub file: Rc<String>,
     // Line and column fit in u32 even at the 131072-byte source limit.
     pub line: u32,
     pub column: u32,
-    #[serde(skip)]
-    offset: usize,
 }
 
 impl Pos {
     pub fn start(file: &str) -> Self {
         Self {
-            file: file.into(),
+            file: Rc::new(file.into()),
             line: 1,
             column: 1,
-            offset: 0,
         }
     }
     pub fn error(&self, code: &'static str, message: impl Into<String>) -> Box<Fault> {
@@ -130,14 +127,13 @@ impl<'a> Token<'a> {
     }
 }
 
-fn lex<'a>(file: &str, src: &'a str) -> Result<(Vec<Token<'a>>, Vec<String>)> {
+fn lex<'a>(pos: &mut Pos, src: &'a str) -> Result<(Vec<Token<'a>>, Vec<String>)> {
     let mut strings = Vec::new();
     // Start with roughly one token per four bytes. Cap the initial allocation
     // so a long comment or string doesn't reserve space for a large token list.
     let mut tokens = Vec::with_capacity((src.len() / 4).min(256));
-    let mut pos = Pos::start(file);
-    while pos.offset < src.len() {
-        let tail = &src[pos.offset..];
+    let mut tail = src;
+    while !tail.is_empty() {
         let c = tail.as_bytes()[0];
         if c.is_ascii_whitespace() {
             if c == b'\n' {
@@ -146,11 +142,11 @@ fn lex<'a>(file: &str, src: &'a str) -> Result<(Vec<Token<'a>>, Vec<String>)> {
             } else {
                 pos.column += 1;
             }
-            pos.offset += 1;
+            tail = &tail[1..];
             continue;
         }
         if tail.starts_with("//") {
-            pos.offset += tail.find('\n').unwrap_or(tail.len());
+            tail = &tail[tail.find('\n').unwrap_or(tail.len())..];
             continue;
         }
         let n = if c.is_ascii_alphabetic() || c == b'_' {
@@ -177,12 +173,12 @@ fn lex<'a>(file: &str, src: &'a str) -> Result<(Vec<Token<'a>>, Vec<String>)> {
             return Err(pos.error("E_PARSE", "unexpected source character"));
         };
         let word = &tail[..n];
-        tokens.push(Token::new(&pos, word));
-        pos.offset += n;
+        tokens.push(Token::new(pos, word));
+        tail = &tail[n..];
         // Outside strings the grammar admits only ASCII tokens.
         pos.column += if c == b'"' { word.chars().count() } else { n } as u32;
     }
-    tokens.push(Token::new(&pos, &src[pos.offset..]));
+    tokens.push(Token::new(pos, tail));
     // The parser keeps the entire token buffer while building the syntax tree.
     tokens.shrink_to_fit();
     Ok((tokens, strings))
@@ -190,7 +186,7 @@ fn lex<'a>(file: &str, src: &'a str) -> Result<(Vec<Token<'a>>, Vec<String>)> {
 
 struct Parser<'a> {
     src: &'a str,
-    file: Rc<str>,
+    file: Rc<String>,
     tokens: std::vec::IntoIter<Token<'a>>,
     now: Token<'a>,
     // Only literal() consumes quoted tokens, in source order.
@@ -205,7 +201,6 @@ impl<'a> Parser<'a> {
             file: self.file.clone(),
             line: self.now.line,
             column: self.now.column,
-            offset: self.now.offset(self.src),
         }
     }
     fn peek(&self) -> &str {
@@ -484,12 +479,13 @@ impl<'a> Parser<'a> {
 
 impl Project {
     pub fn parse(&mut self, file: &str, src: &str) -> Result<Map<String, Pos>> {
-        let (tokens, strings) = lex(file, src)?;
+        let mut pos = Pos::start(file);
+        let (tokens, strings) = lex(&mut pos, src)?;
         let mut tokens = tokens.into_iter();
         let now = tokens.next().unwrap();
         let mut p = Parser {
             src,
-            file: file.into(),
+            file: pos.file,
             tokens,
             strings: strings.into_iter(),
             now,
@@ -498,6 +494,7 @@ impl Project {
         };
         let mut imports = Map::new();
         while !p.peek().is_empty() {
+            let start = p.now.offset(src);
             let pos = p.at();
             if p.eat("import") {
                 let id = p.name()?;
@@ -542,8 +539,8 @@ impl Project {
             let sig_end = p.end;
             let body = if record { vec![] } else { p.block(0)? };
             let def = Def {
-                signature: src[pos.offset..sig_end].into(),
-                source: src[pos.offset..p.end].into(),
+                signature: src[start..sig_end].into(),
+                source: src[start..p.end].into(),
                 pos,
                 fields,
                 result,
