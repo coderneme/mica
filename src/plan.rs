@@ -2958,7 +2958,7 @@ impl Predicates {
                 );
                 let layout = fields.typed(columns, second, "selection field")?;
                 let sha256 = DigestTarget::Selection.operand(*digest, first, params)?;
-                let required = self.required.get_or_insert_default();
+                let required: &mut InputRequirements = self.required.get_or_insert_default();
                 for (i, col) in layout.iter().enumerate() {
                     required.field(&col.field, col.kind).selection = Some(i);
                 }
@@ -2993,7 +2993,7 @@ impl Predicates {
                     complete,
                     params,
                 )?;
-                let required = self.required.get_or_insert_default();
+                let required: &mut InputRequirements = self.required.get_or_insert_default();
                 let slot = required.field(&field, Kind::Int);
                 ensure!(
                     slot.range.is_none(),
@@ -3075,7 +3075,7 @@ impl Predicates {
                     _ => (args, false, None),
                 };
                 let identity = fields.identity(columns, first)?;
-                let requirements = self.required.get_or_insert_default();
+                let requirements: &mut InputRequirements = self.required.get_or_insert_default();
                 for (i, col) in identity.iter().enumerate() {
                     let field = requirements.field(&col.field, col.kind);
                     if pairs {

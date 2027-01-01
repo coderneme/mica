@@ -1,5 +1,5 @@
 {
-  "binary_sha256": "e56b289384128e45d8f83d32587b3b63acd65d1cc0a5bcda9b01543999eab689",
+  "binary_sha256": "8c726e213edf8d17ba5741f629418a2077f20adfb75d8ee0a8a5c1772a8d93e4",
   "toolchain": {
     "Cargo.toml": "d2aeca1261e67e6bedced7df314d06dd8e2df6401e4ab495f3f8313e005b23cb",
     "Cargo.lock": "58fddca5bb61fb9e5b82136a9a3833918f1fa8e3d2953987c1ffec78ae7faffb",
@@ -24,13 +24,13 @@
     "src/main.rs": "140bd26dc249741a9af843b55d3e1a13ce0a59e390e64787531d1a9a2a2375e8",
     "src/parts.rs": "1129ada4887a15cf1c0f33035d231cff2419b6fd239c70b23170c9c97c550fd3",
     "src/plan/coverage.rs": "7ed9247d8f8534503eac7a5b2a68872cf8e6cb8fbd5a1d71f5849c39cc2c6423",
-    "src/plan/pairs.rs": "22740b077f20d3b4c472d0c6827f368859e691bb68b023d22d5ea78ac615ad55",
+    "src/plan/pairs.rs": "c56e2a9de09413163d33778d48a9929cf9bf04b9152a69a4c59a20451b7450b7",
     "src/plan/params.rs": "cd6993a1b5b0e86cdbd21c5b184bbbaad344eaec6cc5ce6812c115fa4d87f51e",
     "src/plan/partials.rs": "85af47f8353cc8e34cd309b39b5e1e3e283b31986c4cc0b511a0c0161398d8b4",
     "src/plan/reference.rs": "959d4288cf8a83cb535c621c505a9f5681f54de2e34c9e2355b3b23c64f15e56",
     "src/plan/syntax.rs": "42b7d9e99344cd499aaa0bab977f80fefe6b39c4e8346c3a89e441170cd11540",
     "src/plan/thresholds.rs": "d79ad9684d69c2b5d1719885f0182b3acbddfc42213e840e56e9942f638a2160",
-    "src/plan.rs": "055869a12fbaa751b35333725c889e17894393a85344838a75fb863af11934cb",
+    "src/plan.rs": "92045187b7113eeb106711986244e42ed869a52651fcabba7d287cefda5e14d3",
     "src/program.rs": "8aac9e8c1ab82b9bf233dddedbeaa4532c9d629808fd60672c97f42c164a42b2",
     "src/protocol.rs": "f66777474f90b8201c13936bc9448a0f1403e4ea166f123188a178c561a1db4e",
     "src/request.rs": "bca394bdba0ec8e2c7c85aff79eb0b6a475262741c73b37aa16ff091f55a0d7b",

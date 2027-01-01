@@ -437,10 +437,13 @@ impl Predicates {
         for test in self.row.compare_int.iter().chain(pair) {
             self.required.get_or_insert_default().register_pair(test);
         }
-        let Some(r) = self.required.as_deref_mut() else {
+        let Some(r) = self.required.as_mut() else {
             return self;
         };
-        let layout = Arc::make_mut(&mut r.layout);
+        // Resolve positions against the finished fields. Scalar ranges and
+        // identity requirements need no writes to either shared structure.
+        let layout = &r.layout;
+        let mut comparisons = Vec::new();
         let slot = |name: &str| {
             layout
                 .fields
@@ -448,7 +451,7 @@ impl Predicates {
                 .expect("comparison operands registered before indexing")
         };
         let mut emit = |a: &str, op, b: &str, purpose| {
-            layout.comparisons.push(ColumnCheck {
+            comparisons.push(ColumnCheck {
                 left: slot(a),
                 op,
                 right: slot(b),
@@ -470,6 +473,10 @@ impl Predicates {
         }
         if let Some(test) = pair {
             compare(test, Purpose::Measure);
+        }
+        if !comparisons.is_empty() {
+            debug_assert!(layout.comparisons.is_empty());
+            Arc::make_mut(&mut r.layout).comparisons = comparisons;
         }
         self
     }
