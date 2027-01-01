@@ -6,7 +6,6 @@ from pathlib import Path
 import platform
 import shutil
 import subprocess
-import tempfile
 import time
 
 import noise
@@ -126,12 +125,14 @@ def collect(tmp, mode, *, single_pass=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=["plan", "whole"])
-    parser.add_argument("--scratch", type=Path, required=True, help="existing directory for temporary builds")
+    noise.add_workspace_args(parser)
     parser.add_argument("--single-pass", action="store_true",
                         help="derive B's order from its own objects and build A independently")
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory(dir=args.scratch.resolve(strict=True)) as tmp:
-        result = collect(Path(tmp), args.mode, single_pass=args.single_pass)
+    with noise.workspace(args.scratch, args.fixed_path) as tmp:
+        result = collect(tmp, args.mode, single_pass=args.single_pass)
+    if args.fixed_path:
+        result["fixed_path"] = True
     if args.single_pass:
         result["single_pass"] = True
     print(json.dumps(result))

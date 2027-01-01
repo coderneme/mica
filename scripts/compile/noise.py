@@ -1,5 +1,6 @@
 """Measure repeatability of one Mica compiler build. Only the temporary copy has timers."""
 import argparse
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -19,6 +20,29 @@ WINDOWS = ((2, 5), (6, 16), (17, 48), (2, 16), (2, 48))
 
 def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def add_workspace_args(parser):
+    parser.add_argument("--scratch", type=Path, required=True, help="existing directory for temporary builds")
+    parser.add_argument("--fixed-path", action="store_true",
+                        help="create and remove SCRATCH/mica-compile, which must not already exist")
+
+
+@contextmanager
+def workspace(scratch, fixed_path):
+    parent = scratch.resolve(strict=True)
+    if not fixed_path:
+        with tempfile.TemporaryDirectory(dir=parent) as tmp:
+            yield Path(tmp)
+        return
+
+    # Source paths can survive in the binary. Repeat the path with fresh files each time.
+    root = parent / "mica-compile"
+    root.mkdir(mode=0o700)
+    try:
+        yield root
+    finally:
+        shutil.rmtree(root)
 
 
 def insert(path, anchor, before, after=""):
@@ -193,12 +217,14 @@ def collect(root, mode, *, compare_files=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=["whole", "plan"])
-    parser.add_argument("--scratch", type=Path, required=True, help="existing directory for both clean builds")
+    add_workspace_args(parser)
     parser.add_argument("--file-use", action="store_true",
                         help="compare file identity and first use with a fixed predecessor per block")
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory(dir=args.scratch.resolve(strict=True)) as tmp:
-        report = collect(Path(tmp) / "source", args.mode, compare_files=args.file_use)
+    with workspace(args.scratch, args.fixed_path) as tmp:
+        report = collect(tmp / "source", args.mode, compare_files=args.file_use)
+    if args.fixed_path:
+        report["fixed_path"] = True
     print(json.dumps(report))
 
 

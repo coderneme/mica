@@ -604,3 +604,63 @@ Compare independent builds before attributing a difference to a change.
 +3.334 微秒，完整编译累计差 −0.280 微秒。全 48 次分别为 −2.614 和
 −8.959 微秒。不同构建的程序摘要有差异。另用两份字节相同的文件做对照，
 第 2 至 48 次完整编译也相差 +1.237 微秒。判断改动效果还要跨独立构建复核。
+
+## Repeat a clean build at the same path · 固定路径重新构建
+
+Both scripts accept `--fixed-path`. Use the same existing scratch directory
+and run one command at a time. Each run creates `mica-compile` inside it,
+refuses an existing entry and removes its own directory on exit. The default
+still uses a random directory. Neither mode reuses build outputs.
+
+两个脚本都可选用 `--fixed-path`。指定同一个已有临时目录，逐条运行。
+每次新建子目录 `mica-compile`，同名项已存在时停止，退出时清理本次目录。
+默认仍用随机目录。两种方式均从头构建。
+
+```sh
+set -eu
+: "${SCRATCH:?Set SCRATCH to an existing directory}"
+for mode in plan whole whole plan
+do
+    python3 scripts/compile/layout.py "$mode" --single-pass --fixed-path --scratch "$SCRATCH" >> layout.jsonl
+done
+python3 scripts/compile/noise.py whole --fixed-path --scratch "$SCRATCH" > control.json
+```
+
+Start with an empty report file. Compare `source_sha256` and each build's
+`sha256` across runs of the **same mode**. Source paths can appear in the
+binary. Even equal-length paths gave different files with identical machine
+code in the text section. Keep different digests separate when estimating
+timing variation for one executable.
+
+从空报告文件开始，按模式分别核对输入和 A、B 各自的摘要。源码路径可能进入
+可执行文件。即使目录名等长、代码段相同，整份文件仍可能不同。估计同一产物
+的波动时只合并对应摘要相同的记录。
+
+On the [27111d1](https://github.com/coderneme/mica/tree/27111d158a7b5e41678aacc1c24fc60769a36bdb)
+compiler source, both rebuilds reproduced both digests per mode on macOS
+arm64. Each row below is the median paired difference across 16 groups,
+in µs. A uses normal layout, B groups compiler functions. The last row
+compares identical files.
+
+在这台机器上，两轮各自重建后，同一模式下 A 和 B 的摘要分别复现。
+每行给出 16 组配对差的中位数，单位为微秒。A 为默认布局，B 将编译函数
+集中排列。最后一行是相同字节的独立构建对照。
+
+| B − A | First · 首次 | 2–16 | 1–48 |
+| --- | ---: | ---: | ---: |
+| Plan 1 · 计划 | −4.375 | −0.186 | −4.565 |
+| Plan 2 · 计划 | −3.896 | −0.302 | −5.281 |
+| Whole 1 · 完整 | −6.459 | −7.457 | −11.231 |
+| Whole 2 · 完整 | −4.031 | −6.460 | −7.837 |
+| Whole control · 完整对照 | −1.000 | −0.436 | −0.573 |
+
+A separate set of builds at a shared source path and a four-file order
+balance gave **+7.838 and +7.470 µs** for whole compiles 2–16 (30 groups
+per comparison). Retesting those binaries in the two-file order above
+still gave +7.415 and +7.686 µs. Changing the order alone did not resolve
+the reversal. The default compiler layout stays unchanged.
+
+另两对构建共用一个源码路径，平衡四份文件的前序顺序，每对 30 组。完整编译第
+2 至 16 次累计反而慢了 **7.838 和 7.470 微秒**。沿用这两对产物，换回上表的双文件顺序，
+仍慢了 7.415 和 7.686 微秒。只调整顺序没有消除分歧，原因尚未确定。
+默认编译器布局保持原样。
