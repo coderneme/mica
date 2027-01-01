@@ -434,6 +434,8 @@ Read `result.accepted` and `result.total` together. The first request returns `f
 
 ### Match a retry without submitting it
 
+Keep the request ID as text from its source. In Python, `host.submit`, `host.receipt` and `host.replay` require a string of 1–80 ASCII letters, digits, underscores or hyphens. `"01"` and `"1"` can carry opposite decisions for the same bytes at the same revision. Passing `1` or `True` raises `ValueError`. If another program already converted the ID to a number, recover the original text before looking it up.
+
 To check the earlier `queued` request, use the original request ID, input bytes and conditions in the same trusted store. Continue the example above with the reviewed policy.
 
 ```sh

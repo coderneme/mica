@@ -1119,10 +1119,21 @@ class Transactions(StoreCase):
 
     def test_receipt_compares_the_original_lookup_bytes(self):
         self.call("init")
-        self.request("r1", self.first, "booked", 1)
+        first = self.request("1", self.first, "booked", 1)
+        second = self.request("01", self.first, "duplicate", 1)
         query = bytearray(host.encode(self.second))
         booked = host.encode(self.first)
         with closing(host.connect(self.store, readonly=True)) as db:
+            # The request bytes and revisions agree, but the decisions differ.
+            for read in (host.receipt, host.replay):
+                self.assertEqual(read(db, "1", booked, if_revision=None), first)
+                self.assertEqual(read(db, "01", booked, if_revision=None), second)
+                self.assertIsNone(read(db, "001", booked, if_revision=None))
+                for key in (1, True, b"1", "", "a b", "x" * 81):
+                    with self.subTest(reader=read.__name__, key=repr(key)):
+                        with self.assertRaisesRegex(ValueError, "request ID"):
+                            read(db, key, booked, if_revision=None)
+
             class Reader:
                 def execute(self, *args):
                     rows = db.execute(*args)
@@ -1130,7 +1141,7 @@ class Transactions(StoreCase):
                     return rows
 
             with self.assertRaisesRegex(ValueError, "different bytes"):
-                host.receipt(Reader(), "r1", query)
+                host.receipt(Reader(), "1", query)
 
     def test_initial_configuration_is_pinned_before_checking_sources(self):
         initial = bytearray(b'{"gap":15}')

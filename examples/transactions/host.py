@@ -252,6 +252,8 @@ def _policy(pair):
 
 def _receipt(db, key, raw, revision, policy, quote_wide_ints):
     raw = input_bytes(raw, "request", INPUT_LIMIT)
+    # SQLite can match a numeric or boolean parameter to a different text ID.
+    validate(key, raw)
     found = db.execute("SELECT request,response FROM receipts WHERE id=?", (key,)).fetchone()
     if found is None:
         return None
@@ -356,7 +358,7 @@ def evaluate(entry, state, config, raw, contract=None, reviewing=False, quote_er
 
 
 def validate(key, raw):
-    if not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", key) or len(raw) > INPUT_LIMIT:
+    if not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", key) or len(raw) > INPUT_LIMIT:
         raise ValueError("invalid request ID or size")
 
 

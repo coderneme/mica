@@ -16,6 +16,18 @@ The application work started at `f57a14c` and was integrated with `34c08ad`. Its
 
 The integrated CLI replayed both policies on one build. Each implementation passed 14 baseline and 23 final cases. Replay checks the source manifest, application files, test names, case IDs, failure codes and binary stability within the run. Different machines can produce different binary digests. Historical timings below describe the development branch.
 
+## 回执按文本编号查找 / Look up receipts by text ID
+
+在上限为 6 的空账本上，两次都申请 4。编号 `"1"` 获准，`"01"` 被拒绝。两份回执版本均为 1，已用额度均为 4。重复预约也会得到同一版本的成功和重复答复。`4ba34f7` 的 Python 调用者把第二个编号转成数字后，SQLite 会匹配第一个文本编号。[保留原始编号](README.zh-CN.md#只读核对重试条件)才能取回正确决定。
+
+In four synthetic histories we passed an integer stripped of a leading zero, two booleans and an integer rounded through a double. The previous [receipt and retry lookups](README.md#match-a-retry-without-submitting-it) returned a different request’s success in all eight calls. They now reject all eight. Both text IDs still retrieve the exact stored bytes. A valid but unknown ID still returns `None`. A caller that has already turned the wrong number back into valid text must recover the original ID independently.
+
+### 复查诊断开销 / Revisiting diagnostic cost
+
+对 `d138845` 和 `4ba34f7` 使用同一构建目录和固定的 100 项旧验收。关闭分项计时，两对中新版分别多用 348 和 134 毫秒墙钟时间，CPU 多用 123 和 18 毫秒。另两对分项计时中，每轮有 51 次 `app test`，这些子进程的 CPU 合计分别增加 15.6 和 15.5 毫秒，包含启动和编译。不能据此把整轮差异归因于比较路径。
+
+In the instrumented runs, constructing the Python host argument parser across 594 fresh processes consumed 6.97–7.02 CPU seconds per run. This includes setup on the first use of the parser. Parsing the arguments that followed was much cheaper. These separate runs locate work to investigate. They do not predict the wall time saved by changing it.
+
 ## 在测试中定位不同的字段 / Locate a difference inside a test
 
 把[改期与调额](README.zh-CN.md#一次请求改期或调额)的 17 份候选交给同一版测试。与 `d138845` 一样，6 份有效候选通过，11 份错误候选在相同条件处失败。按文件、行、列分组只有 4 处。再区分 `difference_path` 后有 8 处。原有 8 个误放行案例还可用重开库后的记录和回执独立复算，路径全部吻合。其余 3 个案例按测试的操作逐项核对。
