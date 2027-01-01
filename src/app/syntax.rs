@@ -235,6 +235,9 @@ impl<'a> Parser<'a> {
         }
     }
     fn name(&mut self) -> Result<String> {
+        self.identifier().map(str::to_owned)
+    }
+    fn identifier(&mut self) -> Result<&'a str> {
         if !self
             .peek()
             .starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
@@ -261,7 +264,7 @@ impl<'a> Parser<'a> {
         if self.peek().len() > 80 {
             return Err(self.at().error("E_LIMIT", "name exceeds 80 bytes"));
         }
-        Ok(self.take().into())
+        Ok(self.take())
     }
     fn ty(&mut self) -> Result<String> {
         let list = self.eat("[");
@@ -299,8 +302,8 @@ impl<'a> Parser<'a> {
         let mut names = Set::new();
         while !self.eat(end) {
             let pos = self.at();
-            let name = self.name()?;
-            if !names.insert(name.clone()) {
+            let name = self.identifier()?;
+            if !names.insert(name) {
                 return Err(pos.error("E_NAME", "duplicate field or parameter"));
             }
             self.need(":")?;
@@ -310,7 +313,11 @@ impl<'a> Parser<'a> {
             } else {
                 None
             };
-            fields.push(Field { name, ty, default });
+            fields.push(Field {
+                name: name.into(),
+                ty,
+                default,
+            });
             if !self.eat(",") {
                 self.need(end)?;
                 break;
