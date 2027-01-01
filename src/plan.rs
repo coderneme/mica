@@ -1837,6 +1837,19 @@ impl Fields<'_> {
         })
     }
 
+    // Reuse the duplicate check to put identity fields in canonical order.
+    fn identity(&self, args: &[Arg<'_>], first: usize) -> Result<Vec<Selected>> {
+        let mut columns: Vec<Selected> = Vec::with_capacity(args.len());
+        for (i, arg) in args.iter().enumerate() {
+            let col = self.typed_column(*arg, first + i, "identity field")?;
+            let Err(at) = columns.binary_search_by(|item| item.field.cmp(&col.field)) else {
+                bail!("line {}: duplicate identity field .{}", arg.line, col.field);
+            };
+            columns.insert(at, col);
+        }
+        Ok(columns)
+    }
+
     fn typed(&self, args: &[Arg<'_>], first: usize, role: &str) -> Result<Vec<Selected>> {
         let mut columns: Vec<Selected> = Vec::new();
         for (i, arg) in args.iter().enumerate() {
@@ -3057,10 +3070,7 @@ impl Predicates {
                     }
                     _ => (args, false, None),
                 };
-                // Reordering an identity does not change which rows conflict.
-                // Canonicalize it once, before binding and scanning.
-                let mut identity = fields.typed(columns, first, "identity field")?;
-                identity.sort_unstable_by(|a, b| a.field.cmp(&b.field));
+                let identity = fields.identity(columns, first)?;
                 let requirements = self.required.get_or_insert_default();
                 for (i, col) in identity.iter().enumerate() {
                     let field = requirements.field(&col.field, col.kind);
