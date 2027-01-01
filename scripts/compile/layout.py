@@ -29,20 +29,24 @@ def prefix(path):
 
 
 WANTED = tuple(prefix(path) for path in FRONT_END)
+STEP = prefix("Predicates.step")
 
 
 def plan_name(raw):
     if raw.startswith(b"__ZN11mica_engine4plan"):
         name = raw.decode("ascii").split(".llvm.", 1)[0]
-        if name.startswith(WANTED) and not any(s in name for s in ("closure", "serialize", "7explain")):
+        # The step closures include key parsing for ordinary group operations.
+        if "closure" in name and not name.startswith(STEP):
+            return None
+        if name.startswith(WANTED) and "serialize" not in name and "7explain" not in name:
             return name
     return None
 
 
-def check_names(symbols):
+def check_names(symbols, source="symbols"):
     for path in ("pipeline", "Predicates.step", "InputRequirements.field", "Fields.get", "syntax"):
         if not any(name.startswith(prefix(path)) for name in symbols):
-            raise ValueError(f"missing {path} in compiler symbols, check the Rust version")
+            raise ValueError(f"missing {path} in compiler {source}, check the Rust version")
 
 
 def plan_symbols(link_map):
@@ -61,9 +65,7 @@ def plan_symbols(link_map):
             if name in symbols:
                 raise ValueError("ambiguous Rust symbol in link map")
             symbols[name] = (int(address, 16), int(size, 16))
-    for path in ("pipeline", "Predicates.step", "InputRequirements.field", "Fields.get", "syntax"):
-        if not any(name.startswith(prefix(path)) for name in symbols):
-            raise ValueError(f"missing {path} in compiler map, check the Rust version")
+    check_names(symbols, "map")
     return symbols
 
 

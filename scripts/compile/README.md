@@ -452,3 +452,94 @@ binaries, including 70 expected failures.
 另做 48 对交替测量，bbench 判定首次计划更快，完整首编因波动未定。
 计时样本无逐次摘要。另用 Blood 和逐字节比对，普通版和单次排序版的
 60 份计划及 114 份输出与诊断均一致，包含 70 份预期失败。
+
+### Keep key parsing with its caller · 让分组键解析靠近调用方
+
+The earlier tables use the 46-entry selection in [8f1b0d3](https://github.com/coderneme/mica/tree/8f1b0d3/scripts/compile).
+The decision sample compiles `count_value` through a closure inside
+`Predicates::step`. Both layout commands now keep this function's closures
+in the group. On the same toolchain this adds two entries (2,868 bytes)
+to the **selection**. Both one-pass release binaries were 3,834,288 bytes.
+The same 48 functions spanned six 16 KiB pages before and four after.
+These counts describe addresses in a link map, not pages actually loaded.
+
+上表使用 [8f1b0d3](https://github.com/coderneme/mica/tree/8f1b0d3/scripts/compile) 的 46 项选择规则。样例中的
+`count_value` 通过 `Predicates::step` 内的闭包解析分组键。两种布局命令现在
+都把这个函数的闭包纳入排序。所选范围增加两个入口，共 2,868 字节。两版单次排序
+发布程序均为 3,834,288 字节。按映射统计，同一组 48 个函数覆盖的 16 KiB 页
+从 6 个减至 4 个。实际加载的页数不能从映射直接读出。
+
+**New vs previous one-pass selection** · **新旧单次排序对照**
+
+Build each selection with the same probe and reverse build order in a
+second clean directory. Use two byte-identical copies per selection.
+In each group run 17 processes covering all 16 ordered pairs of files
+once. Average the eight observations per selection after the leading
+process, then take the median of group differences in µs. There were
+30 groups per build and mode. File first use was measured separately.
+The second directory reproduced the function positions and sizes within
+each selection, but the full code section differed between directories.
+
+两种选择规则用相同探针编译，在第二个空目录反转构建顺序。每版使用两份
+字节相同的副本。每组 17 个进程覆盖全部 16 种有序文件组合，去掉首个进程后，
+每版各 8 个观测取均值，求新减旧的组间中位差，单位微秒。每个目录每种模式
+30 组。文件首次使用单列。两目录相同选择下的函数位置和大小一致，完整代码段有差异。
+
+| Change · 改变量 | First · 首次 | Second · 第二次 | Later · 后续 | Σ5 | Σ16 | Σ48 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Plan · 计划 | −0.755 | −0.029 | −0.013 | −1.438 | −0.878 | −1.514 |
+| Whole · 完整 | −1.325 | −0.552 | −0.044 | −2.263 | −0.677 | −3.136 |
+
+First plan and first whole compilation improved in 55/60 and 50/60 groups.
+Whole compiles 6–16 changed by −0.604 µs in the first directory and
++3.859 µs in the second, where all 30 groups regressed. Interleaving
+all four binaries in 30 more groups, with every ordered pair once per
+group, gave −0.985 and +3.220 µs for this window. Whole totals over 48
+compiles improved by 5.750 and 2.760 µs respectively.
+In 48 additional alternating pairs, bbench 0.1.0 called all 18 timing-only
+comparisons inconclusive. First-plan ratio 1.031 (0.908–1.305), first
+whole ratio 1.038 (0.919–1.169). Timed records have no output digest.
+
+首次计划和完整首编分别有 55/60、50/60 组更快。完整编译第 6 至 16 次累计
+在第一目录少 0.604 微秒，第二目录多 3.859 微秒，后者 30 组全部变慢。
+将四份程序交错运行，另做 30 组，每组覆盖全部有序组合一次。这一段分别变化
+−0.985 和 +3.220 微秒，完整 48 次累计分别快 5.750 和 2.760 微秒。
+另取 48 对交替进程，bbench 0.1.0 对 18 项计时均判未定。首次计划倍率
+1.031（0.908–1.305），完整首编 1.038（0.919–1.169）。计时样本无输出摘要。
+
+Blood 0.0.30 and independent byte comparisons matched 60 plans and
+114 outputs and diagnostics across both uninstrumented versions. Tracked
+heap peaks were unchanged. In a separate probe median process peak RSS at
+the first compile boundary grew by 48 KiB. The two clean Rust build pairs
+changed by −0.040 s and +0.523 s, with peak RSS up 1.53 and 2.48 MiB.
+Keep this optional.
+
+两版无计时标记的发布程序经 Blood 0.0.30 与独立字节比对，60 份计划和
+114 份输出及诊断均一致。活跃堆峰值相同，另行计数的首编结束时进程峰值
+RSS 中位数上升 48 KiB。两对 Rust 干净构建耗时分别变化 −0.040 和 +0.523 秒，
+单进程峰值分别增加 1.53 和 2.48 MiB。该选择仍为可选项。
+
+**Current `--single-pass` vs regular layout** · **本版与普通布局对照**
+
+Two runs per mode of the commands above with `--single-pass`, pooled over
+32 groups. Entry pages for these 48 functions went from 11 to 4. The
+difference includes both layout changes. The second whole compile slowed
+in 30/32 groups, even though the first improved in all 32.
+
+上面的命令加 `--single-pass`，每种模式跑两轮，合并 32 组。48 个函数的入口页数
+从 11 减至 4。该差值包含两轮布局改动。完整首编 32 组都更快，第二次却有
+30 组更慢。
+
+| B − A, µs · 微秒 | First · 首次 | Second · 第二次 | Later · 后续 | Σ5 | Σ16 | Σ48 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Plan · 计划 | −5.157 | −0.115 | −0.00025 | −5.188 | −4.906 | −5.219 |
+| Whole · 完整 | −6.667 | +1.542 | −0.042 | −2.490 | −1.668 | −5.934 |
+
+With the same file as predecessor, median first/later plan times were
+15.937/0.667 µs (A) and 11.313/0.666 µs (B). With the other file they
+were 19.521/0.667 and 14.146/0.666 µs. The first plan still costs about
+17–21 times as much as a later one on this sample.
+
+前一进程使用同一文件时，首次和后续计划中位数为 A 版 15.937/0.667 微秒，
+B 版 11.313/0.666 微秒。切换文件时分别为 19.521/0.667 和 14.146/0.666 微秒。
+在这份样例上，B 版首次计划耗时仍约为后续的 17 至 21 倍。
