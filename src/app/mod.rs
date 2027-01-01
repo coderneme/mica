@@ -223,7 +223,11 @@ impl Args {
                 std::str::from_utf8(&buf).map_err(|_| p.error("E_MODULE", "expected UTF-8"))?;
             let imports = project.parse(&file, src)?;
             if file == SUITE {
-                if !project.defs.values().any(|d| d.test && d.pos.file == SUITE) {
+                if !project
+                    .defs
+                    .values()
+                    .any(|d| d.test && d.pos.file.as_ref() == SUITE)
+                {
                     return Err(
                         p.error("E_TEST", "declare at least one test in the supplied suite")
                     );
@@ -304,7 +308,7 @@ impl Args {
                         }
                         return Err(error);
                     }
-                    if def.pos.file == SUITE {
+                    if def.pos.file.as_ref() == SUITE {
                         suite_passed += 1;
                     }
                     passed.push(name);

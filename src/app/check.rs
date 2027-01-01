@@ -30,7 +30,11 @@ impl Project {
             .defs
             .get("main")
             .ok_or_else(|| first.error("E_NAME", "define main in main.mica"))?;
-        if main.pos.file != "main.mica" || main.record() || main.test || main.fields.len() != 1 {
+        if main.pos.file.as_ref() != "main.mica"
+            || main.record()
+            || main.test
+            || main.fields.len() != 1
+        {
             return Err(main
                 .pos
                 .error("E_TYPE", "main takes exactly one typed input"));
@@ -74,7 +78,8 @@ impl Project {
                 error.unresolved = Some(name.to_owned());
                 error
             })?;
-        if p.file != def.pos.file && !self.imports[&p.file].contains(&def.pos.file) {
+        if p.file != def.pos.file && !self.imports[p.file.as_ref()].contains(def.pos.file.as_ref())
+        {
             let module = def.pos.file.trim_end_matches(".mica");
             return Err(p.error("E_MODULE", format!("add `import {module};` to use {name}")));
         }

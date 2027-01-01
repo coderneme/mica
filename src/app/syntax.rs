@@ -1,9 +1,11 @@
 use super::*;
 use std::collections::{BTreeMap as Map, BTreeSet as Set};
+use std::rc::Rc;
 
 #[derive(Clone, Debug, Serialize)]
 pub(super) struct Pos {
-    pub file: String,
+    #[serde(serialize_with = "str::serialize")]
+    pub file: Rc<str>,
     pub line: usize,
     pub column: usize,
     #[serde(skip)]
@@ -182,7 +184,7 @@ fn lex<'a>(file: &str, src: &'a str) -> Result<Vec<Token<'a>>> {
 }
 
 struct Parser<'a> {
-    file: &'a str,
+    file: Rc<str>,
     tokens: std::vec::IntoIter<Token<'a>>,
     now: Token<'a>,
     // Byte just past the last consumed token, before any following comments.
@@ -192,7 +194,7 @@ struct Parser<'a> {
 impl<'a> Parser<'a> {
     fn at(&self) -> Pos {
         Pos {
-            file: self.file.into(),
+            file: self.file.clone(),
             line: self.now.line,
             column: self.now.column,
             offset: self.now.offset,
@@ -417,7 +419,6 @@ impl<'a> Parser<'a> {
         let mut lhs = Expr(pos, kind);
         let mut count = d;
         loop {
-            let at = self.at();
             let prec = match self.peek() {
                 "." => 8,
                 "*" => 6,
@@ -431,6 +432,7 @@ impl<'a> Parser<'a> {
             if prec < min {
                 break;
             }
+            let at = self.at();
             count += 1;
             if count > 32 {
                 return Err(at.error("E_LIMIT", "expression too long"));
@@ -462,7 +464,7 @@ impl Project {
         let mut tokens = lex(file, src)?.into_iter();
         let now = tokens.next().unwrap();
         let mut p = Parser {
-            file,
+            file: file.into(),
             tokens,
             now,
             end: 0,
