@@ -74,6 +74,7 @@ pub struct Template(plan::Prepared);
 
 impl Template {
     /// Parse a reusable script without reading input.
+    #[inline]
     pub fn compile(source: &str) -> Result<Self> {
         Self::local(plan::Prepared::parse(source, None)?)
     }
@@ -105,6 +106,7 @@ impl Template {
         Self::local(producer.prepare_after(source, output, true)?)
     }
 
+    #[inline]
     fn local(prepared: plan::Prepared) -> Result<Self> {
         ensure!(!prepared.waits(), "use submit for scripts with await");
         Ok(Self(prepared))
