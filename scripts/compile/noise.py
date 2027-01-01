@@ -14,6 +14,7 @@ SAMPLE = Path("examples/apps/decision/main.mica")
 INPUT = "3712a3030e921f47a123ddb84aaba2f89648682dba000dff3d25ae55cebf1163"
 ORDERS = ("AABBA", "ABBAA", "BBAAB", "BAABB")
 COLUMNS = ("first", "second", "later", "five", "sixteen", "total")
+WINDOWS = ((2, 5), (6, 16), (17, 48), (2, 16), (2, 48))
 
 
 def digest(path):
@@ -73,7 +74,10 @@ def prepare(root, mode):
 def measure(exe, root):
     output = subprocess.check_output(
         ["mica", "app", "check", SAMPLE, "--allow", "stdin"], executable=exe, cwd=root)
-    ns = json.loads(output)
+    return checked_times(json.loads(output))
+
+
+def checked_times(ns):
     if not isinstance(ns, list) or len(ns) != 48 or any(type(t) is not int or t <= 0 for t in ns):
         raise ValueError("expected 48 positive compiler times in nanoseconds")
     return ns
@@ -86,10 +90,20 @@ def metrics(ns):
 def summarize(groups):
     # Each group has one observation for every (preceding file, current file) pair.
     same, switched, builds, order_effect = [], [], [], []
+    windows = {bounds: [] for bounds in WINDOWS}
     for group in groups:
-        order = group["order"]
-        cells = {order[j-1:j+1]: metrics(group["ns"][j]) for j in range(1, 5)}
-        aa, ab, ba, bb = (cells[k] for k in ("AA", "AB", "BA", "BB"))
+        order, samples = group["order"], group["ns"]
+        if order not in ORDERS or len(samples) != len(order):
+            raise ValueError("expected five processes covering AA, AB, BA and BB")
+        for ns in samples:
+            checked_times(ns)
+        cells = {order[j-1:j+1]: samples[j] for j in range(1, 5)}
+        ordered = [cells[k] for k in ("AA", "AB", "BA", "BB")]
+        # Sum within a process before pairing. Subtracting two medians can reverse the sign.
+        for (start, end), differences in windows.items():
+            aa, ab, ba, bb = (sum(ns[start - 1:end]) for ns in ordered)
+            differences.append((ab + bb - aa - ba) / 2)
+        aa, ab, ba, bb = map(metrics, ordered)
         same.extend((aa, bb))
         switched.extend((ab, ba))
         cols = list(zip(aa, ab, ba, bb, strict=True))
@@ -99,7 +113,11 @@ def summarize(groups):
     def medians(values):
         return dict(zip(COLUMNS, map(median, zip(*values, strict=True)), strict=True))
 
-    return dict(same_ns=medians(same), switch_ns=medians(switched),
+    paired = {f"{start}-{end}": dict(median_b_minus_a_ns=median(ds),
+                                     faster=sum(d < 0 for d in ds), slower=sum(d > 0 for d in ds),
+                                     tied=ds.count(0))
+              for (start, end), ds in windows.items()}
+    return dict(same_ns=medians(same), switch_ns=medians(switched), paired_windows=paired,
                 median_b_minus_a_ns=medians(builds), median_switch_minus_same_ns=medians(order_effect))
 
 

@@ -543,3 +543,64 @@ were 19.521/0.667 and 14.146/0.666 µs. The first plan still costs about
 前一进程使用同一文件时，首次和后续计划中位数为 A 版 15.937/0.667 微秒，
 B 版 11.313/0.666 微秒。切换文件时分别为 19.521/0.667 和 14.146/0.666 微秒。
 在这份样例上，B 版首次计划耗时仍约为后续的 17 至 21 倍。
+
+### Find when a change pays off · 检查哪几次编译变慢
+
+Both `noise.py` and `layout.py` now include `paired_windows` in reports
+with `groups`. Each key gives the first and last compilation numbers,
+inclusive. Sum that range within each process, compare B with A in the
+same group, then take the median across groups. Counts refer to groups
+where B was faster, slower or tied. The original `later` metric is the
+median time of calls 2–48 within one process. The new `2-48` measures
+their **total**. Ranges overlap, so keep them separate.
+
+含 `groups` 的两种报告都提供 `paired_windows`。每个区间含首尾两次。
+先在单个进程内累计，再在组内比较 B 和 A，最后跨组取中位数。
+同时列出 B 更快、更慢和持平的组数。原 `later` 取进程内第 2 至 48 次
+的单次耗时中位数，新 `2-48` 取这 47 次的累计。区间有重叠，不能相加。
+
+Recheck a saved report from the repository root without rebuilding.
+Pass one file at a time. The separate `--file-use` experiment has a
+different order and no such groups.
+
+在仓库根目录即可复核旧报告，无需重编。每次读取一份。单独的
+`--file-use` 实验顺序不同，不适用此分组。
+
+```sh
+python3 - whole.json <<'PY'
+import json
+import sys
+from scripts.compile.noise import summarize
+
+with open(sys.argv[1], encoding="utf-8") as source:
+    print(json.dumps(summarize(json.load(source)["groups"])["paired_windows"], indent=2))
+PY
+```
+
+In the 32 groups per mode from the [949d7f4](https://github.com/coderneme/mica/tree/949d7f446cc15b6fcda486af76c320555b9a11b5/scripts/compile)
+single-pass comparison above, subtracting the median first-plan difference
+from the median difference for the first 16 plans gave +250.75 ns. Directly pairing plans 2–16 gave
+−84.25 ns. Only 17 of 32 groups improved. A sign change this small
+does not establish a speedup.
+
+回放上文 949d7f4 的单次排序对照，每种模式 32 组。用前 16 次计划累计差的
+中位数减去首次差的中位数，得到 +250.75 纳秒。直接配对第 2 至 16 次则是
+−84.25 纳秒。仅 17 组更快，这个例子说明计算次序会影响判断，无法证实提速。
+
+| B − A, µs · 微秒 | 2–5 | 6–16 | 17–48 | 2–16 | 2–48 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Plan · 计划 | −0.467 | +0.667 | −0.699 | −0.084 | −0.073 |
+| Whole · 完整 | +4.375 | +1.573 | −2.530 | +5.958 | +2.010 |
+| Whole slower groups · 完整变慢组数 | 31 | 20 | 3 | 27 | 22 |
+
+One fresh run per mode on the same compiler source gave +3.334 µs
+for plans 2–16 and −0.280 µs for whole compiles 2–16 (16 groups each).
+Over all 48, the paired differences were −2.614 and −8.959 µs.
+The executable digests differed between builds. Even a separate control
+with byte-identical files gave +1.237 µs for whole compiles 2–48.
+Compare independent builds before attributing a difference to a change.
+
+同一编译器源码另做一轮，每种模式 16 组。第 2 至 16 次的计划累计差
++3.334 微秒，完整编译累计差 −0.280 微秒。全 48 次分别为 −2.614 和
+−8.959 微秒。不同构建的程序摘要有差异。另用两份字节相同的文件做对照，
+第 2 至 48 次完整编译也相差 +1.237 微秒。判断改动效果还要跨独立构建复核。
