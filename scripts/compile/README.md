@@ -133,3 +133,53 @@ alone do not explain timing differences. We did not ship a compiler change.
 表中为微秒。即使前一进程使用同一个文件，首次计划仍约为后续的 27 倍。按同一目标文件和轮次配对，
 换用相同字节的副本，首次计划中位差为 +2.812 微秒。另一个带计数的版本里，首次计划的用户态和系统态
 时间都高于后续。切换副本前后的首次轻微缺页中位数相同。不能把差异全部归给缺页或前序文件。
+
+### Pair by compilation number · 按编译序号配对
+
+In the counter build above, read `ru_minflt` just before starting the plan
+timer and just after stopping it. Match processes by cycle and target file.
+Compare first plans separately. Switching the preceding file from the target
+to its identical copy took longer in **37 of 47** pairs with equal first-plan
+fault counts. The median difference was **+2.041 µs**. One pair had unequal
+counts. This measurement uses a different build from the timing table.
+
+For iterations 2–48, compare the same iteration number in both processes.
+Keep an iteration if one process had one minor fault and the other had
+zero. Subtract the zero-fault time from the one-fault time. Within each
+process pair, group differences by which process had the fault. Average
+the two group medians. Skip pairs missing either group. Report the median
+across retained pairs.
+
+计数版在计划计时前后读取 `ru_minflt`，按轮次和目标文件匹配进程。先单看首次计划。
+前一个进程从同一文件换成同字节副本后，首次轻微缺页数相同的 47 对中有 37 对变慢，
+中位差 +2.041 µs。另 1 对次数不同。计数版与上表的计时版分开报告。
+
+第 2 至 48 次只比较相同序号。每对进程中，仅取一方轻微缺页一次、另一方零次的序号，
+用前者耗时减后者耗时。按发生缺页的一方分组，各取中位差，再平均。只保留两个方向都有
+观测的进程对。下表按保留的进程对取中位数。后两行仅切换前一个程序的两个同字节副本。
+
+| Preceding files · 前序文件 | Pairs · 保留对数 | Median difference · 中位差 (ns) |
+| --- | ---: | ---: |
+| Counter, target vs copy · 计数版原件与副本 | 13/48 | +1000.50 |
+| Whole, two copies · 完整计时版两副本 | 18/48 | +963.75 |
+| Stages, two copies · 分段计时版两副本 | 21/48 | +1020.50 |
+
+These are selected observations. Multiplying by the first plan's fault
+count would assume all faults cost the same. Check the complete compilation
+in independent builds before keeping a change.
+
+At [d5e4db3](https://github.com/coderneme/mica/tree/d5e4db350ca4233e6a62d69f2c2a29cc9d834d77),
+we tried skipping the reverse field lookup after all parameter
+types matched and the field and parameter counts agreed. For baseline A and
+candidate B, use AABBA, ABBAA, BBAAB and BAABB equally often. The first
+process sets the predecessor. Of the next four, compare the mean of B
+against the mean of A. Each process sums 48 complete compilations without
+stage timers. The median difference was −2.592 µs over 128 groups in two
+build directories and +0.897 µs over 128 groups in two fresh directories.
+We kept the original check.
+
+这些数据经过筛选，不能用约 1 µs 乘首次缺页数估算首编代价。改动还要用独立构建复核完整编译。
+在 d5e4db3 上，参数类型全部匹配且字段数等于参数个数时，我们试过省去反向查找。原版 A 和候选 B 等量
+轮换上述四种顺序，首个进程只决定前序，后四个进程按版本各取两次均值再相减（B 减 A）。
+每进程累计 48 次完整编译，关闭分段计时。两个构建目录共 128 组的中位差为 −2.592 µs，
+换两个新目录复测 128 组为 +0.897 µs。保留原检查。
