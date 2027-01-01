@@ -218,6 +218,8 @@ Python 的 `host.submit`、`host.replay`、`host.receipt` 可传入 `if_policy=(
 
 ## 只运行核准过的文件
 
+用 `python3 examples/transactions/host.py --help` 查看命令列表，用 `python3 examples/transactions/host.py upgrade -h` 查看单个命令的选项。两者都无需数据库和应用文件。
+
 把 `a.room == b.room` 改成 `a.room != b.room` 后，模块名、源码字节数和静态检查结果完全相同，但同一间房可能被重复订入。如果审核后目录仍会变动，可以让[示例宿主](../../examples/transactions/host.py)标明具体部署。
 
 ```sh

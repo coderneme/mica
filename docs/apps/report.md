@@ -16,6 +16,21 @@ The application work started at `f57a14c` and was integrated with `34c08ad`. Its
 
 The integrated CLI replayed both policies on one build. Each implementation passed 14 baseline and 23 final cases. Replay checks the source manifest, application files, test names, case IDs, failure codes and binary stability within the run. Different machines can produce different binary digests. Historical timings below describe the development branch.
 
+## 减少示例宿主启动开销 / Defer help formatting in the example host
+
+每次提交、查询或取回回执都会启动一次 Python 命令时，拼装帮助信息也有代价。只准备当前命令仍会触发第一次排版。改用标准参数组，把命令说明留给[顶层帮助](README.zh-CN.md#只运行核准过的文件)，由同一个解析器继续处理参数、重复选项和必填项。单独计时的 8 次调用中，准备参数的 CPU 时间合计从 88.3 ms 降至 12.0 ms。常规 64 例与窄屏彩色 13 次复查的标准输出、标准错误和退出状态均与原版一致。
+
+We compared the [example host](README.md#run-the-files-you-reviewed) at `0e99490` with this change on Python 3.14.4. Both used the same executable and the same 100 application tests, including both help checks. We ran the daily source checks, parallel application tests, offline replay and compatibility check with a warm reference build, in that order. No extra timing inside the host was enabled for these four runs.
+
+| Order | Full wall time (s) | Application tests (s) | CPU (s) | Highest single-process RSS (MiB) |
+|---|---:|---:|---:|---:|
+| Original | 25.223 | 16.693 | 54.783 | 99.03 |
+| Changed | 23.461 | 14.734 | 50.505 | 97.50 |
+| Changed | 22.886 | 14.444 | 49.243 | 97.55 |
+| Original | 23.236 | 15.406 | 51.673 | 99.45 |
+
+The two pairs saved 1.762 s and 0.350 s overall. Stages outside the application tests took 0.197 s and 0.611 s longer. The highest RSS came from daily checks in all runs. Application test RSS fell 0.22 MiB in one pair and rose 0.60 MiB in the other. Two pairs on one interpreter give limited evidence. The Rust executable was unchanged. Cold builds, other Python versions and long-lived callers were outside this comparison.
+
 ## 回执按文本编号查找 / Look up receipts by text ID
 
 在上限为 6 的空账本上，两次都申请 4。编号 `"1"` 获准，`"01"` 被拒绝。两份回执版本均为 1，已用额度均为 4。重复预约也会得到同一版本的成功和重复答复。`4ba34f7` 的 Python 调用者把第二个编号转成数字后，SQLite 会匹配第一个文本编号。[保留原始编号](README.zh-CN.md#只读核对重试条件)才能取回正确决定。

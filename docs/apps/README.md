@@ -218,6 +218,8 @@ Pass `if_policy=(target, target_config)` to Python’s `host.submit`, `host.repl
 
 ## Run the files you reviewed
 
+Use `python3 examples/transactions/host.py --help` to list commands or `python3 examples/transactions/host.py upgrade -h` to see the options for one command. Both work without a store or an application.
+
 Changing `a.room == b.room` to `a.room != b.room` leaves the module names, byte count and static check output unchanged. The edited rule can accept two overlapping bookings. If the source directory can change, use the [example host](../../examples/transactions/host.py) to identify a specific deployment.
 
 ```sh

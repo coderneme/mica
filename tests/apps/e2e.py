@@ -849,6 +849,11 @@ class DeploymentChecks(StoreCase):
         self.call("init", "--config", '{"gap":5}', "--check", check)
 
     def test_initial_review_before_creating_a_store(self):
+        self.assertIn(b"deployment", self.command("--help"))
+        usage = self.command("init", "-h")
+        for flag in (b"--deployment", b"--check", b"--config"):
+            self.assertIn(flag, usage)
+        self.assertFalse(self.store.exists())
         self.sources[0] = ROOT / "examples/transactions/checked/main.mica"
         probe = '{"op":"verify","id":"all"}'
         pin = json.loads(self.command("check", *self.sources))["deployment"]

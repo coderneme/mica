@@ -1,6 +1,7 @@
 """Review, run or transact with a local Mica application. Python 3.10+."""
 import argparse
 from contextlib import closing, contextmanager
+from gettext import gettext as _
 from hashlib import sha256
 import json
 import os
@@ -711,72 +712,94 @@ class Once(argparse.Action):
         setattr(namespace, self.dest, values)
 
 
+class _Command(argparse.ArgumentParser):
+    """Keep help formatting out of ordinary requests using public argument groups."""
+
+    def __init__(self, **kwargs):
+        super().__init__(add_help=False, **kwargs)
+        self.inputs = self.add_argument_group(_("positional arguments"))
+        self.options = self.add_argument_group(_("options"))
+        self.options.add_argument("-h", "--help", action="help", default=argparse.SUPPRESS,
+                                  help=_("show this help message and exit"))
+
+
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    sub = parser.add_subparsers(dest="action", required=True)
-    review = sub.add_parser("check", help="check a snapshot and show its deployment digest")
-    review.add_argument("sources", nargs="+", type=Path)
-    run = sub.add_parser("run", help="send stdin to a reviewed stateless application")
-    run.add_argument("sources", nargs="+", type=Path)
+    parser = _Command(description=__doc__)
+    sub = parser.add_subparsers(dest="action", required=True, prog=parser.prog)
+
+    def add_command(name, description):
+        # Only root options can display the list of command descriptions.
+        # Supplying these on every call can load a formatter for every parser.
+        if len(sys.argv) > 1 and sys.argv[1].startswith("-"):
+            return sub.add_parser(name, help=description)
+        return sub.add_parser(name)
+
+    review = add_command("check", "check a snapshot and show its deployment digest")
+    review.inputs.add_argument("sources", nargs="+", type=Path)
+    run = add_command("run", "send stdin to a reviewed stateless application")
+    run.inputs.add_argument("sources", nargs="+", type=Path)
     run.set_defaults(context=False)
     for action in ("init", "submit", "observe"):
         cmd = sub.add_parser(action)
-        cmd.add_argument("store", type=Path)
+        cmd.inputs.add_argument("store", type=Path)
         if action == "init":
-            cmd.add_argument("--config", action=Once)
-            cmd.add_argument("--check", action=Once, help="JSON request to review the initial configuration on empty state")
+            cmd.options.add_argument("--config", action=Once)
+            cmd.options.add_argument("--check", action=Once,
+                                     help="JSON request to review the initial configuration on empty state")
         else:
             if action == "submit":
-                cmd.add_argument("request_id")
-            cmd.add_argument("--if-revision", type=int, action="append",
-                             help="require this revision for a new evaluation")
-        cmd.add_argument("sources", nargs="+", type=Path)
+                cmd.inputs.add_argument("request_id")
+            cmd.options.add_argument("--if-revision", type=int, action="append",
+                                     help="require this revision for a new evaluation")
+        cmd.inputs.add_argument("sources", nargs="+", type=Path)
     for action in ("upgrade", "rollback"):
-        cmd = sub.add_parser(action, help="preview a transition or apply a reviewed approval")
-        cmd.add_argument("store", type=Path)
-        cmd.add_argument("sources", nargs="+", type=Path)
-        cmd.add_argument("--approve", action=Once, help="exact digest from the read-only preview")
-        cmd.add_argument("--migrate-state", action=Once, nargs=2, metavar=("FROM_SHA256", "TO_SHA256"),
-                         help="require independently reviewed source and target state digests")
+        cmd = add_command(action, "preview a transition or apply a reviewed approval")
+        cmd.inputs.add_argument("store", type=Path)
+        cmd.inputs.add_argument("sources", nargs="+", type=Path)
+        cmd.options.add_argument("--approve", action=Once, help="exact digest from the read-only preview")
+        cmd.options.add_argument("--migrate-state", action=Once, nargs=2,
+                                 metavar=("FROM_SHA256", "TO_SHA256"),
+                                 help="require independently reviewed source and target state digests")
         if action == "upgrade":
-            cmd.add_argument("--suite", type=Path, action=Once, metavar="FILE",
-                             help="require an independent Mica test suite for this upgrade")
-            cmd.add_argument("--convert-with", type=Path, nargs="+", action=Once, metavar="FILE",
-                             help="Mica entry and modules converting the pinned source state to the pinned target")
-            cmd.add_argument("--config", action=Once, help="replace the entire configuration")
-            cmd.add_argument("--set-config", nargs=2, action=Once, metavar=("FIELD", "JSON"),
-                             help="set one field, such as gap or policy.gap, and keep other settings")
-            cmd.add_argument("--check", action=Once, required=True, help="JSON request to validate existing state")
-    history = sub.add_parser("receipt", help="read a past response from the selected store only")
-    history.add_argument("store", type=Path)
-    history.add_argument("request_id")
-    history.add_argument("--match-retry", action="store_true",
-                         help="match both original conditions, including any omitted revision or policy")
-    history.add_argument("--if-revision", type=int, action="append",
-                         help="require this condition on the original request")
-    history.add_argument("--unguarded", dest="if_revision", action="append_const", const=None,
-                         help="require an original request without a revision condition")
-    changes = sub.add_parser("change-receipt", help="read a committed upgrade or rollback by approval")
-    changes.add_argument("store", type=Path)
-    changes.add_argument("approval")
-    identify = sub.add_parser("store-id", help="print the ID of a trusted local store")
-    identify.add_argument("store", type=Path)
+            cmd.options.add_argument("--suite", type=Path, action=Once, metavar="FILE",
+                                     help="require an independent Mica test suite for this upgrade")
+            cmd.options.add_argument("--convert-with", type=Path, nargs="+", action=Once, metavar="FILE",
+                                     help="Mica entry and modules converting the pinned source state to the pinned target")
+            cmd.options.add_argument("--config", action=Once, help="replace the entire configuration")
+            cmd.options.add_argument("--set-config", nargs=2, action=Once, metavar=("FIELD", "JSON"),
+                                     help="set one field, such as gap or policy.gap, and keep other settings")
+            cmd.options.add_argument("--check", action=Once, required=True,
+                                     help="JSON request to validate existing state")
+    history = add_command("receipt", "read a past response from the selected store only")
+    history.inputs.add_argument("store", type=Path)
+    history.inputs.add_argument("request_id")
+    history.options.add_argument("--match-retry", action="store_true",
+                                 help="match both original conditions, including any omitted revision or policy")
+    history.options.add_argument("--if-revision", type=int, action="append",
+                                 help="require this condition on the original request")
+    history.options.add_argument("--unguarded", dest="if_revision", action="append_const", const=None,
+                                 help="require an original request without a revision condition")
+    changes = add_command("change-receipt", "read a committed upgrade or rollback by approval")
+    changes.inputs.add_argument("store", type=Path)
+    changes.inputs.add_argument("approval")
+    identify = add_command("store-id", "print the ID of a trusted local store")
+    identify.inputs.add_argument("store", type=Path)
     for command in ("submit", "observe", "receipt", "upgrade", "rollback", "change-receipt"):
-        sub.choices[command].add_argument("--expect-store", action=Once, metavar="ID",
-                                          help="only use the store previously selected with store-id")
+        sub.choices[command].options.add_argument("--expect-store", action=Once, metavar="ID",
+                                                  help="only use the store previously selected with store-id")
     for command in ("submit", "observe", "receipt"):
-        sub.choices[command].add_argument("--if-policy", nargs=2, action=Once,
-                                          metavar=("DEPLOYMENT", "CONFIG"),
-                                          help="require the reviewed deployment and configuration digests")
+        sub.choices[command].options.add_argument("--if-policy", nargs=2, action=Once,
+                                                  metavar=("DEPLOYMENT", "CONFIG"),
+                                                  help="require the reviewed deployment and configuration digests")
     for command in ("run", "submit", "observe", "receipt"):
-        sub.choices[command].add_argument("--quote-wide-ints", action="store_true",
-                                          help="deliver integers outside the safe range as decimal strings")
+        sub.choices[command].options.add_argument("--quote-wide-ints", action="store_true",
+                                                  help="deliver integers outside the safe range as decimal strings")
     for command in ("run", "init"):
-        sub.choices[command].add_argument("--deployment", action=Once, required=command == "run",
-                                          help="require the exact deployment digest reviewed with check")
+        sub.choices[command].options.add_argument("--deployment", action=Once, required=command == "run",
+                                                  help="require the exact deployment digest reviewed with check")
     for command in ("check", "init", "submit", "observe", "upgrade", "rollback"):
-        sub.choices[command].add_argument("--context", action="store_true",
-                                          help="supply the contract digest and separate review from replies")
+        sub.choices[command].options.add_argument("--context", action="store_true",
+                                                  help="supply the contract digest and separate review from replies")
     args = parser.parse_args()
 
     def selected_store(*, readonly=False):
