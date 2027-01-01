@@ -3,7 +3,32 @@ use super::*;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-type Scope<'a> = BTreeMap<&'a str, &'a str>;
+#[derive(Clone)]
+struct Scope<'a> {
+    params: &'a [Field],
+    locals: BTreeMap<&'a str, &'a str>,
+}
+
+impl<'a> Scope<'a> {
+    fn new(fields: &'a [Field]) -> Self {
+        // Parameter names are unique. Reuse a bounded prefix of the declaration
+        // directly, keeping longer signatures and local bindings indexed.
+        let (params, rest) = fields.split_at(fields.len().min(4));
+        let mut locals = BTreeMap::new();
+        for f in rest {
+            locals.insert(f.name.as_str(), f.ty.as_str());
+        }
+        Self { params, locals }
+    }
+
+    fn get(&self, name: &str) -> Option<&'a str> {
+        self.params
+            .iter()
+            .find(|f| f.name == name)
+            .map(|f| f.ty.as_str())
+            .or_else(|| self.locals.get(name).copied())
+    }
+}
 
 fn literal_type(v: &Value) -> &'static str {
     if v.is_string() {
@@ -54,10 +79,7 @@ impl Project {
             }
         }
         for def in self.defs.values().filter(|d| !d.record()) {
-            let mut scope = Scope::new();
-            for field in &def.fields {
-                scope.insert(&field.name, &field.ty);
-            }
+            let scope = Scope::new(&def.fields);
             if !self.block(Cow::Owned(scope), &def.body, &def.result)? {
                 return Err(def
                     .pos
@@ -105,7 +127,7 @@ impl Project {
             match action {
                 Action::Bind(name, ann, x) => {
                     let ty = if let Some(ty) = ann {
-                        if env.contains_key(name.as_str()) {
+                        if env.get(name).is_some() {
                             return Err(p.error("E_NAME", format!("already bound {name}")));
                         }
                         self.ty(p, ty)?;
@@ -115,7 +137,7 @@ impl Project {
                     };
                     self.want(&env, x, ty)?;
                     if let Some(t) = ann {
-                        env.to_mut().insert(name, t);
+                        env.to_mut().locals.insert(name, t);
                     }
                 }
                 Action::If(cond, a, b) => {
@@ -128,10 +150,11 @@ impl Project {
                     let ty = self.infer(&env, x, None)?;
                     let elem =
                         item(&ty).ok_or_else(|| x.0.error("E_TYPE", "for requires a list"))?;
-                    let mut inner = (*env).clone();
-                    if inner.insert(name, elem).is_some() {
+                    if env.get(name).is_some() {
                         return Err(p.error("E_NAME", "loop variable shadows an existing name"));
                     }
+                    let mut inner = (*env).clone();
+                    inner.locals.insert(name, elem);
                     self.block(Cow::Owned(inner), block, result)?;
                 }
                 Action::Return(x) => {
@@ -342,7 +365,6 @@ impl Project {
 }
 fn lookup<'a>(env: &'a Scope, p: &Pos, n: &str) -> Result<&'a str> {
     env.get(n)
-        .copied()
         .ok_or_else(|| p.error("E_NAME", format!("unknown local {n}")))
 }
 fn expect(p: &Pos, actual: &str, expected: &str) -> Result<()> {
