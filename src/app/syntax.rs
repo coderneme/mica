@@ -6,8 +6,9 @@ use std::rc::Rc;
 pub(super) struct Pos {
     #[serde(serialize_with = "str::serialize")]
     pub file: Rc<str>,
-    pub line: usize,
-    pub column: usize,
+    // Line and column fit in u32 even at the 131072-byte source limit.
+    pub line: u32,
+    pub column: u32,
     #[serde(skip)]
     offset: usize,
 }
@@ -107,11 +108,11 @@ pub(super) enum Kind {
     Not(Box<Expr>),
 }
 
-// Lexing only needs spans. Own names and file paths when they outlive parsing.
+// Keep raw spans for diagnostics. Decoded strings are stored separately so other tokens stay small.
 struct Token<'a> {
     word: &'a str,
-    line: usize,
-    column: usize,
+    line: u32,
+    column: u32,
     offset: usize,
 }
 
@@ -126,7 +127,8 @@ impl<'a> Token<'a> {
     }
 }
 
-fn lex<'a>(file: &str, src: &'a str) -> Result<Vec<Token<'a>>> {
+fn lex<'a>(file: &str, src: &'a str) -> Result<(Vec<Token<'a>>, Vec<String>)> {
+    let mut strings = Vec::new();
     let mut tokens = Vec::new();
     let mut pos = Pos::start(file);
     while pos.offset < src.len() {
@@ -153,17 +155,12 @@ fn lex<'a>(file: &str, src: &'a str) -> Result<Vec<Token<'a>>> {
         } else if c.is_ascii_digit() {
             tail.bytes().take_while(u8::is_ascii_digit).count()
         } else if c == b'"' {
-            let mut i = 1;
-            while i < tail.len() && tail.as_bytes()[i] != b'"' {
-                if tail.as_bytes()[i] == b'\\' {
-                    i += 1;
-                }
-                i += 1;
-            }
-            if i >= tail.len() || serde_json::from_str::<String>(&tail[..=i]).is_err() {
+            let mut input = serde_json::Deserializer::from_str(tail).into_iter::<String>();
+            let Some(Ok(text)) = input.next() else {
                 return Err(pos.error("E_PARSE", "expected a closed JSON string"));
-            }
-            i + 1
+            };
+            strings.push(text);
+            input.byte_offset()
         } else if ["->", "==", "!=", "<=", ">=", "&&", "||"]
             .iter()
             .any(|s| tail.starts_with(s))
@@ -177,16 +174,19 @@ fn lex<'a>(file: &str, src: &'a str) -> Result<Vec<Token<'a>>> {
         let word = &tail[..n];
         tokens.push(Token::new(&pos, word));
         pos.offset += n;
-        pos.column += word.chars().count();
+        // Outside strings the grammar admits only ASCII tokens.
+        pos.column += if c == b'"' { word.chars().count() } else { n } as u32;
     }
     tokens.push(Token::new(&pos, ""));
-    Ok(tokens)
+    Ok((tokens, strings))
 }
 
 struct Parser<'a> {
     file: Rc<str>,
     tokens: std::vec::IntoIter<Token<'a>>,
     now: Token<'a>,
+    // Only literal() consumes quoted tokens, in source order.
+    strings: std::vec::IntoIter<String>,
     // Byte just past the last consumed token, before any following comments.
     end: usize,
     deps: Set<String>,
@@ -275,6 +275,9 @@ impl<'a> Parser<'a> {
             return Err(pos.error("E_PARSE", "expected literal"));
         }
         let word = self.take();
+        if !minus && word.starts_with('"') {
+            return Ok(Value::String(self.strings.next().expect("lexed string")));
+        }
         let signed = minus.then(|| format!("-{word}"));
         serde_json::from_str::<Value>(signed.as_deref().unwrap_or(word))
             .ok()
@@ -461,11 +464,13 @@ impl<'a> Parser<'a> {
 
 impl Project {
     pub fn parse(&mut self, file: &str, src: &str) -> Result<Map<String, Pos>> {
-        let mut tokens = lex(file, src)?.into_iter();
+        let (tokens, strings) = lex(file, src)?;
+        let mut tokens = tokens.into_iter();
         let now = tokens.next().unwrap();
         let mut p = Parser {
             file: file.into(),
             tokens,
+            strings: strings.into_iter(),
             now,
             end: 0,
             deps: Set::new(),
