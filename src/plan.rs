@@ -1900,8 +1900,12 @@ pub fn valid_key(name: &str) -> bool {
 }
 
 fn text_literal(literal: &str, line: usize) -> Result<String> {
-    let value: String = serde_json::from_str(literal)
-        .with_context(|| format!("line {line}: expected a JSON string"))?;
+    let plain = literal.strip_prefix('"').and_then(|s| s.strip_suffix('"'));
+    let value = match plain {
+        Some(s) if s.bytes().all(|b| b >= 0x20 && b != b'"' && b != b'\\') => s.to_owned(),
+        _ => serde_json::from_str(literal)
+            .with_context(|| format!("line {line}: expected a JSON string"))?,
+    };
     ensure!(
         value.len() <= TEXT_LIMIT,
         "line {line}: text exceeds {TEXT_LIMIT} bytes"
