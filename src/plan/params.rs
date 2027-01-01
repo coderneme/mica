@@ -937,11 +937,15 @@ impl Prepared {
             if ascending
                 || cols.reply != ReplyMode::Text
                 || cols.rank_source.is_some()
-                || cols.bounds().has_shares()
-                || cols.bounds().has_maxima()
-                || cols.bounds().require_groups.is_some()
-                || cols.bounds().group_keys_sha256.is_some()
-                || !cols.bounds().require_top.is_empty()
+                // Top ranges already require wide output. Selected ranges require
+                // a positions reply, checked above. Only group shares remain.
+                || cols.comparison.as_deref().is_some_and(|b| {
+                    b.has_group_shares()
+                        || b.has_maxima()
+                        || b.require_groups.is_some()
+                        || b.group_keys_sha256.is_some()
+                        || !b.require_top.is_empty()
+                })
                 || cols.per_group.iter().any(|rule| rule.bound.is_upper())
             {
                 *output_integers = JsonIntegers::QuoteWide;

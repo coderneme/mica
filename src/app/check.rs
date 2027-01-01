@@ -270,12 +270,14 @@ impl Project {
                 if prepared.get().is_none() {
                     let template = mica_runtime::Template::compile(query)
                         .map_err(|e| src.0.error("E_SCAN", e.to_string()))?;
-                    let fields: Vec<_> = spec
-                        .fields
-                        .iter()
-                        .map(|f| (f.name.as_str(), f.ty.as_str()))
-                        .collect();
-                    mica_runtime::cli::check_matched(&template, &fields)
+                    let fields: &[_] = match spec.fields.as_slice() {
+                        [f] => &[(f.name.as_str(), f.ty.as_str())],
+                        fields => &fields
+                            .iter()
+                            .map(|f| (f.name.as_str(), f.ty.as_str()))
+                            .collect::<Vec<_>>(),
+                    };
+                    mica_runtime::cli::check_matched(&template, fields)
                         .map_err(|e| params.0.error("E_SCAN", e.to_string()))?;
                     prepared.get_or_init(|| Box::new(template));
                 }
