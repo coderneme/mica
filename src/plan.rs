@@ -378,6 +378,7 @@ impl IntegerBounds<InputBound> {
 }
 
 impl RangeTarget {
+    #[inline(always)]
     fn parse(
         self,
         field: &str,
