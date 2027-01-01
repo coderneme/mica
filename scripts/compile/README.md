@@ -239,3 +239,54 @@ check on sensitivity to layout.
 末两列为组内配对差的中位数，不能直接由前两列相减得到。增加顺序汇总前的试跑中，
 首次计划 B 减 A 为 +0.417 µs，复跑时方向反转。这个对照可以发现相同程序之间的波动。
 它无法证明编译提速或给出每次缺页的耗时。还需用不同源码目录的独立构建复核布局影响。
+
+### Separate file identity and first use · 区分文件身份和首次使用
+
+On a scratch volume supporting hard links, run either command above with
+`--file-use`. It replaces the 16 groups with eight blocks. Each block uses
+one build as the immediate predecessor of **every** measurement. All 82
+processes run the same 48 independent compilations. Times stay in ns.
+The JSON keeps both the predecessor (`before_ns`) and the observation (`ns`).
+
+在支持硬链接的临时卷上，给上面的命令加 `--file-use`。每轮共 82 个进程，
+先单列两份构建各自的首次使用，再测八组。每组固定一份构建，在每次观测前
+都运行这份构建。每进程从头编译 48 次。原始数据保留前序进程和当前进程的读数，单位为纳秒。
+
+| Case | Executable · 程序文件 |
+| --- | --- |
+| S | Same file and name · 沿用前序文件和文件名 |
+| L | Hard link to S · 同一文件的另一个名字 |
+| N | Other independent build, already used · 已用过的另一份独立构建 |
+| F | First use of a new byte-identical copy · 新副本首次使用 |
+| R | Second use of that copy · 同一副本第二次使用 |
+
+For each predecessor, S, L, N and F each occupy every position once.
+R is always last, with the same predecessor between F and R. Check R
+against N for possible order or file effects. Compute each difference
+within a block before taking the median. Keep the **entire** first-use
+process separate, including its later compilations.
+
+每份前序程序下，S、L、N、F 各占前四个位置一次。R 固定在最后，F 和 R 之间
+也会运行前序程序。用 R 与 N 的差检查顺序或文件差异。先在组内相减，再取中位数。
+文件首用会影响同进程的后续读数，分析时单列整个首用进程。
+
+Two runs per mode on one host at [c881cd9](https://github.com/coderneme/mica/tree/c881cd9a8e5ea90cfac4b3d093f545e1fd16881e)
+with Rust 1.92.0 gave these paired medians in µs over 16 blocks per mode.
+“Later” uses each process's median for compilations 2–48.
+
+同机使用 c881cd9 和 Rust 1.92.0，每种模式独立跑两轮，表内是各 16 组的配对差
+中位数，单位为微秒。后续取每个进程第 2 至 48 次编译的中位数。
+
+| Mode · 计时段 | First L−S | First N−S | First F−R | First R−N | Later F−R |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Plan · 计划 | +0.021 | +4.729 | +203.834 | −0.291 | +0.833 |
+| Whole · 完整编译 | +0.667 | +11.666 | +335.980 | +1.313 | +6.458 |
+
+The first plan took 16.708 µs after the same file and 21.375 µs after
+the other build. Later plans took about 0.667 µs in both cases. Match
+the preceding file and its usage history before attributing a change
+to compiler code. These controls do not identify a specific OS mechanism.
+
+沿用文件和切换到另一份已用过的构建时，首次计划分别为 16.708 和 21.375 微秒，
+后续都约为 0.667 微秒。比较编译器改动时要匹配前序文件和文件使用历史。
+这些对照无法识别具体的系统机制。

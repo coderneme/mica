@@ -103,7 +103,48 @@ def summarize(groups):
                 median_b_minus_a_ns=medians(builds), median_switch_minus_same_ns=medians(order_effect))
 
 
-def collect(root, mode):
+def file_use(root, tools, expected):
+    # In each block every observation has the same preceding executable.
+    # Change just the path, switch to a used file, or try a fresh copy twice.
+    aliases = {}
+    for name, exe in tools.items():
+        alias = exe.with_name("twin")
+        alias.hardlink_to(exe)
+        aliases[name] = alias
+
+    # S = same, L = hard link, N = other build, F/R = first/repeat of one new file.
+    blocks = []
+    for i, order in enumerate(("SLNF", "LFSN", "FNLS", "NSFL")):
+        anchors = ("AB", "BA") if i % 2 == 0 else ("BA", "AB")
+        for a, b in anchors:
+            anchor = tools[a]
+            fresh = root.parent / f"new{len(blocks)}"
+            shutil.copy2(anchor, fresh)
+            if digest(fresh) != expected or any(fresh.samefile(f) for f in tools.values()):
+                raise ValueError("expected a distinct byte-identical copy")
+            files = dict(S=anchor, L=aliases[a], N=tools[b], F=fresh, R=fresh)
+            runs = []
+            for key in order + "R":
+                runs.append(dict(case=key, before_ns=measure(anchor, root),
+                                 ns=measure(files[key], root)))
+            if digest(fresh) != expected:
+                raise ValueError("copy changed during measurement")
+            blocks.append(dict(anchor=a, runs=runs))
+
+    def contrasts(left, right):
+        rows = []
+        for block in blocks:
+            samples = {r["case"]: metrics(r["ns"]) for r in block["runs"]}
+            rows.append([x - y for x, y in zip(samples[left], samples[right], strict=True)])
+        return dict(zip(COLUMNS, map(median, zip(*rows, strict=True)), strict=True))
+
+    return dict(blocks=blocks, alias_minus_same_ns=contrasts("L", "S"),
+                switch_minus_same_ns=contrasts("N", "S"),
+                fresh_minus_repeat_ns=contrasts("F", "R"),
+                repeat_minus_switch_ns=contrasts("R", "N"))
+
+
+def collect(root, mode, *, compare_files=False):
     prepare(root, mode)
     tools = {}
     for name in "AB":
@@ -116,24 +157,30 @@ def collect(root, mode):
         raise ValueError(f"expected independent byte-identical builds, got {hashes}")
 
     first_use = {k: measure(f, root) for k, f in tools.items()}
-    groups = []
-    for i in range(4):
-        for order in ORDERS[i:] + ORDERS[:i]:
-            samples = [measure(tools[k], root) for k in order]
-            groups.append(dict(order=order, ns=samples))
+    if compare_files:
+        results = file_use(root, tools, hashes["A"])
+    else:
+        groups = []
+        for i in range(4):
+            for order in ORDERS[i:] + ORDERS[:i]:
+                samples = [measure(tools[k], root) for k in order]
+                groups.append(dict(order=order, ns=samples))
+        results = dict(groups=groups, **summarize(groups))
     if hashes != {k: digest(f) for k, f in tools.items()}:
         raise ValueError("compiler changed during measurement")
     return dict(mode=mode, source_sha256=INPUT, builds=hashes, first_use_ns=first_use,
-                groups=groups, **summarize(groups))
+                **results)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=["whole", "plan"])
     parser.add_argument("--scratch", type=Path, required=True, help="existing directory for both clean builds")
+    parser.add_argument("--file-use", action="store_true",
+                        help="compare file identity and first use with a fixed predecessor per block")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(dir=args.scratch.resolve(strict=True)) as tmp:
-        report = collect(Path(tmp) / "source", args.mode)
+        report = collect(Path(tmp) / "source", args.mode, compare_files=args.file_use)
     print(json.dumps(report))
 
 
