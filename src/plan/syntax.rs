@@ -122,9 +122,9 @@ impl<'a> Calls<'a> {
             return Ok(None);
         }
         let line = self.line;
-        let first = text.split('\n').next().unwrap_or_default();
-        let open = first
-            .find('(')
+        let open = text
+            .find(['(', '\n'])
+            .filter(|&i| text.as_bytes()[i] == b'(')
             .with_context(|| format!("line {line}: expected a tool call"))?;
         let head = text[..open].trim_end();
         let mut args = SmallVec::new();

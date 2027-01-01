@@ -628,6 +628,18 @@ impl std::ops::Deref for RowFilter {
 }
 
 impl RowFilter {
+    fn is_empty(&self) -> bool {
+        self.0.as_deref().is_none_or(RowRequirement::is_empty)
+    }
+
+    fn kind(&self, name: &str) -> Option<Kind> {
+        self.0.as_deref()?.kind(name)
+    }
+
+    fn targets(&self, name: &str) -> bool {
+        self.0.as_ref().is_some_and(|row| row.targets(name))
+    }
+
     fn edit(&mut self) -> &mut RowRequirement {
         Arc::make_mut(self.0.get_or_insert_default())
     }
