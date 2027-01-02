@@ -1496,7 +1496,7 @@ They list relative paths and SHA-256 digests of copied files before inserting
 timers. Equal inputs still require identical binaries. Different inputs can
 produce identical binaries. Use `builds` to check the artifacts. With
 `--remap-source` the comparison reports `code_sha256` separately for A and B.
-Source comparison excludes `--file-use` and `--target-control`.
+Source comparison excludes `--file-use`.
 
 `median_b_minus_a_ns` 是各组内 B 减 A 的中位差，负值表示 B 用时较少。
 每组同时覆盖同文件和换文件两种前序。进程内从头编译 48 次，后续单次
@@ -1528,3 +1528,49 @@ The last 32 accounted for most of the loss. We kept the original compiler.
 配平四个文件的 16 种前序组合。32 组中有 24 组的完整 48 次累计变慢，
 其中第 17 至 48 次的配对中位差为 +4.157 微秒。两个目录分别慢了
 6.802 和 1.795 微秒。保留原编译器。各列独立取中位数，不能相加。
+
+### Repeat both revisions at a second target path · 两个构建目录交叉复核
+
+On arm64 macOS, add `--target-control` to `--baseline` when a small win
+could depend on the build directory. Use the same local trees as above.
+Set `base=.` for a same-source control.
+
+```sh
+python3 scripts/compile/noise.py whole --scratch "$scratch" --fixed-path --baseline "$base" --target-control > crossed.json
+```
+
+Four clean builds share one temporary source path. A and B use the first
+target path. D and C use the second in reverse build order. A/C are the
+baseline, B/D the tree under test. Each revision must have identical inputs
+and matching Mach-O sections across paths. `differing_bytes_outside_sections`
+reports A vs C and B vs D under keys A and B. Check `builds` for full hashes.
+
+Four file first uses are separate. Each of four groups starts with one
+predecessor and covers all 16 ordered file pairs, including repeats
+(72 processes in all). For each file, average the four observations within
+a group. `crossed_ns` reports the median of each group contrast, including
+`average` = ((B−A) + (D−C)) / 2 and `difference` = (D−C) − (B−A).
+For `stages`, look under `by_stage` for each phase. A sign change calls for
+replication. This check cannot identify the cause of a timing shift.
+
+在上面的同路径配对命令中同时启用两个选项。每个版本在两处独立构建，
+第二处颠倒构建顺序。先核对同版本的源码、段布局和内容。文件首次使用单列，
+每组内每个文件各跟在四种前序之后一次。先在组内计算差、两处平均差和两处之差，
+再分别取中位数。各列不能相加，也不能用表中两个中位数重算平均差。
+
+One discarded change added an ASCII fast path for leading whitespace in
+`src/plan/syntax.rs` relative to [fa7a4a9](https://github.com/coderneme/mica/tree/fa7a4a94d1536f7f309f2719bd05d5dfbcfdc495).
+One run per mode, Rust 1.92.0, arm64 macOS. Times in µs, negative means faster.
+
+| Probe · 计时 | Pair · 配对 | First · 首次 | Second · 第二次 | Later · 后续 | First 5 · 前五次 | First 16 · 前十六次 | All 48 · 累计 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Plan · 计划 | B-A | +1.198 | -0.093 | -0.026 | +0.959 | +1.105 | +0.710 |
+| Plan · 计划 | D-C | +1.719 | +0.182 | -0.010 | +3.053 | +1.703 | +0.546 |
+| Plan · 计划 | average | +1.823 | +0.058 | -0.021 | +2.102 | +1.495 | +0.562 |
+| Whole · 完整 | B-A | +2.521 | +1.740 | -0.011 | +1.516 | +8.786 | +5.240 |
+| Whole · 完整 | D-C | +0.203 | -0.234 | 0.000 | -2.110 | -3.266 | -5.082 |
+| Whole · 完整 | average | +1.539 | +0.649 | +0.005 | +0.685 | +2.942 | +0.745 |
+
+前导空白的候选改动使后续单次查询计划略快，但两个目录的首次计划都变慢。
+48 次完整编译在两处得出了相反结论。另取两批各 32 组，跨两处的完整
+累计配对中位差分别为 +3.647 和 +2.195 微秒。保留原编译器。

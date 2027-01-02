@@ -298,27 +298,57 @@ def file_use(root, tools, expected):
                 repeat_minus_switch_ns=contrasts("R", "N"))
 
 
+def crossed_summary(groups, part=None):
+    # A/B share one target path, C/D the other. Hold the predecessor mix
+    # fixed for each file. Compute contrasts before taking any medians.
+    rows = {"B-A": [], "D-C": [], "average": [], "difference": []}
+    for group in groups:
+        order, samples = group["order"], group["ns"]
+        cells = {}
+        for prev, cur, sample in zip(order[:-1], order[1:], samples[1:], strict=True):
+            ns = checked_times(sample if part is None else sample[part])
+            cells[prev, cur] = (*metrics(ns), sum(ns[5:16]), sum(ns[16:]))
+        if len(order) != 17 or set(cells) != {(p, t) for p in "ABCD" for t in "ABCD"}:
+            raise ValueError("expected all sixteen predecessor pairs")
+
+        for a, b in ("AB", "CD"):
+            deltas = [[y - x for x, y in zip(cells[p, a], cells[p, b], strict=True)] for p in "ABCD"]
+            rows[f"{b}-{a}"].append(list(map(mean, zip(*deltas, strict=True))))
+        pairs = list(zip(rows["B-A"][-1], rows["D-C"][-1], strict=True))
+        rows["average"].append([(x + y) / 2 for x, y in pairs])
+        rows["difference"].append([y - x for x, y in pairs])
+    keys = (*COLUMNS, "6-16", "17-48")
+    return {k: dict(zip(keys, map(median, zip(*v, strict=True)), strict=True)) for k, v in rows.items()}
+
+
 def collect(root, mode, *, compare_files=False, remap_source=False, target_control=False, baseline=None):
     stages = mode == "stages"
     if stages and compare_files:
         raise ValueError("stages requires balanced groups, omit --file-use")
     if target_control and (compare_files or platform.system() != "Darwin" or platform.machine() != "arm64"):
         raise ValueError("target control requires arm64 macOS and balanced groups")
-    if baseline is not None and (compare_files or target_control):
-        raise ValueError("source comparison requires balanced groups without file controls")
+    if baseline is not None and compare_files:
+        raise ValueError("source comparison requires balanced groups")
+    crossed = baseline is not None and target_control
     sources = {}
     if baseline is None:
         prepare(root, mode)
     env = build_env(root, remap_source)
     tools = {}
-    for name in "AB":
-        target = root.parent / ("alternate-build-target" if target_control and name == "B" else name)
-        if baseline is not None:
+    # Reverse the build order for the second target path.
+    build_order = "ABDC" if crossed else "AB"
+    for name in build_order:
+        if baseline is None:
+            target = root.parent / ("alternate-build-target" if target_control and name == "B" else name)
+        else:
             # Start each compiler from scratch at the same source and target paths.
             root.mkdir()
-            sources[name] = {}
-            prepare(root, mode, baseline if name == "A" else ROOT, inputs=sources[name])
-            target = root / "target"
+            revision = "A" if name in "AC" else "B"
+            inputs = {}
+            prepare(root, mode, baseline if revision == "A" else ROOT, inputs=inputs)
+            if sources.setdefault(revision, inputs) != inputs:
+                raise ValueError("compiler inputs changed between target paths")
+            target = root / ("alternate-build-target" if name in "CD" else "target")
         subprocess.run(["cargo", "build", "--offline", "--locked", "--release",
                         "--bin", "mica", "--jobs", "4", "--target-dir", target], cwd=root, env=env, check=True)
         tools[name] = target / "release/mica"
@@ -326,19 +356,34 @@ def collect(root, mode, *, compare_files=False, remap_source=False, target_contr
             # Keep the launch paths the same length and copy both files alike.
             tools[name] = root.parent / f"run-{name}"
             shutil.copy2(target / "release/mica", tools[name])
-        if baseline is not None and name == "A":
+        if baseline is not None and name != build_order[-1]:
             shutil.rmtree(root)
     hashes = {k: digest(f) for k, f in tools.items()}
-    if os.path.samefile(*tools.values()):
-        raise ValueError("expected two independent compiler files")
+    if len({(s.st_dev, s.st_ino) for s in map(os.stat, tools.values())}) != len(tools):
+        raise ValueError("expected independent compiler files")
     same_source = not sources or sources["A"] == sources["B"]
-    if same_source and not target_control and hashes["A"] != hashes["B"]:
-        raise ValueError(f"expected independent byte-identical builds, got {hashes}")
-    if target_control:
+    if same_source and (not target_control or crossed):
+        if hashes["A"] != hashes["B"] or (crossed and hashes["C"] != hashes["D"]):
+            raise ValueError(f"expected independent byte-identical builds, got {hashes}")
+    if crossed:
+        different = {a: target_difference(tools[a], tools[b]) for a, b in ("AC", "BD")}
+    elif target_control:
         different = target_difference(tools["A"], tools["B"])
 
     first_use = {k: measure(f, root, stages=stages) for k, f in tools.items()}
-    if compare_files:
+    if crossed:
+        groups = []
+        # Same rotation as layout.py. Each file occupies each position once.
+        for i in range(4):
+            order = "".join("ABCD"[(int(j) + i) % 4] for j in "00102031121322330")
+            groups.append(dict(order=order, ns=[measure(tools[k], root, stages=stages) for k in order]))
+        if stages:
+            results = dict(by_stage={part: dict(crossed_ns=crossed_summary(groups, part))
+                                     for part in first_use["A"]})
+        else:
+            results = dict(crossed_ns=crossed_summary(groups))
+        results["groups"] = groups
+    elif compare_files:
         results = file_use(root, tools, hashes["A"])
     else:
         groups = []
@@ -368,14 +413,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=(*MODES, "stages"))
     add_workspace_args(parser)
-    control = parser.add_mutually_exclusive_group()
-    control.add_argument("--file-use", action="store_true",
-                         help="compare file identity and first use with a fixed predecessor per block")
-    control.add_argument("--target-control", action="store_true",
-                         help="vary the Cargo target path and require matching sections on arm64 macOS")
-    control.add_argument("--baseline", type=Path, metavar="DIR",
-                         help="build a trusted local Mica tree as A and this tree as B at the same paths")
+    parser.add_argument("--file-use", action="store_true",
+                        help="compare file identity and first use with a fixed predecessor per block")
+    parser.add_argument("--target-control", action="store_true",
+                        help="vary the Cargo target path on arm64 macOS, for both revisions with --baseline")
+    parser.add_argument("--baseline", type=Path, metavar="DIR",
+                        help="build a trusted local Mica tree as A and this tree as B at the same paths")
     args = parser.parse_args()
+    if args.file_use and (args.target_control or args.baseline is not None):
+        parser.error("--file-use cannot be combined with --target-control or --baseline")
     with workspace(args.scratch, args.fixed_path) as tmp:
         report = collect(tmp / "source", args.mode, compare_files=args.file_use,
                          remap_source=args.remap_source, target_control=args.target_control,
