@@ -149,6 +149,7 @@ def summarize(groups):
     # Each group has one observation for every (preceding file, current file) pair.
     same, switched, builds, order_effect = [], [], [], []
     same_delta, switch_delta = [], []
+    first_excess = {"A": [], "B": []}
     windows = {bounds: [] for bounds in WINDOWS}
     for group in groups:
         order, samples = group["order"], group["ns"]
@@ -163,6 +164,12 @@ def summarize(groups):
             aa, ab, ba, bb = (sum(ns[start - 1:end]) for ns in ordered)
             differences.append((ab + bb - aa - ba) / 2)
         aa, ab, ba, bb = map(metrics, ordered)
+        # Subtract each process's own later median. Keep the target file
+        # fixed when comparing the two predecessors, even for different builds.
+        for target, repeat, change in (("A", aa, ba), ("B", bb, ab)):
+            repeat_gap = repeat[0] - repeat[2]
+            switch_gap = change[0] - change[2]
+            first_excess[target].append((repeat_gap, switch_gap, switch_gap - repeat_gap))
         same.extend((aa, bb))
         switched.extend((ab, ba))
         cols = list(zip(aa, ab, ba, bb, strict=True))
@@ -173,8 +180,8 @@ def summarize(groups):
         builds.append([(ab + bb - aa - ba) / 2 for aa, ab, ba, bb in cols])
         order_effect.append([(ab + ba - aa - bb) / 2 for aa, ab, ba, bb in cols])
 
-    def medians(values):
-        return dict(zip(COLUMNS, map(median, zip(*values, strict=True)), strict=True))
+    def medians(values, columns=COLUMNS):
+        return dict(zip(columns, map(median, zip(*values, strict=True)), strict=True))
 
     center = medians(builds)
     deviations = [[abs(x - center[key]) for key, x in zip(COLUMNS, row, strict=True)]
@@ -183,7 +190,10 @@ def summarize(groups):
                                      faster=sum(d < 0 for d in ds), slower=sum(d > 0 for d in ds),
                                      tied=ds.count(0))
               for (start, end), ds in windows.items()}
+    gaps = {key: medians(rows, ("same", "switch", "switch_minus_same"))
+            for key, rows in first_excess.items()}
     return dict(same_ns=medians(same), switch_ns=medians(switched), paired_windows=paired,
+                first_minus_later_ns=gaps,
                 median_b_minus_a_ns=center, mad_b_minus_a_ns=medians(deviations),
                 median_b_minus_a_same_ns=medians(same_delta),
                 median_b_minus_a_switch_ns=medians(switch_delta),

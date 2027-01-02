@@ -226,6 +226,36 @@ each contrast across groups. All output times are in nanoseconds.
 AA 表示前一进程和当前进程都用 A。分别按上式计算B 相对 A、切换文件相对沿用文件的差，
 再在 16 组中取中位数。输出以纳秒计，表中换算为微秒。
 
+The grouped reports from `noise.py` and `layout.py` also give
+`first_minus_later_ns` for each target file. A process contributes its first
+time minus its own median for compiles 2–48. For A, `same` uses AA and
+`switch` uses BA. For B they use BB and AB. Each column takes the median
+across groups. Compute `switch_minus_same` **within each group** first.
+The pooled `same_ns` and `switch_ns` can hide a difference between builds.
+
+两份程序分开看首次额外耗时。每个进程用第一次减去本进程第 2 至 48 次的中位数。
+目标 A 比较 BA 与 AA，目标 B 比较 AB 与 BB。先在每组内算切换减沿用，再取各组中位数。
+`--file-use` 使用另一种顺序，仍单独报告。
+
+| Plan · 计划 (ns) | Target · 目标 | Same · 沿用 | Switch · 切换 | Paired difference · 配对差 |
+| --- | --- | ---: | ---: | ---: |
+| Identical bytes · 相同字节 | A | 11292 | 12645.5 | +1500 |
+| | B | 11208 | 12542 | +1396 |
+| Single pass · 单次排序 | A | 14396 | 18750.5 | +3854 |
+| | B | 9646 | 12770.5 | +2916 |
+| Relink control · 独立重链接 | A | 10687.5 | 13395.5 | +2604.5 |
+| | B | 10875 | 13187.5 | +2375.5 |
+
+One run per condition with [this compiler](https://github.com/coderneme/mica/tree/3c608943145a2a6df6e89bd1c6ad5b5d82d2ab1b)
+and Rust 1.92.0 on arm64 macOS. Use `plan --fixed-path --remap-source`
+with the scratch directory above. Run `noise.py` for identical bytes,
+`layout.py --single-pass` for ordinary A versus ordered B, and add
+`--relink-control` to order both. Compare files within a run only.
+
+各条件各跑一轮，每轮 16 组。单次排序对照中，A 沿用时首次和后续的中位数为
+15021 和 625 ns，B 为 10292 和 645.5 ns。即使文件字节完全相同，切换文件也会影响
+首次开销。只比较同轮结果，不能用跨轮差值估算排序收益。
+
 On the same host with [6bef25d](https://github.com/coderneme/mica/tree/6bef25d398afebb6016bc766754b6f53f4caf13b)
 and Rust 1.92.0, one run of each mode gave the following medians in µs.
 The first two columns group by the preceding file. The final two are
