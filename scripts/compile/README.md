@@ -193,20 +193,28 @@ Set `SCRATCH` to an existing directory with room for two release builds.
 ```sh
 python3 scripts/compile/noise.py whole --scratch "$SCRATCH" > whole.json
 python3 scripts/compile/noise.py plan --scratch "$SCRATCH" > plan.json
+python3 scripts/compile/noise.py prepared --scratch "$SCRATCH" > prepared.json
 ```
 
 Each command copies the working sources once and adds timers in that temporary
 copy only. It runs two offline Cargo builds with separate empty target
 directories and requires two distinct files with identical bytes. The probe
-checks the fixed input digest. It runs 48 fresh compilations per process,
-timing either parse through check (`whole`) or just the one embedded query
-(`plan`). The same executable digest is required within a command. The two
-modes produce different executables. Keep the JSON for local analysis.
+checks the fixed input digest. Each process compiles from scratch 48 times.
+Each mode places its timer at different points in the compiler.
+Keep the JSON for local analysis.
 
-在仓库根目录分别运行两条命令。`SCRATCH` 指向能放下两套发布构建的现有临时目录。
-每条命令只在一份临时源码副本中插入计时，离线构建两次，要求产物是字节相同的独立文件。
-工具核对固定输入的摘要，每进程从空项目编译 48 次。`whole` 计解析到检查结束，
-`plan` 仅计一次内嵌查询的编译。两种模式各用一套程序。原始 JSON 留在本地。
+在仓库根目录分别运行。每条命令只改临时源码，核对固定输入摘要，离线构建两份字节相同的独立程序。
+每进程从空项目编译 48 次。原始 JSON 留在本地。
+
+| Mode · 模式 | Timed work · 计时范围 |
+| --- | --- |
+| `whole` | Parse through the end of checking · 解析到检查结束 |
+| `plan` | One embedded `Template::compile` · 仅编译内嵌查询 |
+| `prepared` | From the same call through field validation and storing the template · 从同一调用开始，含字段准备、参数匹配和保存模板 |
+
+The intervals overlap. Compare builds within each mode. Moving a timer can
+change the code layout, so subtracting modes cannot isolate field validation.
+三段范围重叠。移动计时点可能改变代码布局，应在同一模式内对比构建，不能靠跨模式相减计算参数匹配耗时。
 
 Each run records the first use of both files separately, then 16 groups of
 five processes using the four orders above. For each metric, AA means file
@@ -841,3 +849,53 @@ consistent benefit. Both changes stayed experimental.
 
 第 25 至 48 次完整编译分别有 15/16、11/16 组更慢。另做对照时，恢复函数顺序
 在两个目录的效果相反，增加范围端点解析也未表现出稳定收益。两项试验均未改变构建方式。
+
+### Measure a usable query template · 量到查询模板可用为止
+
+Grouping compiler functions can speed up `Template::compile` while
+slowing down the next step. In the decision example, `matched` still has
+to check the arguments and save the template. Use `prepared` to time both
+compilation and these steps in one interval.
+The application resolves the input record type before this interval.
+Each repetition starts with a new project. No rows are read.
+
+`matched` 在编译查询后还要检查参数并保存模板。函数布局调整后，查询计划生成
+可能变快，后续检查却可能变慢。`prepared` 将这几步连续计时，起点在应用解析出参数记录类型之后。
+每次都从新项目开始，不读取数据行。
+
+```sh
+python3 scripts/compile/noise.py prepared --scratch "$SCRATCH" --fixed-path
+python3 scripts/compile/layout.py prepared --scratch "$SCRATCH" --fixed-path --single-pass
+```
+
+Same [compiler](https://github.com/coderneme/mica/tree/b1ec0a624e8edffbfaa5cb9781a957524729d6a4)
+and fixture, arm64 macOS, Rust 1.92.0. First compare byte-identical
+executables, then compare the existing optional single-pass order (B)
+with the default (A) in two fresh runs. Each row covers 16 groups.
+Values in µs are medians of paired B minus A differences. The two
+first-call columns by predecessor compare BB with AA and AB with BA.
+Balance within each group before taking the median. MAD measures
+the spread of the balanced first-call differences. “Later” uses the median
+of calls 2–48 in each process. Totals use sums within each process.
+
+同一程序先比较两份字节相同的文件，再分别重建两次，比较可选的单次排序与普通版。
+每行 16 组，单位微秒。首次按前序文件分为沿用和切换，分别计算 BB 减 AA、AB 减 BA。
+每组先平衡两类前序再取中位数，MAD 表示首次平衡差值的中位绝对偏差。
+后续取每进程第 2 至 48 次的中位数，累计先在各进程内求和。
+
+| Build · 构建 | First, repeat · 沿用 | First, switch · 切换 | First, balanced · 平衡 | MAD | Second · 第二次 | Later · 后续 | 1–5 | 1–16 | 1–48 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Identical · 同字节 | +0.083 | +0.771 | +0.334 | 0.458 | −0.021 | −0.00025 | +0.637 | +0.479 | +0.438 |
+| 1 | −3.688 | −4.688 | −4.479 | 0.490 | −0.063 | −0.001 | −3.937 | −4.750 | −5.705 |
+| 2 | −3.167 | −2.876 | −2.990 | 0.365 | −0.063 | −0.0205 | −2.938 | −3.666 | −3.522 |
+
+First preparation was faster with the optional layout in all 32 groups.
+Even in the identical control, switching files added 3.104 µs to first
+preparation compared with repeating a file. The two layout runs reproduced
+each executable byte for byte, yet the size of the benefit varied. These
+times cover the embedded query through storage in the compiler. Check
+`whole` separately before deciding whether a change helps the application.
+
+排序版首次准备在 32 组中都更快。另在同字节对照中，切换文件比沿用同一文件多花 3.104 µs，这是切换本身的差值。
+两次布局对照中对应程序逐字节一致，首次准备的收益仍有波动。判断整个应用编译能否受益，
+还要单独看 `whole`。

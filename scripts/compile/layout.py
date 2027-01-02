@@ -137,7 +137,7 @@ def collect(tmp, mode, *, single_pass=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=["plan", "whole"])
+    parser.add_argument("mode", choices=noise.MODES)
     noise.add_workspace_args(parser)
     parser.add_argument("--single-pass", action="store_true",
                         help="derive B's order from its own objects and build A independently")

@@ -14,6 +14,7 @@ ROOT = Path(__file__).resolve().parents[2]
 SAMPLE = Path("examples/apps/decision/main.mica")
 INPUT = "3712a3030e921f47a123ddb84aaba2f89648682dba000dff3d25ae55cebf1163"
 ORDERS = ("AABBA", "ABBAA", "BBAAB", "BAABB")
+MODES = ("whole", "plan", "prepared")
 COLUMNS = ("first", "second", "later", "five", "sixteen", "total")
 WINDOWS = ((2, 5), (6, 16), (17, 24), (25, 48), (17, 48), (2, 16), (2, 48))
 
@@ -65,14 +66,18 @@ def prepare(root, mode):
     module = root / "src/app/mod.rs"
     start = "let start = std::time::Instant::now();"
     finish = "start.elapsed().as_nanos() as u64"
-    if mode == "plan":
+    if mode in ("plan", "prepared"):
         # The fixture has exactly one embedded query. Catch a missing or second compilation.
         with module.open("a") as f:
             f.write("\nthread_local! { static PLAN: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) }; }\n")
-        insert(root / "src/app/check.rs",
+        check = root / "src/app/check.rs"
+        stop = f"\nlet ns = {finish}; assert!(super::PLAN.replace(Some(ns)).is_none());"
+        insert(check,
                'let template = mica_runtime::Template::compile(query)\n'
                '                        .map_err(|e| src.0.error("E_SCAN", e.to_string()))?;',
-               start + "\n", f"\nlet ns = {finish}; assert!(super::PLAN.replace(Some(ns)).is_none());")
+               start + "\n", stop if mode == "plan" else "")
+        if mode == "prepared":
+            insert(check, "prepared.get_or_init(|| Box::new(template));", "", stop)
         start, finish = "", 'PLAN.take().expect("expected one plan")'
 
     insert(module, "        let project = self.load()?;", f"""
@@ -227,7 +232,7 @@ def collect(root, mode, *, compare_files=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=["whole", "plan"])
+    parser.add_argument("mode", choices=MODES)
     add_workspace_args(parser)
     parser.add_argument("--file-use", action="store_true",
                         help="compare file identity and first use with a fixed predecessor per block")
