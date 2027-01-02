@@ -81,7 +81,8 @@ impl Checker {
     /// For each common module supply its logical filename and a source checker.
     /// The first binding wins. Lists longer than 32 disable cross-entry reuse.
     /// Always supply the complete files. Only identical source can be shared.
-    /// A shared module with no imports can reuse its successful type check.
+    /// A shared module can reuse its successful type check when every
+    /// direct and transitive import has the same name and source.
     /// Other checks, diagnostics and impact are local to this entry.
     /// The count includes modules that used another entry's syntax.
     pub fn check_with(
@@ -122,7 +123,33 @@ fn donor<'a>(files: &Sources, name: &str, shared: Shared<'a>) -> Option<&'a Proj
     (other.sources.get(name) == Some(&files[name])).then_some(other)
 }
 
-fn share(project: &mut Project, files: &Sources, name: &str, other: &Project) -> bool {
+// A field type can come from an indirect import. Follow the successful
+// project's bindings, checking the complete source at each logical name.
+// Mark non-leaves before descending, including in cycles. At most 32 files.
+fn same_dependencies<'a>(
+    files: &Sources,
+    other: &'a Project,
+    name: &str,
+    seen: &mut Vec<&'a str>,
+) -> bool {
+    other.imports[name].iter().all(|dep| {
+        if seen.contains(&dep.as_str()) {
+            return true;
+        }
+        if files.get(dep) != other.sources.get(dep) {
+            return false;
+        }
+        if other.imports[dep].is_empty() {
+            return true;
+        }
+        seen.push(dep);
+        same_dependencies(files, other, dep, seen)
+    })
+}
+
+// None requires a local parse. When sharing syntax, report whether the
+// receiver can also reuse the donor's type check.
+fn share(project: &mut Project, files: &Sources, name: &str, other: &Project) -> Option<bool> {
     let imports = &other.imports[name];
     let defs = other
         .defs
@@ -134,13 +161,12 @@ fn share(project: &mut Project, files: &Sources, name: &str, other: &Project) ->
             .clone()
             .any(|(id, d)| d.deps.contains("matched") || project.defs.contains_key(id))
     {
-        return false;
+        return None;
     }
-    project.imports.insert(name.to_owned(), imports.clone());
     project
         .defs
         .extend(defs.map(|(k, d)| (k.clone(), d.clone())));
-    true
+    Some(same_dependencies(files, other, name, &mut Vec::new()))
 }
 
 fn compile(files: &Sources, last: Option<Project>, shared: Shared<'_>) -> Result<(Project, usize)> {
@@ -185,39 +211,38 @@ fn compile(files: &Sources, last: Option<Project>, shared: Shared<'_>) -> Result
     };
     let mut reused = 0;
     let mut checked = Vec::new();
-    // Delay missing-module errors until their ordinary place in import order.
-    let resolve = |name: String, at: Pos| {
-        if files.contains_key(&name) {
-            Ok(name)
-        } else {
-            Err(at.error("E_MODULE", format!("cannot find module {name}")))
-        }
+    // The host and donors outlive this walk. Borrow logical names until
+    // the project needs its own import table or a missing-file diagnostic.
+    let resolve = |name: &str, at: Pos| {
+        files
+            .get_key_value(name)
+            .map(|(key, _)| key.as_str())
+            .ok_or_else(|| at.error("E_MODULE", format!("cannot find module {name}")))
     };
     let mut todo = Vec::new();
     if files.contains_key("tests.mica") {
-        todo.push(Ok("tests.mica".to_owned()));
+        todo.push(Ok("tests.mica"));
     }
-    todo.push(resolve("main.mica".to_owned(), start.clone()));
+    todo.push(resolve("main.mica", start.clone()));
     while let Some(item) = todo.pop() {
         let name = item?;
-        if project.imports.contains_key(&name) {
+        if project.imports.contains_key(name) {
             continue;
         }
-        if donor(files, &name, shared).is_some_and(|other| share(&mut project, files, &name, other))
-        {
-            reused += 1;
-            // A successful, byte-identical module without imports resolves
-            // every type and call locally. share has also ruled out collisions
-            // and matched(). Never extend this to an importing module.
-            if project.imports[&name].is_empty() {
-                checked.push(name);
-            } else {
-                todo.extend(project.imports[&name].iter().cloned().map(Ok));
+        if let Some(other) = donor(files, name, shared) {
+            if let Some(valid) = share(&mut project, files, name, other) {
+                let imports = &other.imports[name];
+                todo.extend(imports.iter().map(|dep| Ok(dep.as_str())));
+                project.imports.insert(name.to_owned(), imports.clone());
+                reused += 1;
+                if valid {
+                    checked.push(name);
+                }
+                continue;
             }
-        } else {
-            let imports = project.parse(&name, &files[&name])?;
-            todo.extend(imports.into_iter().map(|(n, at)| resolve(n, at)));
         }
+        let imports = project.parse(name, &files[name])?;
+        todo.extend(imports.into_iter().map(|(n, at)| resolve(&n, at)));
     }
     if let Some(name) = files.keys().find(|n| !project.imports.contains_key(*n)) {
         return Err(start.error("E_MODULE", format!("selected file {name} is not imported")));
@@ -229,7 +254,7 @@ fn compile(files: &Sources, last: Option<Project>, shared: Shared<'_>) -> Result
             project
                 .defs
                 .values()
-                .filter(|def| !checked.contains(&def.pos.file)),
+                .filter(|def| !checked.contains(&def.pos.file.as_str())),
         )?;
     }
     Ok((project, reused))
@@ -357,11 +382,14 @@ fn refresh(
         if name == "main.mica" {
             project.needs.clear();
         }
-        if edit.other.is_some_and(|other| {
-            project.imports[name] == other.imports[name] && share(project, files, name, other)
-        }) {
+        // Reuse the receiver's import table only after comparing it.
+        if let Some(valid) = edit
+            .other
+            .filter(|other| project.imports[name] == other.imports[name])
+            .and_then(|other| share(project, files, name, other))
+        {
             reused += 1;
-            edit.checked = project.imports[name].is_empty();
+            edit.checked = valid;
         } else {
             reparse(project, name, &files[name], &mut edit.stable, &previous)?;
         }
@@ -633,6 +661,73 @@ mod tests {
         assert_eq!(fault["code"], "E_MODULE");
         assert_eq!(fault["file"], "tests.mica");
         assert_eq!(fault, Checker::default().check(files).unwrap_err());
+    }
+
+    #[test]
+    fn shared_checks_follow_transitive_field_types() {
+        let mut files = Sources::from([
+            (
+                "main.mica".into(),
+                "needs stdin; import policy; fn main(n: int) -> int { return n; }".into(),
+            ),
+            (
+                "policy.mica".into(),
+                "import request; fn limit(r: Request) -> int { return r.filter.minimum; }".into(),
+            ),
+            (
+                "request.mica".into(),
+                "import filters; record Request { filter: Filter }".into(),
+            ),
+            (
+                "filters.mica".into(),
+                "record Filter { minimum: int }".into(),
+            ),
+        ]);
+        let mut donor = Checker::default();
+        donor.check(files.clone()).unwrap();
+        let shared = [("policy.mica", &donor), ("request.mica", &donor)];
+        let mut receiver = Checker::default();
+        assert_eq!(receiver.check_with(files.clone(), &shared), Ok(2));
+
+        // Only the indirect dependency differs from the donor. The direct
+        // import and the signature of limit are byte-identical.
+        let mut wrong = files.clone();
+        wrong.insert(
+            "filters.mica".into(),
+            "record Filter { minimum: text }".into(),
+        );
+        let expected = Checker::default().check(wrong.clone()).unwrap_err();
+        assert_eq!(expected["code"], "E_TYPE");
+        assert_eq!(expected["file"], "policy.mica");
+        // Retry with an empty receiver after the first error cleared it.
+        for _ in 0..2 {
+            assert_eq!(
+                receiver.check_with(wrong.clone(), &shared),
+                Err(expected.clone())
+            );
+        }
+
+        // Refresh just the shared body while the receiver's leaf differs.
+        files.insert("filters.mica".into(), wrong["filters.mica"].clone());
+        files.insert(
+            "policy.mica".into(),
+            "import request; fn limit(r: Request) -> int { return 1; }".into(),
+        );
+        assert_eq!(receiver.check_with(files, &shared), Ok(1));
+        assert_eq!(receiver.check_with(wrong, &shared), Err(expected));
+
+        // A back edge must terminate the dependency walk.
+        let mut cyclic = donor.last.as_ref().unwrap().sources.clone();
+        cyclic
+            .get_mut("filters.mica")
+            .unwrap()
+            .push_str(" import request;");
+        let mut origin = Checker::default();
+        origin.check(cyclic.clone()).unwrap();
+        assert_eq!(
+            receiver.check_with(cyclic, &[("policy.mica", &origin)]),
+            Ok(1)
+        );
     }
 
     #[test]

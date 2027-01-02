@@ -1087,10 +1087,11 @@ let reused = transactions.check_with(
 assert_eq!(reused, 2); // Both checkers started empty.
 ```
 
-The module name and every source byte must match. With no imports, a
-shared module resolves its types and calls locally, so the receiver can
-reuse its successful check. If it imports anything, the receiver checks
-it against its own definitions. A changed signature still invalidates
+The module name and every source byte must match. To reuse a successful
+type check, the receiver also compares the full source at each direct and
+indirect import name. This matters when a field's type comes from another
+module. If any dependency differs, the receiver checks the shared syntax
+against its own definitions. A changed signature still invalidates
 callers. Each receiver computes its own impact. It parses normally on
 a mismatch, a missing dependency or a collision. Entry and test files
 (`main.mica`, `tests.mica`) and modules containing `matched()` never share

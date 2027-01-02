@@ -2157,3 +2157,47 @@ establish build performance.
 从检查 90 次降至 15 次。共享和交错修改在两次独立构建中均提速，六入口留存
 不变，堆峰多 112 字节。依赖其他模块的代码仍在各入口检查，调用方的旧签名
 错误仍与全量重编一致。默认 CLI 未启用此功能。
+
+### Reusing checks across imports
+
+Compared with [c8338ec](https://github.com/coderneme/mica/tree/c8338ec555e91aeec56c0c59052f054d72074cd0),
+the Rust checker verifies the complete source of each reachable dependency
+before reusing a shared module's type check. The [field type regression](../../src/app/compiler.rs)
+keeps a direct import unchanged and changes a field in an indirect import.
+Both a new receiver and a revision must report the same error as a full check.
+
+Use the six-entry order and explicit bindings above. For the importing-module
+row, alternate the original sources with copies of `state.mica` and
+`calendar.mica` containing one more space after `==` on the line with
+`!ascii(`. Start with the originals and repeat the pair eight times. This
+isolates recompilation after a body edit without changing the rule. The
+16 revisions include the first load, 96 checks and final teardown. Each
+build used 24 alternating pairs. Times in µs exclude file I/O and process
+startup. Changes are medians of paired differences, new minus old.
+
+| Six entries | First build Δ | Rebuild medians | Rebuild Δ | Rebuild ratio interval |
+|---|---:|---:|---:|---:|
+| Importing modules | -181.21 | 1,366.06 → 1,168.56 | -199.19 | 1.166–1.177 |
+| Shared function | -19.75 | 725.58 → 699.10 | -26.17 | 1.027–1.049 |
+| Unchanged after first load | -15.04 | 556.77 → 532.15 | -22.15 | 1.033–1.055 |
+
+These three sequences cleared bbench's threshold in both builds. In the
+first row, body checks fell from 50 to 42 on first load and from 90 to 30
+across later edits. Parsing counts were unchanged. The checker also borrows
+names during traversal and keeps unchanged import tables. Allocation requests
+fell from 15,185 to 14,344. Peak heap above inputs fell by 90 bytes with
+unchanged retention. Peak process RSS moved in opposite directions, 4,480 →
+4,512 and 4,496 → 4,416 KiB. Blood separately compared 176 static results
+and 32 CLI outcomes. All 19 associated tests passed on the original and both edited snapshots. Single-entry results were inconclusive.
+
+The fixed-path default CLI probe built identical binaries. One clean build
+of the optional release library took 8.55 → 8.53 s with peak single-process
+RSS 515.39 → 514.83 MiB. A debug rebuild took 200.25 → 204.87 ms and
+reverting the change took 205.13 → 202.48 ms. These are single pairs.
+
+### 跨导入复用检查
+
+六入口首次检查少查 8 个函数体。交替修改两个带导入模块的空格，后续 15 次修改
+的函数体检查从 90 次降到 30 次。两套构建各 24 对，整轮都更快。依赖按逻辑名
+逐一核对完整源码，间接字段变更仍报原错误。留存不变，进程峰值一升一降。
+默认 CLI 没有启用该检查器，单入口没有稳定提速证据。
