@@ -26,6 +26,8 @@ sha2 = "0.10"
 
 [features]
 default = ["cli"]
+# Opt-in, in-memory application checking without CLI or SQLite.
+app-check = []
 # Keep existing cli builds self-contained. Hosts that provide SQLite can
 # enable just cli-base with default features off.
 cli = ["cli-base", "rusqlite/bundled"]

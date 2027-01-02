@@ -7,5 +7,9 @@
 #[doc(inline)]
 pub use mica_engine::*;
 
+#[cfg(feature = "app-check")]
+#[path = "app/compiler.rs"]
+pub mod app_check;
+
 #[cfg(test)]
 mod tests;

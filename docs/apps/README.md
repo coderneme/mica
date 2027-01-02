@@ -1012,3 +1012,46 @@ Pass the original JSON as `bytes` or `bytearray`. The host snapshots mutable inp
 To run the full end-to-end suite with up to three independent workers, use `python3 tests/apps/e2e.py --parallel`. Each worker reports its group in turn. Any failed group fails the command. Leave off the flag for a serial run or to select individual tests.
 
 Open questions include longer migration histories, receipt retention, local services, capability-scoped versioned packages, ten blind multi-module changes and autonomous language selection.
+
+## Recheck application sources in a Rust process
+
+The optional `app-check` feature works with default features disabled. A host can
+keep one `mica_runtime::app_check::Checker` per project. Pass the complete set of
+in-memory sources keyed by logical filename, including `main.mica`, optional
+`tests.mica` and exactly the imported modules. The limits are 32 files and 65,536
+UTF-8 bytes of source in total. The checker never reads files, runs tests or grants
+capabilities. CLI invocations each start fresh. The paths below are relative to a Rust example in `examples/`.
+
+```rust
+use mica_runtime::app_check::Checker;
+use std::collections::BTreeMap;
+
+fn main() {
+    let files = |tests: &str| BTreeMap::from([
+        ("main.mica".into(), include_str!("apps/decision/main.mica").to_owned()),
+        ("tests.mica".into(), tests.to_owned()),
+    ]);
+    let tests = include_str!("apps/decision/tests.mica");
+    let mut checker = Checker::default();
+    assert_eq!(checker.check(files(tests)), Ok(0));
+    assert_eq!(checker.check(files(tests)), Ok(2));
+    assert_eq!(checker.check(files(&format!("{tests}\n"))), Ok(1));
+    let report = checker.impact("main.mica", "classify").unwrap();
+    assert_eq!(report["incomplete"], false);
+}
+```
+
+`Ok(n)` counts modules whose parsing was skipped. Identical input reuses the last
+successful check. On an edit with unchanged imports the checker keeps unchanged
+syntax trees and unbound queries, then checks all declarations and bodies again,
+including query parameter types. Changes to the set of files, imports or a previous non-test signature (including a record declaration) trigger a full check.
+A parse error during reuse retries in ordinary import order to preserve the first
+diagnostic. `Err` carries the static diagnostic as JSON and clears the session.
+Use one checker per entry and module binding. `impact(file, symbol)` reports only that entry's static dependencies. `None` means the symbol is unavailable at this origin or checking failed. The host must query every entry bound to a shared file. See the [six-entry regression](../../tests/app_check.rs) for the exact file and test sets.
+
+Drop the checker to release the project or check independently. See the
+[measurements](../../scripts/compile/README.md#checking-edits-in-memory).
+
+```sh
+cargo test --offline --locked -p mica-runtime --no-default-features --features app-check --lib --test app_check -- app_check::tests shared_symbol_across_explicit_entries
+```

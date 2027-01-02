@@ -1012,3 +1012,42 @@ PY
 需要缩短全量端到端检查的等待时，可用 `python3 tests/apps/e2e.py --parallel`。最多三个独立进程分组执行，按组依次输出报告。任意一组失败，整个命令就失败。串行运行或指定个别测试时省略该选项。
 
 后续需要评估多次迁移的历史、回执保留、本地服务、显式授权的包接口、跨模块十次盲改以及不指定语言时的自主选择率。
+
+## 在 Rust 进程内连续检查源码
+
+可选特性 `app-check` 在关闭默认特性时也能使用。宿主为每个项目保留一个
+`mica_runtime::app_check::Checker`。每次传入以逻辑文件名为键的完整源码，
+包括 `main.mica`、可选的 `tests.mica` 和它们导入的全部模块。不能夹带无关文件。
+最多 32 个文件，源码共 65,536 个 UTF-8 字节。检查器只做静态检查，不读文件、不执行测试、不授予权限。
+每次单独启动 CLI 仍从头编译。下例的路径相对于 `examples/` 中的 Rust 示例文件。
+
+```rust
+use mica_runtime::app_check::Checker;
+use std::collections::BTreeMap;
+
+fn main() {
+    let files = |tests: &str| BTreeMap::from([
+        ("main.mica".into(), include_str!("apps/decision/main.mica").to_owned()),
+        ("tests.mica".into(), tests.to_owned()),
+    ]);
+    let tests = include_str!("apps/decision/tests.mica");
+    let mut checker = Checker::default();
+    assert_eq!(checker.check(files(tests)), Ok(0));
+    assert_eq!(checker.check(files(tests)), Ok(2));
+    assert_eq!(checker.check(files(&format!("{tests}\n"))), Ok(1));
+    let report = checker.impact("main.mica", "classify").unwrap();
+    assert_eq!(report["incomplete"], false);
+}
+```
+
+`Ok(n)` 表示有 n 个模块跳过了解析。源码完全相同时沿用上次成功的检查。
+导入关系不变时，保留未改模块的语法树和未绑定查询，重新检查所有声明、函数体和查询参数类型。
+文件集合、导入关系或已有非测试声明的签名（含记录字段）改变时完整重编。复用期间若解析失败，按原导入顺序重查，保留首条诊断的位置。
+`Err` 返回静态诊断 JSON，清空本次会话。每套入口及模块绑定使用独立检查器。`impact(file, symbol)` 只返回该入口内的静态依赖，`None` 表示指定文件中没有该符号或检查未通过。共享文件的关联范围由宿主逐入口汇总。见[六入口回归](../../tests/app_check.rs)中的绑定和测试名单。
+
+需要释放项目或独立全量核对时，丢弃检查器。
+见[测量结果](../../scripts/compile/README.md#checking-edits-in-memory)。
+
+```sh
+cargo test --offline --locked -p mica-runtime --no-default-features --features app-check --lib --test app_check -- app_check::tests shared_symbol_across_explicit_entries
+```

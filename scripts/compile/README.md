@@ -1590,3 +1590,82 @@ One run per mode, Rust 1.92.0, arm64 macOS. Times in µs, negative means faster.
 前导空白的候选改动使后续单次查询计划略快，但两个目录的首次计划都变慢。
 48 次完整编译在两处得出了相反结论。另取两批各 32 组，跨两处的完整
 累计配对中位差分别为 +3.647 和 +2.195 微秒。保留原编译器。
+
+## Checking edits in memory
+
+Use the [Rust checker](../../docs/apps/README.md#recheck-application-sources-in-a-rust-process)
+with `--no-default-features --features app-check`. The [six-entry check](../../tests/app_check.rs)
+compares incremental and fresh diagnostics and impacts. Each entry has a separate
+set of bindings. Of the 19 statically associated tests for `rules.mica`'s
+`conflicts`, 9 belong to the first entry. The last entry loads the symbol but
+its `main` does not reach it. All 19 existing tests passed before and after an
+equivalent change to the comparison. The checker itself never runs them.
+
+The following local measurements use the decision example and Rust 1.92.0 on
+macOS arm64. For each revision, construct an owned file map before timing. Start
+one clock around the sequence, pass each map to `Checker::check`, keep the checker
+or replace it with a fresh one before every check, and drop the last checker
+before stopping. Both sides consume the same sources. This includes invalidation
+and destruction but excludes file I/O, source preparation and process startup.
+Each row uses 24 pairs with alternating order. Report medians in µs, the median
+of paired differences (reuse minus fresh), and the speed ratio interval from
+bbench 0.1.0. Timings used `--ingest-jsonl --no-verify`. Blood separately compared
+32 CLI results and 32 static check outcomes including ten rejected revisions.
+
+| Sequence | Module parses skipped | Fresh | Reuse | Paired change | Faster | Ratio interval |
+|---|---:|---:|---:|---:|---:|---|
+| new | 0 | 77.50 | 75.21 | -0.44 | 13/24 | 0.955–1.104 |
+| edits | 15 | 362.50 | 262.08 | -100.69 | 24/24 | 1.346–1.400 |
+| mixed | 9 | 355.38 | 299.21 | -47.00 | 24/24 | 1.137–1.199 |
+| held | 11 | 343.79 | 279.02 | -68.71 | 24/24 | 1.238–1.268 |
+| wholesale | 0 | 356.85 | 333.69 | +1.50 | 11/24 | 0.966–1.074 |
+
+For reproduction, D is the current `examples/apps/decision` pair of main and
+tests. O uses `tests/apps/before/decision`. Each variant starts from D.
+L tightens `hits == 0` to `hits==0`. T gives each `return main` in tests three
+spaces between words. P adds a newline before `fn main`. S drops the test file.
+The new row checks D once. Edits use D T D L D P D L D T D L D P D T.
+Mixed uses D D L D T P O D L T D S D O O D. Wholesale alternates D O eight
+times. Held uses a separate ordering of formatting edits and both snapshots.
+Independent builds also favored local and mixed edits. Neither the first check
+nor wholesale replacement had a reliable advantage. The two medians can differ
+in direction from the paired change.
+
+Across edits, allocation requests fell from 4,848 to 2,658. In a separate
+allocator trace the incremental heap peak above the preloaded inputs rose
+from 30,001 to 30,146 bytes. The last project retained 29,510 bytes including
+its sources until drop. For the default CLI the unsegmented `whole` probe
+on the single main file showed +4.27 µs for the first compile (median absolute
+deviation 5.44 µs) and +8.43 µs over 48 (21.59 µs). This does not establish
+a default speedup. The first embedded plan still cost about 19–22 µs extra
+depending on the preceding file.
+
+### Five tools after the change
+
+Using [the same harness](compare.py), tools, inputs and measurement definitions
+as above, we ran two passes on [fa8b468](https://github.com/coderneme/mica/tree/fa8b468a9e40d7752fd2fe4021deaaba470f5ad7)
+and two on the updated sources. Each set includes 364 commands, with version
+observations kept separate, 64 verified products and two Mica output checks.
+Cells below show the updated command median [min, max] and the largest process
+peak for each column. The separate baseline Mica check and repeat medians were
+3.63 and 3.74 ms. New processes do not use the Rust session. Independent
+batches and different compiler endpoints do not support a speed ranking.
+
+| Tool | Check (ms) | Repeat (ms) | Product (ms) | Peak RSS (MiB) |
+|---|---:|---:|---:|---|
+| Mica | 4.50 [3.10, 6.07] | 4.06 [3.14, 8.65] | — | 2.67 / 2.67 / — |
+| TinyJIT | 3.85 [3.15, 6.02] | 4.09 [3.09, 6.87] | 3.73 [3.46, 5.03] | 1.58 / 1.58 / 1.59 |
+| Grace | 9.64 [7.68, 13.31] | 8.68 [6.57, 12.66] | 14.69 [13.61, 17.38] | 16.34 / 14.88 / 39.00 |
+| Ichor | 3.77 [2.80, 5.14] | 3.80 [2.83, 5.80] | 11.73 [10.83, 14.15] | 4.17 / 4.19 / 18.34 |
+| Blood | 182.68 [166.28, 2003.97] | 8.27 [6.96, 10.09] | 605.27 [591.21, 747.62] | 127.97 / 12.25 / 214.62 |
+
+### 进程内增量检查
+
+[可选 Rust 入口](../../docs/apps/README.zh-CN.md#在-rust-进程内连续检查源码)以宿主明确给出的文件为限。
+[六入口检查](../../tests/app_check.rs)逐项对照完整重编。共享函数关联测试数依次是 9、1、2、3、4、0。
+末项加载了定义，但从主函数不可达。静态关联和测试执行分别核对，等价改写前后各通过 19 项既有测试。
+
+上表每组 24 对。计入整串检查、失效处理和最终释放，输入已在内存中。局部、混合和留出顺序都减少了重复解析。
+局部修改时累计申请次数减少，堆增量峰值多 145 字节。首检和整批替换没有确定收益。
+五语言表是新进程命令的时间与峰值内存，复查与进程内增量检查分开。
+默认 CLI 的完整首编有变慢的观测，差值小于该批的绝对中位差，原因未定。
