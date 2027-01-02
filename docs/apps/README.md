@@ -1087,9 +1087,12 @@ let reused = transactions.check_with(
 assert_eq!(reused, 2); // Both checkers started empty.
 ```
 
-Only name and byte matches are eligible. The receiver resolves imports,
-checks types and computes impact in its own project. It parses normally
-on a mismatch, a missing dependency or a collision. Entry and test files
+The module name and every source byte must match. With no imports, a
+shared module resolves its types and calls locally, so the receiver can
+reuse its successful check. If it imports anything, the receiver checks
+it against its own definitions. A changed signature still invalidates
+callers. Each receiver computes its own impact. It parses normally on
+a mismatch, a missing dependency or a collision. Entry and test files
 (`main.mica`, `tests.mica`) and modules containing `matched()` never share
 syntax across entries. Each entry checks queries against its own
 parameter records. The first binding for a filename wins. More than 32 bindings disable

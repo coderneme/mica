@@ -2106,3 +2106,54 @@ library rebuild took 249.97 → 248.27 ms and reverting the change took
 均偏慢。六入口合计少留存 520 字节，关联名单和 19 项测试结果保持一致。
 共享函数后续 15 次修改只解析 15 次，仍按入口检查函数体 90 次。
 默认首编的差异仍在波动范围内。
+
+### Sharing a check when a module has no imports
+
+Compared with [5db6e00](https://github.com/coderneme/mica/tree/5db6e0055df212dc98b905766db67824afd46b11),
+the [in-memory checker](../../src/app/compiler.rs) reuses successful checks
+of identical, explicitly shared modules without imports. Repeat the six-entry
+sequences above with syntax sharing on both sides. Count body checks in
+`check_definitions` separately from timings, recording the entry, file and
+declaration at each revision. Compare against independent full checks.
+
+The first six checks visited 65 → 50 bodies. Across the next 15 shared
+edits, `conflicts` was parsed 15 times in both builds and its body checked
+90 → 15 times. The interleaved sequence checked it 48 → 8 times. A local test
+rename never rechecked it. The ordered visits outside shared `rules.mica`
+were unchanged. The [regression](../../tests/app_check.rs) also changes a
+function name in a valid donor and leaves an old caller in the receiver.
+The receiver must still report the same error as an independent full check.
+
+Each row covers all 16 revisions and final release, in µs. Each build used
+24 alternating pairs. Changes are paired medians, new minus old.
+
+| Six entries | First build Δ | Rebuild medians | Rebuild Δ | Rebuild ratio interval |
+|---|---:|---:|---:|---:|
+| Shared edit | -50.85 | 801.83 → 761.04 | -40.29 | 1.042–1.065 |
+| Interleaved | -30.27 | 735.81 → 706.65 | -30.38 | 1.030–1.056 |
+| Local rename | -15.96 | 642.19 → 628.48 | -14.58 | 1.005–1.035 |
+| Unchanged | -12.98 | 544.21 → 540.52 | -8.67 | 1.005–1.028 |
+
+Only shared and interleaved edits cleared bbench's threshold in both builds.
+The shared edit used 6,895 → 6,815 allocation requests, unchanged retention
+and 112 more bytes of peak live heap. Peak process RSS was 4,336 → 4,288
+and 4,336 → 4,304 KiB. Single-entry decision edits used 32 more bytes of
+peak heap. Changing query spelling every time was slower by 4.50 and 1.71 µs,
+both inconclusive. Blood separately compared 80 static and 32 CLI outcomes.
+
+The default CLI excludes the optional checker. The fixed-path default
+probe produced byte-identical binaries and a paired median difference
+of +0.30 µs on first compilation (MAD 1.32 µs). One clean CLI build took
+18.90 → 18.48 s, peak single-process RSS 515.47 → 515.78 MiB, binary size
+unchanged at 3,850,832 bytes. The separate release library with `app-check`
+took 8.37 → 8.29 s from clean directories in the second build. Its peak
+rose from 513.98 to 515.77 MiB. One debug rebuild took 271.13 → 237.62 ms
+and reverting that edit took 240.67 → 228.05 ms. These single pairs cannot
+establish build performance.
+
+### 复用无导入共享模块的检查
+
+同一份共享代码在六入口间复用检查，后续 15 次修改中，`conflicts` 的函数体
+从检查 90 次降至 15 次。共享和交错修改在两次独立构建中均提速，六入口留存
+不变，堆峰多 112 字节。依赖其他模块的代码仍在各入口检查，调用方的旧签名
+错误仍与全量重编一致。默认 CLI 未启用此功能。

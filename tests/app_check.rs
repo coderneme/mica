@@ -203,4 +203,17 @@ fn shared_modules_keep_entry_local_diagnostics() {
     compare_with(&mut receiver, &files, Some(2), &shared);
     drop(donor);
     compare(&mut receiver, &files, Some(files.len()));
+
+    // The donor updated all callers. The receiver only updated rules.
+    // Even a successful check of that module cannot validate old callers.
+    let mut updated = snapshot("apps/booking", state);
+    for text in updated.values_mut() {
+        *text = text.replace("present(", "is_present(");
+    }
+    updated.insert("rules.mica".into(), wrong["rules.mica"].clone());
+    let mut revised = Checker::default();
+    revised.check(updated).unwrap();
+    let binding = [("rules.mica", &revised)];
+    compare_with(&mut receiver, &wrong, None, &binding);
+    compare_with(&mut receiver, &files, Some(0), &binding);
 }

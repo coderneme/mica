@@ -1,5 +1,5 @@
 {
-  "binary_sha256": "6f5706d398d559e5c5e1c0479a3ce3123b7a20756fa06549da23c6435ea245fb",
+  "binary_sha256": "c09722aaf04cae5dad9e3b05896629256507a31a789b92b1d4e12a7980bf4d70",
   "toolchain": {
     "Cargo.toml": "e33720619bd29dea22e791db9c34d172a500814ad3c57e152d4a1792e227eada",
     "Cargo.lock": "58fddca5bb61fb9e5b82136a9a3833918f1fa8e3d2953987c1ffec78ae7faffb",
@@ -12,7 +12,7 @@
     "tests/apps/reference.py": "906a60e6053ed82eb8d953a643350da051a247ee574990839b2578cdb916eb4d",
     "tests/apps/reference_base.py": "9d0d25a02d2b7506d04a32e01267073c72e6b64d3c1feb537231ea3048da9ce3",
     "src/app/check.rs": "b9810c971f36ca51fb75efdf10072400132bb000a91f0059f12d3f1034604482",
-    "src/app/compiler.rs": "a382ad055d60d239320c345f927f1105a72093bccff577816870a2b57ddff85b",
+    "src/app/compiler.rs": "12ebb2d693230725550b3815303b8e7192d40a7ad073405e5098bbfaed6986cc",
     "src/app/diagnostic.rs": "ad9b4def1f5762621febc310ba02dca0aeecb19a4331d3e81c773f6d2c0fc065",
     "src/app/eval.rs": "8325db92e7b7ed8c36297e9b35369ba1690a5e56f1755281f69936fcd22fe6df",
     "src/app/mod.rs": "ab97a0e71b019dacb5a87cd07d4a2deff82495cda72bd486574cb67991efa837",

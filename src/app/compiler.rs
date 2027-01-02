@@ -81,7 +81,8 @@ impl Checker {
     /// For each common module supply its logical filename and a source checker.
     /// The first binding wins. Lists longer than 32 disable cross-entry reuse.
     /// Always supply the complete files. Only identical source can be shared.
-    /// Type checking, imports, diagnostics and impact are local to this entry.
+    /// A shared module with no imports can reuse its successful type check.
+    /// Other checks, diagnostics and impact are local to this entry.
     /// The count includes modules that used another entry's syntax.
     pub fn check_with(
         &mut self,
@@ -164,6 +165,7 @@ fn compile(files: &Sources, last: Option<Project>, shared: Shared<'_>) -> Result
                 .map(|(name, _)| Edit {
                     file: name,
                     other: donor(files, name, shared),
+                    checked: false,
                     stable: Vec::new(),
                 })
                 .collect();
@@ -182,6 +184,7 @@ fn compile(files: &Sources, last: Option<Project>, shared: Shared<'_>) -> Result
         ..Project::default()
     };
     let mut reused = 0;
+    let mut checked = Vec::new();
     // Delay missing-module errors until their ordinary place in import order.
     let resolve = |name: String, at: Pos| {
         if files.contains_key(&name) {
@@ -203,7 +206,14 @@ fn compile(files: &Sources, last: Option<Project>, shared: Shared<'_>) -> Result
         if donor(files, &name, shared).is_some_and(|other| share(&mut project, files, &name, other))
         {
             reused += 1;
-            todo.extend(project.imports[&name].iter().cloned().map(Ok));
+            // A successful, byte-identical module without imports resolves
+            // every type and call locally. share has also ruled out collisions
+            // and matched(). Never extend this to an importing module.
+            if project.imports[&name].is_empty() {
+                checked.push(name);
+            } else {
+                todo.extend(project.imports[&name].iter().cloned().map(Ok));
+            }
         } else {
             let imports = project.parse(&name, &files[&name])?;
             todo.extend(imports.into_iter().map(|(n, at)| resolve(n, at)));
@@ -212,7 +222,16 @@ fn compile(files: &Sources, last: Option<Project>, shared: Shared<'_>) -> Result
     if let Some(name) = files.keys().find(|n| !project.imports.contains_key(*n)) {
         return Err(start.error("E_MODULE", format!("selected file {name} is not imported")));
     }
-    project.check()?;
+    if checked.is_empty() {
+        project.check()?;
+    } else {
+        project.check_definitions(
+            project
+                .defs
+                .values()
+                .filter(|def| !checked.contains(&def.pos.file)),
+        )?;
+    }
     Ok((project, reused))
 }
 
@@ -221,6 +240,7 @@ fn compile(files: &Sources, last: Option<Project>, shared: Shared<'_>) -> Result
 struct Edit<'a> {
     file: &'a str,
     other: Option<&'a Project>,
+    checked: bool,
     stable: Vec<(String, Def)>,
 }
 
@@ -341,6 +361,7 @@ fn refresh(
             project.imports[name] == other.imports[name] && share(project, files, name, other)
         }) {
             reused += 1;
+            edit.checked = project.imports[name].is_empty();
         } else {
             reparse(project, name, &files[name], &mut edit.stable, &previous)?;
         }
@@ -349,9 +370,9 @@ fn refresh(
     let mut prior = prior.into_iter();
     let mut pending = Vec::new();
     for def in project.defs.values() {
-        if !dirty.iter().any(|e| e.file == def.pos.file.as_str()) {
+        let Some(edit) = dirty.iter().find(|e| e.file == def.pos.file.as_str()) else {
             continue;
-        }
+        };
         // Tests cannot be referenced. Their source includes the unique
         // test name, so a rename does not invalidate other tests.
         let unchanged = if def.test {
@@ -363,8 +384,9 @@ fn refresh(
             }
             source == def.source(files)
         };
-        // Even a reused template must accept this call's parameter fields.
-        if !unchanged || def.deps.contains("matched") {
+        // Compare signatures before skipping a shared body. Its callers
+        // may need a full check. Local queries still check their fields.
+        if !edit.checked && (!unchanged || def.deps.contains("matched")) {
             pending.push(def);
         }
     }
