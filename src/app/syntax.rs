@@ -124,7 +124,7 @@ pub(super) enum Kind {
     Not(Box<Expr>),
 }
 
-// Keep raw spans for diagnostics. Decoded strings are stored separately so other tokens stay small.
+// The parser only needs the current raw span and its source position.
 struct Token<'a> {
     word: &'a str,
     line: u32,
@@ -146,78 +146,85 @@ impl<'a> Token<'a> {
     }
 }
 
-fn lex<'a>(pos: &mut Pos, src: &'a str) -> Result<(Vec<Token<'a>>, Vec<String>)> {
-    let mut strings = Vec::new();
-    // Start with roughly one token per four bytes. Cap the initial allocation
-    // so a long comment or string doesn't reserve space for a large token list.
-    let mut tokens = Vec::with_capacity((src.len() / 4).min(256));
-    let mut tail = src;
-    while !tail.is_empty() {
-        let c = tail.as_bytes()[0];
-        if c.is_ascii_whitespace() {
-            if c == b'\n' {
-                pos.line += 1;
-                pos.column = 1;
-            } else {
-                pos.column += 1;
-            }
-            tail = &tail[1..];
-            continue;
-        }
-        if tail.starts_with("//") {
-            tail = &tail[tail.find('\n').unwrap_or(tail.len())..];
-            continue;
-        }
-        let n = if c.is_ascii_alphabetic() || c == b'_' {
-            tail.bytes()
-                .take_while(|x| x.is_ascii_alphanumeric() || *x == b'_')
-                .count()
-        } else if c.is_ascii_digit() {
-            tail.bytes().take_while(u8::is_ascii_digit).count()
-        } else if c == b'"' {
-            let mut input = serde_json::Deserializer::from_str(tail).into_iter::<String>();
-            let Some(Ok(text)) = input.next() else {
-                return Err(pos.error("E_PARSE", "expected a closed JSON string"));
-            };
-            strings.push(text);
-            input.byte_offset()
-        } else if ["->", "==", "!=", "<=", ">=", "&&", "||"]
-            .iter()
-            .any(|s| tail.starts_with(s))
-        {
-            2
-        } else if b"{}()[],;.:+-*=<>!".contains(&c) {
-            1
-        } else {
-            return Err(pos.error("E_PARSE", "unexpected source character"));
-        };
-        let word = &tail[..n];
-        tokens.push(Token::new(pos, word));
-        tail = &tail[n..];
-        // Outside strings the grammar admits only ASCII tokens.
-        pos.column += if c == b'"' { word.chars().count() } else { n } as u32;
-    }
-    tokens.push(Token::new(pos, tail));
-    // The parser keeps the entire token buffer while building the syntax tree.
-    tokens.shrink_to_fit();
-    Ok((tokens, strings))
+// One token of lookahead. A lexical error stops the cursor at an empty
+// span and is returned even if the parser can finish without that token.
+struct Lexer<'a, 'p> {
+    tail: &'a str,
+    pos: &'p mut Pos,
+    text: String,
+    error: Option<Box<Fault>>,
 }
 
-struct Parser<'a> {
+impl<'a> Lexer<'a, '_> {
+    fn next(&mut self) -> Token<'a> {
+        let pos = &mut *self.pos;
+        let mut tail = self.tail;
+        while !tail.is_empty() {
+            let c = tail.as_bytes()[0];
+            if c.is_ascii_whitespace() {
+                if c == b'\n' {
+                    pos.line += 1;
+                    pos.column = 1;
+                } else {
+                    pos.column += 1;
+                }
+                tail = &tail[1..];
+                continue;
+            }
+            if tail.starts_with("//") {
+                tail = &tail[tail.find('\n').unwrap_or(tail.len())..];
+                continue;
+            }
+            let n = if c.is_ascii_alphabetic() || c == b'_' {
+                tail.bytes()
+                    .take_while(|x| x.is_ascii_alphanumeric() || *x == b'_')
+                    .count()
+            } else if c.is_ascii_digit() {
+                tail.bytes().take_while(u8::is_ascii_digit).count()
+            } else if c == b'"' {
+                let mut input = serde_json::Deserializer::from_str(tail).into_iter::<String>();
+                let Some(Ok(text)) = input.next() else {
+                    self.error = Some(pos.error("E_PARSE", "expected a closed JSON string"));
+                    break;
+                };
+                self.text = text;
+                input.byte_offset()
+            } else if ["->", "==", "!=", "<=", ">=", "&&", "||"]
+                .iter()
+                .any(|s| tail.starts_with(s))
+            {
+                2
+            } else if b"{}()[],;.:+-*=<>!".contains(&c) {
+                1
+            } else {
+                self.error = Some(pos.error("E_PARSE", "unexpected source character"));
+                break;
+            };
+            let word = &tail[..n];
+            let token = Token::new(pos, word);
+            self.tail = &tail[n..];
+            // Outside strings the grammar admits only ASCII tokens.
+            pos.column += if c == b'"' { word.chars().count() } else { n } as u32;
+            return token;
+        }
+        self.tail = &tail[..0];
+        Token::new(pos, self.tail)
+    }
+}
+
+struct Parser<'a, 'p> {
     src: &'a str,
-    file: Rc<String>,
-    tokens: std::vec::IntoIter<Token<'a>>,
+    lexer: Lexer<'a, 'p>,
     now: Token<'a>,
-    // Only literal() consumes quoted tokens, in source order.
-    strings: std::vec::IntoIter<String>,
+    consumed: usize,
     // Byte just past the last consumed token, before any following comments.
     end: usize,
     deps: Set<String>,
 }
-impl<'a> Parser<'a> {
+impl<'a> Parser<'a, '_> {
     fn at(&self) -> Pos {
         Pos {
-            file: self.file.clone(),
+            file: self.lexer.pos.file.clone(),
             line: self.now.line,
             column: self.now.column,
         }
@@ -226,7 +233,8 @@ impl<'a> Parser<'a> {
         self.now.word
     }
     fn take(&mut self) -> &'a str {
-        let next = self.tokens.next().expect("non-EOF token");
+        self.consumed += 1;
+        let next = self.lexer.next();
         let token = std::mem::replace(&mut self.now, next);
         self.end = token.offset(self.src) + token.word.len();
         token.word
@@ -299,14 +307,17 @@ impl<'a> Parser<'a> {
         if self.peek().is_empty() {
             return Err(pos.error("E_PARSE", "expected literal"));
         }
+        if !minus && self.peek().starts_with('"') {
+            // Advancing can decode another string. Move this one out first.
+            let text = std::mem::take(&mut self.lexer.text);
+            self.take();
+            return Ok(Value::String(text));
+        }
         let word = self.take();
         if !minus {
             match word {
                 "true" => return Ok(Value::Bool(true)),
                 "false" => return Ok(Value::Bool(false)),
-                _ if word.starts_with('"') => {
-                    return Ok(Value::String(self.strings.next().expect("lexed string")));
-                }
                 _ => {}
             }
         }
@@ -423,7 +434,7 @@ impl<'a> Parser<'a> {
     }
     fn expr(&mut self, min: u8, d: usize) -> Result<Expr> {
         let pos = self.at();
-        let before = self.tokens.len();
+        let before = self.consumed;
         if d > 32 {
             return Err(pos.error("E_LIMIT", "expression nesting exceeds 32"));
         }
@@ -504,7 +515,7 @@ impl<'a> Parser<'a> {
             };
         }
         // Parentheses can make several short chains into one deep tree.
-        if before - self.tokens.len() > 256 {
+        if self.consumed - before > 256 {
             return Err(lhs.0.error("E_LIMIT", "split expressions over 256 tokens"));
         }
         Ok(lhs)
@@ -531,20 +542,40 @@ impl Project {
         part: std::ops::Range<usize>,
         imports: &mut Map<String, Pos>,
     ) -> Result<()> {
-        let (tokens, strings) = lex(pos, &src[part])?;
-        let mut tokens = tokens.into_iter();
-        let now = tokens.next().unwrap();
+        let mut lexer = Lexer {
+            tail: &src[part],
+            pos,
+            text: String::new(),
+            error: None,
+        };
+        let now = lexer.next();
         let mut p = Parser {
             src,
-            file: pos.file.clone(),
-            tokens,
-            strings: strings.into_iter(),
+            lexer,
             now,
+            consumed: 0,
             end: 0,
             deps: Set::new(),
         };
+        let result = self.declarations(&mut p, imports);
+        // Lexical errors take precedence over earlier syntax errors. On a
+        // failed parse, scan the remaining input without building more nodes.
         while !p.peek().is_empty() {
-            let start = p.now.offset(src);
+            p.take();
+        }
+        if let Some(error) = p.lexer.error {
+            return Err(error);
+        }
+        result
+    }
+
+    fn declarations(
+        &mut self,
+        p: &mut Parser<'_, '_>,
+        imports: &mut Map<String, Pos>,
+    ) -> Result<()> {
+        while !p.peek().is_empty() {
+            let start = p.now.offset(p.src);
             let pos = p.at();
             if p.eat("import") {
                 let id = p.name()?;
@@ -556,7 +587,8 @@ impl Project {
             }
             if p.eat("needs") {
                 let name = p.name()?;
-                if p.file.as_str() != "main.mica" || self.needs.insert(name, pos.clone()).is_some()
+                if pos.file.as_str() != "main.mica"
+                    || self.needs.insert(name, pos.clone()).is_some()
                 {
                     return Err(pos.error("E_CAP", "declare each capability once in main.mica"));
                 }

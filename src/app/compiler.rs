@@ -664,6 +664,44 @@ mod tests {
     }
 
     #[test]
+    fn lexer_keeps_error_priority_and_character_columns() {
+        // The second test duplicates a name before the unclosed string.
+        // The first case reaches an apparent EOF between declarations.
+        for prefix in ["", "test empty { return \"审核\" == \"ok\"; } "] {
+            let edited = format!("{TESTS}\n{prefix}\"unfinished");
+            let mut checker = Checker::default();
+            checker.check(sources(MAIN, TESTS)).unwrap();
+            let files = sources(MAIN, &edited);
+            let err = checker.check(files.clone()).unwrap_err();
+            assert_eq!(err, Checker::default().check(files).unwrap_err());
+            assert_eq!(err["code"], "E_PARSE");
+            assert_eq!(err["message"], "expected a closed JSON string");
+            assert_eq!(err["line"], edited.lines().count());
+            assert_eq!(err["column"], prefix.chars().count() + 1);
+        }
+    }
+
+    #[test]
+    fn expression_limit_counts_consumed_tokens() {
+        let mut checker = Checker::default();
+        // Two brackets and 127 pairs of an integer and a comma.
+        let items = "1,".repeat(127);
+        let make = |last: &str| {
+            sources(
+                MAIN,
+                &format!(
+                    "{TESTS}\ntest bounds {{ let xs: [int] = [{items}{last}]; return true; }}"
+                ),
+            )
+        };
+        checker.check(make("")).unwrap();
+        let err = checker.check(make("1")).unwrap_err();
+        assert_eq!(err, Checker::default().check(make("1")).unwrap_err());
+        assert_eq!(err["code"], "E_LIMIT");
+        assert_eq!(err["message"], "split expressions over 256 tokens");
+    }
+
+    #[test]
     fn shared_checks_follow_transitive_field_types() {
         let mut files = Sources::from([
             (

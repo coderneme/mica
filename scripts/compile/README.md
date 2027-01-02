@@ -2201,3 +2201,56 @@ reverting the change took 205.13 → 202.48 ms. These are single pairs.
 的函数体检查从 90 次降到 30 次。两套构建各 24 对，整轮都更快。依赖按逻辑名
 逐一核对完整源码，间接字段变更仍报原错误。留存不变，进程峰值一升一降。
 默认 CLI 没有启用该检查器，单入口没有稳定提速证据。
+
+### Parsing one token at a time
+
+The default compiler and the opt-in Rust checker now read the next token
+as needed. They no longer keep token and decoded-string vectors alongside
+the syntax tree. If parsing stops early, scanning continues to the first
+lexical error or the end of the part. This preserves diagnostic priority.
+The expression limit still counts consumed tokens. The [compiler tests](../../src/app/compiler.rs)
+cover the 256-token boundary and character columns after non-ASCII text.
+
+Compare [9099a93](https://github.com/coderneme/mica/tree/9099a937772798f95b8fc72cd558cdd940c7b7fe)
+with this tree using the six entries, edit sequences and 24 alternating
+pairs per build above. First load checks all six entries once. Longer rows
+include that load, 15 edits and teardown. Times in µs exclude process startup
+and input. Deltas are medians of paired differences.
+
+| Six entries | First build Δ | Rebuild medians | Rebuild Δ | Rebuild ratio interval |
+|---|---:|---:|---:|---:|
+| First load | -47.63 | 518.69 → 484.00 | -35.46 | 1.048–1.109 |
+| Shared function | -41.31 | 740.15 → 694.40 | -49.31 | 1.047–1.112 |
+| Importing modules | -72.25 | 1,238.75 → 1,159.46 | -84.50 | 1.063–1.079 |
+
+All three cleared bbench’s threshold in both builds. Blood compared 176
+static outcomes and 32 CLI results separately. All 19 associated tests
+passed on each of three snapshots. The same declarations and bodies were
+processed. On the importing-module sequence, cumulative heap requests fell
+from 2,562,272 to 1,250,720 bytes. Peak live heap above preloaded inputs fell
+from 366,342 to 351,292 bytes, with the new peak during a later type check.
+First load alone peaked at 336,282 bytes. Retention was unchanged. Peak RSS
+on the longer sequence fell from 4,496 to 4,208 and 4,400 to 4,144 KiB.
+
+For the single-file decision example, repeat `noise.py whole` and
+`noise.py stages` with `--baseline` and `--fixed-path`. Across 16 balanced
+groups, uninstrumented first compilation changed by -4.19 µs (MAD 3.02),
+later compiles by -0.07 (0.11) and the 48-compile total by -12.58 (20.80).
+With stage timers, first compilation changed by +0.48 and the first query
+plan by -0.19 µs. Single-entry mixed edits and whole-source replacements
+were inconclusive on rebuild.
+
+One clean release CLI build took 21.05 → 19.89 s, peak single-process RSS
+506.72 → 516.77 MiB. The binary stayed at 3,850,832 bytes. An incremental
+debug build of the checker after switching `Map::new()` to `Map::default()`
+in the parser took 225.63 → 242.64 ms. Reverting took 230.67 → 230.26 ms.
+Single pairs cannot establish build speedups.
+
+### 逐个读取词元
+
+默认编译器和可选的 Rust 增量检查器都取消了整段词元和字符串列表。遇到语法
+错误仍会扫描余下源码，保留词法错误优先级。六入口首轮、共享函数修改和
+导入模块修改在两次构建中都更快。导入模块序列的累计申请量下降约 51%，
+堆峰下降约 4%，留存不变。三份快照各自的 19 项关联测试全部通过。单文件
+首编加上分段计时后差值反向，首次查询计划仍有额外成本。Rust 构建峰值和
+一次增量重编耗时有上升，尚无稳定构建提速证据。
