@@ -975,3 +975,76 @@ optional. These runs cannot isolate an effect of path length on timing.
 6.85 微秒。可选布局在两次复测中都缩短了首编，但完整编译第二次都变慢，
 前五次累计一组慢、一组快。继续保留为实验选项。两次复测无法单独确定路径
 长度对时间的影响。
+
+### Group the call reader's string helpers · 收拢读取调用时用到的字符串函数
+
+In the two-pass experiment the reader calls string helpers outside the
+original group. The link map contains several copies. Append only
+`trim_matches` and `trim_end_matches` from the object containing
+`syntax::Calls::next`, keeping the order of the other functions. The two
+bodies added 840 bytes to the selection. On arm64 macOS with Rust 1.92.0
+the same 52 functions covered five 16 KiB pages before and four after.
+The two ordered release files were both 3,834,272 bytes. Default builds
+and the single-pass driver are unchanged.
+
+两次链接实验按链接映射中的目标文件区分同名函数，只把调用读取器所在文件的
+两份空白处理函数追加到排序表，原有函数顺序不变。在上述环境，新增范围共
+840 字节，相同 52 个函数覆盖的 16 KiB 页由 5 页减至 4 页。两份排序后的
+发布程序大小相同。普通构建和单次链接驱动保持原样。
+
+Run in a clean checkout with the existing fixture, using an existing scratch
+directory. Each command compares the regular layout with the grouped one.
+Rebuild [6561b0c](https://github.com/coderneme/mica/tree/6561b0ce757e50fa8c8fa77b11d618e0229cdf01)
+at the same path for the previous selection. Do not subtract medians across runs.
+
+在干净检出中用原示例和已有临时目录运行。每条命令比较普通版和排序版。
+复测旧选择时在相同路径使用上述提交。不要直接相减不同轮次的中位数。
+
+```sh
+for mode in whole plan prepared
+do
+    python3 scripts/compile/layout.py "$mode" --scratch "$SCRATCH" --fixed-path --remap-source
+done
+```
+
+**Incremental effect of the two helpers · 仅比较增加两个函数前后**
+
+For this table, compare the two ordered binaries directly. In each source
+root link both orders from the same map. Reverse build order in the second
+root. Each group covers all 16 ordered predecessor/current pairs of the four
+files after one seed. For the copy controls replace the two builds of each
+version with two copies of that version from one root. Keep first file use
+separate. Reverse the sequences in alternate batches. Take the median of
+30 within-group differences per row (six batches of five). Each process
+uses the 48 independent compiles described above. Negative means faster, in µs.
+
+下表直接比较两种排序版。每个源码目录从同一映射生成新旧两版，第二目录
+反序构建。副本对照中每版只用指定目录的产物，各复制两份。文件首用单列。
+每组先设前序，再覆盖四个文件的 16 种有向相邻组合。六批各五组，隔批反序。
+每组内分别求两版均值，新减旧，再对 30 个差取中位数。单位微秒，负数较快。
+
+| Builds · 构建 | Stage · 阶段 | First · 首次 | Second · 第二次 | Later · 后续 | 1–5 | 1–16 | 1–48 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Both roots · 两目录 | Plan · 计划 | −0.248 | +0.026 | −0.010 | −0.636 | −1.164 | −1.587 |
+| Copies 1 · 副本一 | Plan · 计划 | +0.120 | −0.094 | 0.000 | +0.166 | −0.874 | −0.472 |
+| Copies 2 · 副本二 | Plan · 计划 | −0.253 | +0.148 | −0.010 | −0.891 | −0.755 | −2.226 |
+| Both roots · 两目录 | Whole · 完整 | −3.193 | +0.440 | −0.005 | −4.451 | −6.149 | −4.776 |
+| Copies 1 · 副本一 | Whole · 完整 | −3.088 | −1.034 | −0.013 | −5.951 | −6.388 | −5.243 |
+| Copies 2 · 副本二 | Whole · 完整 | −3.078 | +1.833 | +0.005 | −2.693 | −6.445 | −5.586 |
+
+The first whole compile improved in 29, 29 and 28 groups out of 30.
+First plan time did not consistently improve. In the experimental
+single-pass order, 48 plans took 1.673 µs longer in total. Its two-root
+whole difference was −2.589 µs with a range of −6.056 to +1.548 µs
+(10th to 21st of 30 paired differences). Keep the existing single pass.
+bbench 0.1.0 found the 48-compile comparisons restricted to same-file
+predecessors inconclusive. Timing samples have no individual output hashes.
+Separately, Blood 0.0.30 checked 60 plans and 114 outputs and diagnostics
+between the two ordered builds, including 70 expected rejections. All matched.
+
+三组对照中完整首编分别有 29、29、28 组更快。首计划未稳定改善。单次链接
+实验的 48 次计划累计多 1.673 微秒，完整编译累计少 2.589 微秒，30 个配对差的
+第 10 至 21 项为 −6.056 至 +1.548 微秒，保留原单次链接方案。仅取前序沿用
+同一文件的组，bbench 对完整 48 次未判胜。计时样本无逐次输出摘要。
+另用 Blood 核对两次链接的新旧版，60 个计划和 114 条输出与诊断逐字节相同，
+含 70 个预期拒绝。

@@ -29,6 +29,9 @@ def prefix(path):
 
 WANTED = tuple(prefix(path) for path in FRONT_END)
 STEP = prefix("Predicates.step")
+CALLS = prefix("syntax.Calls.next")
+STR = b"__ZN4core3str21_$LT$impl$u20$str$GT$"
+TRIMS = (STR + b"12trim_matches17h", STR + b"16trim_end_matches17h")
 
 
 def plan_name(raw):
@@ -48,8 +51,16 @@ def check_names(symbols, source="symbols"):
             raise ValueError(f"missing {path} in compiler {source}, check the Rust version")
 
 
-def plan_symbols(link_map):
+def plan_symbols(link_map, *, include_trims=True):
     symbols = {}
+    readers = set()
+    trims = []
+
+    def add(name, position):
+        if name in symbols:
+            raise ValueError("ambiguous Rust symbol in link map")
+        symbols[name] = position
+
     # Literal data in a link map may not be UTF-8. Only decode matching symbol lines.
     records = link_map.read_bytes().split(b"# Symbols:\n", 1)
     if len(records) != 2:
@@ -57,13 +68,24 @@ def plan_symbols(link_map):
     for line in records[1].split(b"# Dead Stripped Symbols:", 1)[0].split(b"\n"):
         location, _, raw = line.partition(b"] ")
         name = plan_name(raw)
-        if not name:
+        if not name and not (include_trims and raw.startswith(TRIMS)):
             continue
-        address, size, _ = location.split(b"\t", 2)
-        if int(size, 16):
-            if name in symbols:
-                raise ValueError("ambiguous Rust symbol in link map")
-            symbols[name] = (int(address, 16), int(size, 16))
+        address, size, obj = location.split(b"\t", 2)
+        if not int(size, 16):
+            continue
+        position = int(address, 16), int(size, 16)
+        if not name:
+            trims.append((obj, raw.decode("ascii").split(".llvm.", 1)[0], position))
+            continue
+        if name.startswith(CALLS):
+            readers.add(obj)
+        add(name, position)
+
+    # Several objects define string helpers. Append only the copies emitted
+    # with the call reader, preserving the order of the plan functions.
+    for obj, name, position in trims:
+        if obj in readers:
+            add(name, position)
     check_names(symbols, "map")
     return symbols
 
@@ -105,7 +127,7 @@ def collect(tmp, mode, *, single_pass=False, remap_source=False):
         elapsed = time.monotonic_ns() - start
         tools[key] = tmp / key
         shutil.copy2(target / "release/mica", tools[key])
-        found = plan_symbols(link_map)
+        found = plan_symbols(link_map, include_trims=not single_pass)
         orders[key] = sorted(found, key=found.get)
         sizes = {name: size for name, (_, size) in found.items()}
         if not builds:
