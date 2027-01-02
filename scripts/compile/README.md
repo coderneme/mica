@@ -1728,3 +1728,97 @@ about trends. RSS excludes the simultaneous sum across build processes.
 计入初次检查和最终释放。共享修改把每次重查的函数体和测试体从 65 个减至 6 个，单入口测试改名从 15 个减至 1 个。
 共享修改两轮各 24 对均更快，额外堆峰值不变。单入口改名仍有明显波动。
 混合修改两轮方向相反，整批替换略慢，局部修改序列的堆峰值有所增加。默认首编未证实提速。
+
+### Sharing syntax between entries
+
+We compared [24bee5d](https://github.com/coderneme/mica/tree/24bee5da09031bb31918710308286f048c5a9238)
+with [explicit syntax sharing](../../docs/apps/README.md#recheck-application-sources-in-a-rust-process).
+Use the in-memory timing boundary above, one checker per entry. Follow the
+[six-entry test](../../tests/app_check.rs) in order. The first checker supplies
+`rules.mica` to the other five and `state.mica` to entries two and three.
+The fourth supplies `calendar.mica` to the last two. Use a fixed array of
+up to two bindings per call. The baseline uses `check` with the same complete
+source maps. Time the whole sequence including the first checks and final
+drop. Build with Rust 1.92.0 in release mode on macOS arm64. Run 24 pairs,
+alternating which version goes first. Build both again in reverse order
+and repeat. Times are per sequence in µs. Changes are paired medians.
+
+| Six-entry sequence | Parses, old → new | First change | Rebuilt medians, old → new | Rebuilt change |
+|---|---:|---:|---:|---:|
+| Original once | 23 → 14 | -140.9 | 643.0 → 516.3 | -124.7 |
+| Original 16 times | 23 → 14 | -146.0 | 692.5 → 559.2 | -126.5 |
+| Shared edits | 113 → 29 | -705.7 | 1,525.5 → 884.2 | -639.2 |
+| Local renames | 38 → 29 | -159.3 | 1,084.6 → 960.6 | -129.5 |
+| Combined | 79 → 30 | -445.3 | 1,375.4 → 983.9 | -386.8 |
+
+Shared and local use the alternating sequences above. Combined repeats
+(shared edit, original, local rename, shared edit) four times. Counts are
+submitted modules minus reported skips, cross-checked by source and binding.
+All five sequences improved in every pair. The unchanged and local rows
+include savings from the initial checks. For shared edits bbench's ratio
+intervals were 1.744–1.772 and 1.701–1.745. Separate allocator traces showed
+25,094 → 9,560 requests, 584,322 → 394,256 bytes of peak heap above preloaded
+inputs and 606,728 → 403,359 bytes retained by six checkers before drop.
+Maximum process RSS in the rebuilt pairs was 4,672 → 4,512 KiB.
+
+<details>
+<summary>Shared edits, individual paired times in nanoseconds (old first in odd rounds)</summary>
+
+```csv
+round,old,new,rebuilt_old,rebuilt_new
+1,1579833,905666,1520125,872334
+2,1646209,904375,1530833,877458
+3,1614208,1046792,1524583,896417
+4,1623167,967000,1526917,872000
+5,1635333,936250,1507792,906708
+6,1649458,933084,1525084,884166
+7,1632875,936334,1525458,896583
+8,1656500,943917,1533791,882667
+9,1613458,973042,1527958,896792
+10,1671334,911583,1538000,872833
+11,1629541,931000,1544208,874417
+12,1614042,875958,1523292,908167
+13,1662958,938459,1520250,900458
+14,1653375,927500,1516125,865417
+15,1676209,962375,1519458,904583
+16,1646500,928250,1528250,892666
+17,1679959,976750,1533958,898333
+18,1624917,890291,1542875,861417
+19,1649291,941083,1525458,876375
+20,1610125,923750,1521750,884250
+21,1629292,946250,1522834,895042
+22,1673125,930833,1534625,875416
+23,1592792,905208,1522125,894667
+24,1602125,914250,1533125,877875
+```
+
+</details>
+
+For the single-entry decision sequences we found no consistent speedup.
+On edits, the paired change was -1.3 then +5.4 µs, retained heap increased
+80 bytes and rebuilt peak RSS rose from 2,624 to 2,720 KiB. A prototype
+kept entire obsolete bodies until the end of an edit. Releasing them before
+reparsing cut the added peak heap from 10,660 to 80 bytes on this sequence.
+
+Using the same Rust build controls as above, clean release CLI elapsed time
+was 19.03 → 18.99 s, CPU 58.88 → 58.79 s, maximum single-process RSS
+514.83 → 518.11 MiB and both binaries were 3,834,240 bytes. Clean debug
+library builds took 7.61 → 7.43 s, incremental rebuilds 185.5 → 211.9 ms
+and 185.4 → 190.0 ms on restoration. These single build pairs are descriptive.
+The separate single-file `whole` probe showed -3.78 µs on the first compile
+and -4.37 µs over 48 (median absolute deviations 2.65 and 11.90 µs).
+The default CLI has no cross-entry sharing. This one comparison cannot
+attribute a default speedup to the change.
+
+Blood separately compared 48 six-entry and 32 decision checks against full
+recompilation, plus 32 CLI output and diagnostic comparisons. The existing
+19 tests passed for both the original and equivalent edit. A query template
+prepared against a different parameter record can hide a type mismatch.
+Modules containing `matched()` always prepare their own queries per entry.
+
+### 跨入口共享解析
+
+按[六入口回归](../../tests/app_check.rs)的顺序显式指定共享文件。每个入口独立核对类型、导入和静态影响。
+首次共 23 个文件绑定，实际解析 14 次。连续 16 版共享修改从 113 次解析降至 29 次，独立重建后整轮中位用时从
+1.53 降至 0.88 毫秒，六个检查器合计少留存 203,369 字节。计入首轮和最终释放。单入口无稳定提速，
+编辑时额外留存 80 字节。Rust 增量重编在这次对照中较慢。上述收益限于宿主明确复用的跨入口检查。

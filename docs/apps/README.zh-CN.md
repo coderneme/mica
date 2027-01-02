@@ -1041,7 +1041,7 @@ fn main() {
 ```
 
 `Ok(n)` 表示跳过解析的模块数。源码完全相同时沿用上次成功的检查。
-有修改时重新解析改动的模块，核对入口及能力声明，再按声明名称顺序重查变动的函数体和测试体。
+单独使用 `check` 时重新解析改动的模块，核对入口及能力声明，再按声明名称顺序重查变动的函数体和测试体。
 重新解析的函数体或测试体若含 `matched()`，即使内容未变，也要重新准备查询模板。未改模块保留未绑定查询。
 
 文件集合、导入关系或非测试声明的名称、所属模块、签名（含记录字段）变化时完整重编。
@@ -1050,9 +1050,28 @@ fn main() {
 
 每套入口及模块绑定使用独立检查器。`impact(file, symbol)` 只返回该入口内的静态依赖，`None` 表示指定文件中没有该符号或检查未通过。共享文件的关联范围由宿主逐入口汇总。见[六入口回归](../../tests/app_check.rs)中的绑定和测试名单。
 
-需要释放项目或独立全量核对时，丢弃检查器。
+若两个入口绑定同一个模块，宿主可指定复用另一入口上次检查成功的**解析结果**。
+仍须分别提供两个入口的完整源码。例如，上述回归的前两个入口可以这样检查。
+
+```rust
+booking.check(booking_files)?;
+let reused = transactions.check_with(
+    transaction_files,
+    &[("rules.mica", &booking), ("state.mica", &booking)],
+)?;
+assert_eq!(reused, 2); // 两个检查器起初都为空。
+```
+
+文件名和源码字节都相同时才允许共享。接收方独立解析导入关系、检查类型并计算静态影响。
+源码不符、缺少依赖或名称冲突时，回到原解析流程。`main.mica`、`tests.mica` 以及含
+`matched()` 的模块不跨入口共享。查询模板需要按当前入口的参数记录校验。
+重复指定同名文件时取首项。列表超过 32 项时不共享。复用前仍检查原模块数量与总字节限制。
+
+返回值计入跨入口跳过的解析。调用结束后不保留对另一检查器的引用。
+两边可独立更新或释放，最后一个持有者释放时才回收共享声明。
+独立全量核对时，用新检查器调用 `check`。
 见[测量结果](../../scripts/compile/README.md#checking-edits-in-memory)。
 
 ```sh
-cargo test --offline --locked -p mica-runtime --no-default-features --features app-check --lib --test app_check -- app_check::tests shared_symbol_across_explicit_entries
+cargo test --offline --locked -p mica-runtime --no-default-features --features app-check --lib --test app_check -- app_check::tests shared_symbol_across_explicit_entries shared_modules_keep_entry_local_diagnostics
 ```

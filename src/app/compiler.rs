@@ -13,6 +13,9 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use syntax::*;
 
+type Def = std::rc::Rc<Declaration>;
+type Shared<'a> = &'a [(&'a str, &'a Checker)];
+
 include!("diagnostic.rs");
 
 type Sources = BTreeMap<String, String>;
@@ -31,7 +34,21 @@ impl Checker {
     /// Returns the number of modules that did not need parsing, or the first
     /// static diagnostic as JSON. An error clears the session.
     pub fn check(&mut self, files: BTreeMap<String, String>) -> std::result::Result<usize, Value> {
-        let (project, reused) = compile(&files, self.last.take())
+        self.check_with(files, &[])
+    }
+
+    /// Like [Self::check], with optional syntax from other successful entries.
+    /// For each common module supply its logical filename and a source checker.
+    /// The first binding wins. Lists longer than 32 disable cross-entry reuse.
+    /// Always supply the complete files. Only identical source can be shared.
+    /// Type checking, imports, diagnostics and impact are local to this entry.
+    /// The count includes modules that used another entry's syntax.
+    pub fn check_with(
+        &mut self,
+        files: BTreeMap<String, String>,
+        shared: &[(&str, &Checker)],
+    ) -> std::result::Result<usize, Value> {
+        let (project, reused) = compile(&files, self.last.take(), shared)
             .map_err(|fault| serde_json::to_value(fault).expect("serializable diagnostic"))?;
         self.last = Some((files, project));
         Ok(reused)
@@ -51,7 +68,47 @@ impl Checker {
     }
 }
 
-fn compile(files: &Sources, last: Option<(Sources, Project)>) -> Result<(Project, usize)> {
+// Only immutable syntax may cross entries. In particular, a matched()
+// has a cell for a template checked against this project's parameter types.
+fn share(project: &mut Project, files: &Sources, name: &str, shared: Shared<'_>) -> bool {
+    if shared.is_empty() || shared.len() > 32 || matches!(name, "main.mica" | "tests.mica") {
+        return false;
+    }
+    let Some((sources, other)) = shared
+        .iter()
+        .find(|(file, _)| *file == name)
+        .and_then(|(_, checker)| checker.last.as_ref())
+    else {
+        return false;
+    };
+    if sources.get(name) != Some(&files[name]) {
+        return false;
+    }
+    let imports = &other.imports[name];
+    let defs = other
+        .defs
+        .iter()
+        .filter(|(_, d)| d.pos.file.as_str() == name);
+    // Reparse missing imports or collisions for their original error positions.
+    if imports.iter().any(|dep| !files.contains_key(dep))
+        || defs
+            .clone()
+            .any(|(id, d)| d.deps.contains("matched") || project.defs.contains_key(id))
+    {
+        return false;
+    }
+    project.imports.insert(name.to_owned(), imports.clone());
+    project
+        .defs
+        .extend(defs.map(|(k, d)| (k.clone(), d.clone())));
+    true
+}
+
+fn compile(
+    files: &Sources,
+    last: Option<(Sources, Project)>,
+    shared: Shared<'_>,
+) -> Result<(Project, usize)> {
     let start = Pos::start("main.mica");
     if files.len() > 32 {
         return Err(start.error("E_LIMIT", "at most 32 modules"));
@@ -71,10 +128,10 @@ fn compile(files: &Sources, last: Option<(Sources, Project)>) -> Result<(Project
                 .map(|(name, _)| name.as_str())
                 .collect();
             drop(prev);
-            if let Some(checked) = refresh(&mut project, files, &dirty) {
-                checked?;
+            if let Some(result) = refresh(&mut project, files, &dirty, shared) {
+                let reused = result?;
                 project.bytes = bytes;
-                return Ok((project, files.len() - dirty.len()));
+                return Ok((project, reused));
             }
         }
     }
@@ -83,30 +140,49 @@ fn compile(files: &Sources, last: Option<(Sources, Project)>) -> Result<(Project
         bytes,
         ..Project::default()
     };
+    let mut reused = 0;
+    // Delay missing-module errors until their ordinary place in import order.
+    let resolve = |name: String, at: Pos| {
+        if files.contains_key(&name) {
+            Ok(name)
+        } else {
+            Err(at.error("E_MODULE", format!("cannot find module {name}")))
+        }
+    };
     let mut todo = Vec::new();
     if files.contains_key("tests.mica") {
-        todo.push(("tests.mica".to_owned(), Pos::start("tests.mica")));
+        todo.push(Ok("tests.mica".to_owned()));
     }
-    todo.push(("main.mica".to_owned(), start.clone()));
-    while let Some((name, at)) = todo.pop() {
+    todo.push(resolve("main.mica".to_owned(), start.clone()));
+    while let Some(item) = todo.pop() {
+        let name = item?;
         if project.imports.contains_key(&name) {
             continue;
         }
-        let text = files
-            .get(&name)
-            .ok_or_else(|| at.error("E_MODULE", format!("cannot find module {name}")))?;
-        todo.extend(project.parse(&name, text)?);
+        if share(&mut project, files, &name, shared) {
+            reused += 1;
+            todo.extend(project.imports[&name].iter().cloned().map(Ok));
+        } else {
+            let imports = project.parse(&name, &files[&name])?;
+            todo.extend(imports.into_iter().map(|(n, at)| resolve(n, at)));
+        }
     }
     if let Some(name) = files.keys().find(|n| !project.imports.contains_key(*n)) {
         return Err(start.error("E_MODULE", format!("selected file {name} is not imported")));
     }
     project.check()?;
-    Ok((project, 0))
+    Ok((project, reused))
 }
 
 // None requests a full parse in import order. In particular, a duplicate
 // discovered while reparsing one file may belong to a later file.
-fn refresh(project: &mut Project, files: &Sources, dirty: &[&str]) -> Option<Result<()>> {
+fn refresh(
+    project: &mut Project,
+    files: &Sources,
+    dirty: &[&str],
+    shared: Shared<'_>,
+) -> Option<Result<usize>> {
+    let mut reused = files.len() - dirty.len();
     if dirty.len() == files.len() {
         return None;
     }
@@ -118,14 +194,19 @@ fn refresh(project: &mut Project, files: &Sources, dirty: &[&str]) -> Option<Res
         if !dirty.contains(&def.pos.file.as_str()) {
             return true;
         }
+        // Release the old body before parsing its replacement. Other entries
+        // may still own the declaration, in which case leave it untouched.
+        let (signature, source) = match Def::get_mut(def) {
+            Some(d) => (
+                std::mem::take(&mut d.signature),
+                std::mem::take(&mut d.source),
+            ),
+            None => (def.signature.clone(), def.source.clone()),
+        };
         if def.test {
-            tests.insert(std::mem::take(&mut def.source), def.pos.file.clone());
+            tests.insert(source, def.pos.file.clone());
         } else {
-            prior.push((
-                def.pos.file.clone(),
-                std::mem::take(&mut def.signature),
-                std::mem::take(&mut def.source),
-            ));
+            prior.push((def.pos.file.clone(), signature, source));
         }
         false
     });
@@ -134,7 +215,11 @@ fn refresh(project: &mut Project, files: &Sources, dirty: &[&str]) -> Option<Res
     }
     for &name in dirty {
         let imports = project.imports.remove(name)?;
-        project.parse(name, &files[name]).ok()?;
+        if share(project, files, name, shared) {
+            reused += 1;
+        } else {
+            project.parse(name, &files[name]).ok()?;
+        }
         if project.imports[name] != imports {
             return None;
         }
@@ -165,7 +250,11 @@ fn refresh(project: &mut Project, files: &Sources, dirty: &[&str]) -> Option<Res
     if prior.next().is_some() {
         return None;
     }
-    Some(project.check_definitions(pending.iter().copied()))
+    Some(
+        project
+            .check_definitions(pending.iter().copied())
+            .map(|()| reused),
+    )
 }
 
 #[cfg(test)]
@@ -241,6 +330,37 @@ mod tests {
         assert_eq!(fault["code"], "E_MODULE");
         assert_eq!(fault["file"], "tests.mica");
         assert_eq!(fault, Checker::default().check(files).unwrap_err());
+    }
+
+    #[test]
+    fn a_shared_query_must_check_the_receiving_parameter_record() {
+        let filter = "record Filter { minimum: int }";
+        let audit = MAIN
+            .replace("needs stdin;", "import filters;")
+            .replace(filter, "")
+            .replace("fn main(", "fn review(");
+        let mut files = Sources::from([
+            (
+                "main.mica".into(),
+                "needs stdin; import audit; fn main(r: Request) -> Review { return review(r); }"
+                    .into(),
+            ),
+            ("audit.mica".into(), audit),
+            ("filters.mica".into(), filter.into()),
+        ]);
+        let mut donor = Checker::default();
+        donor.check(files.clone()).unwrap();
+        let shared = [("audit.mica", &donor)];
+        let mut receiver = Checker::default();
+        files.insert(
+            "filters.mica".into(),
+            "record Filter { minimum: int, extra: int = 0 }".into(),
+        );
+        let error = receiver.check_with(files.clone(), &shared).unwrap_err();
+        assert_eq!(error["code"], "E_SCAN");
+        assert_eq!(error, Checker::default().check(files.clone()).unwrap_err());
+        files.insert("filters.mica".into(), filter.into());
+        assert_eq!(receiver.check_with(files, &shared), Ok(0));
     }
 
     #[test]

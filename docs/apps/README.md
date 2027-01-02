@@ -1042,7 +1042,7 @@ fn main() {
 ```
 
 `Ok(n)` counts modules whose parsing was skipped. Identical input reuses the last
-successful check. For edits the checker reparses changed modules. It checks the
+successful check. On its own, `check` reparses changed modules. It checks the
 entry and capabilities, then rechecks changed bodies in declaration name order.
 A reparsed body containing `matched()` also needs a new query template, even
 if that body is unchanged. Unchanged modules keep their unbound queries.
@@ -1056,9 +1056,34 @@ the static diagnostic as JSON and clears the session.
 
 Use one checker per entry and module binding. `impact(file, symbol)` reports only that entry's static dependencies. `None` means the symbol is unavailable at this origin or checking failed. The host must query every entry bound to a shared file. See the [six-entry regression](../../tests/app_check.rs) for the exact file and test sets.
 
-Drop the checker to release the project or check independently. See the
+When two entries bind the same module, the host can share **parsed declarations**
+from the other entry's last successful check. Both file maps still contain
+the complete source for their entry. For example, given two checkers and the
+file maps for the first two entries in the regression above, use
+
+```rust
+booking.check(booking_files)?;
+let reused = transactions.check_with(
+    transaction_files,
+    &[("rules.mica", &booking), ("state.mica", &booking)],
+)?;
+assert_eq!(reused, 2); // Both checkers started empty.
+```
+
+Only name and byte matches are eligible. The receiver resolves imports,
+checks types and computes impact in its own project. It parses normally
+on a mismatch, a missing dependency or a collision. Entry and test files
+(`main.mica`, `tests.mica`) and modules containing `matched()` never share
+syntax across entries. A prepared query depends on the local parameter
+record. The first binding for a filename wins. More than 32 bindings disable
+sharing. All original module and byte limits apply before reuse.
+
+The returned count includes shared parses. No references to the other
+checker survive the call. Each checker can be updated or dropped independently.
+The declarations live until their last owner releases them. For an independent
+full check, call `check` on a new checker. See the
 [measurements](../../scripts/compile/README.md#checking-edits-in-memory).
 
 ```sh
-cargo test --offline --locked -p mica-runtime --no-default-features --features app-check --lib --test app_check -- app_check::tests shared_symbol_across_explicit_entries
+cargo test --offline --locked -p mica-runtime --no-default-features --features app-check --lib --test app_check -- app_check::tests shared_symbol_across_explicit_entries shared_modules_keep_entry_local_diagnostics
 ```

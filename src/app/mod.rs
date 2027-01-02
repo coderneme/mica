@@ -14,6 +14,9 @@ use std::{
 };
 use syntax::*;
 
+// Only the in-memory checker shares parsed declarations between entries.
+type Def = Declaration;
+
 type Result<T> = std::result::Result<T, Box<Fault>>;
 // Outside the import grammar, so application code cannot depend on an external test.
 const SUITE: &str = "@suite.mica";

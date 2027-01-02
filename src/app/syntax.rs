@@ -59,7 +59,7 @@ pub(super) struct Project {
     pub bytes: usize,
 }
 
-pub(super) struct Def {
+pub(super) struct Declaration {
     pub pos: Pos,
     pub signature: String,
     pub source: String,
@@ -70,7 +70,7 @@ pub(super) struct Def {
     pub test: bool,
 }
 
-impl Def {
+impl Declaration {
     pub fn record(&self) -> bool {
         self.result.is_empty()
     }
@@ -553,7 +553,7 @@ impl Project {
             };
             let sig_end = p.end;
             let body = if record { vec![] } else { p.block(0)? };
-            let def = Def {
+            let def = Declaration {
                 signature: src[start..sig_end].into(),
                 source: src[start..p.end].into(),
                 pos,
@@ -563,7 +563,7 @@ impl Project {
                 body,
                 deps: std::mem::take(&mut p.deps),
             };
-            self.defs.insert(name, def);
+            self.defs.insert(name, Def::from(def));
         }
         let names = self.imports.entry(file.into()).or_default();
         for name in imports.keys() {

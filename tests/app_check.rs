@@ -27,9 +27,18 @@ fn snapshot(entry: &str, support: &str) -> Files {
 }
 
 fn compare(checker: &mut Checker, files: &Files, expected: Option<usize>) {
+    compare_with(checker, files, expected, &[]);
+}
+
+fn compare_with(
+    checker: &mut Checker,
+    files: &Files,
+    expected: Option<usize>,
+    shared: &[(&str, &Checker)],
+) {
     let mut fresh = Checker::default();
     let reference = fresh.check(files.clone());
-    let got = checker.check(files.clone());
+    let got = checker.check_with(files.clone(), shared);
     assert_eq!(got.as_ref().ok().copied(), expected);
     assert_eq!(got.err(), reference.err());
     assert_eq!(
@@ -125,4 +134,73 @@ fn shared_symbol_across_explicit_entries() {
         compare(&mut checker, &files, kept);
         assert_eq!(checker.impact("rules.mica", "conflicts"), Some(impact));
     }
+
+    // Hosts supply each binding. The first entry parses rules and state;
+    // the fourth is the first to parse calendar. No folder scanning.
+    let mut sessions: Vec<_> = entries.iter().map(|_| Checker::default()).collect();
+    for (revision, changed) in [false, true, false].into_iter().enumerate() {
+        for (i, &(entry, support, tests)) in entries.iter().enumerate() {
+            let mut files = snapshot(entry, support);
+            if changed {
+                let text = files.get_mut("rules.mica").unwrap();
+                *text = text.replace("a.start - b.end < gap", "gap > a.start - b.end");
+            }
+            let (prior, current) = sessions.split_at_mut(i);
+            let mut shared = Vec::new();
+            if i > 0 {
+                shared.push(("rules.mica", &prior[0]));
+                if i < 3 {
+                    shared.push(("state.mica", &prior[0]));
+                } else if i > 3 {
+                    shared.push(("calendar.mica", &prior[3]));
+                }
+            }
+            let reused = if revision == 0 {
+                shared.len()
+            } else {
+                files.len() - usize::from(i == 0)
+            };
+            compare_with(&mut current[0], &files, Some(reused), &shared);
+            let report = current[0].impact("rules.mica", "conflicts").unwrap();
+            assert_eq!(report["tests"], serde_json::json!(tests), "{entry}");
+        }
+    }
+}
+
+#[test]
+fn shared_modules_keep_entry_local_diagnostics() {
+    let state = "apps/booking/state.mica";
+    let mut donor = Checker::default();
+    donor.check(snapshot("apps/booking", state)).unwrap();
+    let mut receiver = Checker::default();
+    let files = snapshot("transactions", state);
+    let shared = [("state.mica", &donor), ("rules.mica", &donor)];
+
+    // Same basename, different bytes. The shared state still needs a type
+    // check against the receiving entry's version of rules.
+    let mut wrong = files.clone();
+    let rules = wrong.get_mut("rules.mica").unwrap();
+    *rules = rules
+        .replace(
+            "fn present(active: [Op], id: text)",
+            "fn present(active: [Op], key: text)",
+        )
+        .replace("saved.id == id", "saved.id == key");
+    compare_with(&mut receiver, &wrong, Some(1), &shared);
+    // A caller in state.mica depends on the public name, not its parameter spelling.
+    let rules = wrong.get_mut("rules.mica").unwrap();
+    *rules = rules.replace("present(", "is_present(");
+    compare_with(&mut receiver, &wrong, None, &shared);
+    let mut missing = files.clone();
+    missing.remove("rules.mica");
+    compare_with(&mut receiver, &missing, None, &shared);
+    let mut duplicate = files.clone();
+    duplicate
+        .get_mut("main.mica")
+        .unwrap()
+        .push_str("\nrecord Op { id: int }");
+    compare_with(&mut receiver, &duplicate, None, &shared);
+    compare_with(&mut receiver, &files, Some(2), &shared);
+    drop(donor);
+    compare(&mut receiver, &files, Some(files.len()));
 }
