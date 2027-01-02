@@ -978,6 +978,10 @@ optional. These runs cannot isolate an effect of path length on timing.
 
 ### Group the call reader's string helpers · 收拢读取调用时用到的字符串函数
 
+Results in this section refer to [64d353c](https://github.com/coderneme/mica/tree/64d353c294875564b1dc9693a88c86e3968ed6aa). The next section covers the current driver.
+
+本节记录 64d353c 的实验，当前驱动见下一节。
+
 In the two-pass experiment the reader calls string helpers outside the
 original group. The link map contains several copies. Append only
 `trim_matches` and `trim_end_matches` from the object containing
@@ -1048,3 +1052,106 @@ between the two ordered builds, including 70 expected rejections. All matched.
 同一文件的组，bbench 对完整 48 次未判胜。计时样本无逐次输出摘要。
 另用 Blood 核对两次链接的新旧版，60 个计划和 114 条输出与诊断逐字节相同，
 含 70 个预期拒绝。
+
+### Reproduce the map order in one link · 一次链接复现映射排序
+
+The one-pass driver now reads each symbol's object and cold-function flag
+from Apple `nm -n -m -o -U`. It preserves input order within each class,
+puts cold functions last among plan symbols, then appends the call reader's
+string helpers. Ordinary Cargo builds do not use this driver.
+
+单次链接驱动现在从 Apple `nm` 读取目标文件和低频标记。同一类内保持输入
+顺序，先列普通计划函数，再列低频计划函数，最后追加调用读取器所在目标
+文件的空白处理函数。普通 Cargo 构建保持原样。
+
+Use the one-pass build command above for a release executable. To verify
+placement, compare the two experiments at the same path. Each invocation
+also builds an ordinary control. Build times for that control are separate
+from Mica compiler times.
+
+要生成发布程序，使用上文的单次构建命令。要核对实际布局，在相同路径
+逐条运行以下对照。每条命令都会另建普通版用于比较。
+
+```sh
+python3 scripts/compile/layout.py whole --scratch "$SCRATCH" --fixed-path --remap-source
+python3 scripts/compile/layout.py whole --scratch "$SCRATCH" --fixed-path --remap-source --single-pass
+```
+
+Check `builds.B.matches_map_order` in each report. It compares B's addresses
+in order with the selection derived from A, which can move helpers past
+cold functions. Compare B's `code_sha256` across reports for the same mode.
+Matching order alone does not establish identical instructions. The binary
+may have a different full digest even when the code sections match.
+
+两份报告里的 `builds.B.matches_map_order` 都应为真。它按地址核对 B 的实际
+次序与 A 的映射生成的排序表。排序表把辅助函数移到低频函数之后，可能和 A
+的地址次序不同。还需按模式比较两份报告里 B 的 `code_sha256`。即使代码段
+一致，完整程序的摘要仍可能不同。
+
+**Build cost · 构建成本**
+
+On arm64 macOS with Rust 1.92.0, the release binary and both compiler
+probes (plan and whole) matched the two-pass order for all 52 symbols.
+The code sections matched byte for byte. Full file digests differed.
+The two methods produced release binaries of 3,834,272 bytes.
+
+在 arm64 macOS 和 Rust 1.92.0 上，无计时发布版、计划计时版和完整编译计时版
+均复现了两次链接的 52 个函数次序。机器指令段逐字节相同，整文件摘要有别。
+两种方法的发布程序均为 3,834,272 字节。
+
+Two rounds used the same source path, empty targets, offline locked builds
+and four Cargo jobs. Each method rebuilt after one extra newline in
+`src/plan/syntax.rs`. Run the rows top to bottom, then bottom to top.
+Times sum only the Cargo invocations for one result, including the first
+build needed to produce the map. Peaks are the maximum single-process RSS
+across those invocations. Each cell gives the two rounds in order.
+
+同一源码路径，空目标目录起步，离线、锁定依赖、四个 Cargo 构建任务。每种
+方法完成干净构建后，在上述源文件末尾加一个换行并重编。第一轮顺序如表，
+第二轮反向。每格按轮次排列。耗时只计取得一份结果所需的 Cargo 命令，含
+生成映射的第一次构建。峰值取各次命令的最高单进程 RSS。
+
+| Method · 方案 | Clean s · 干净 | Rebuild s · 重编 | Clean MiB · 干净 | Rebuild MiB · 重编 |
+| --- | ---: | ---: | ---: | ---: |
+| Two passes · 两次 | 27.363 / 25.840 | 19.915 / 19.143 | 515.92 / 518.28 | 526.41 / 525.91 |
+| New one pass · 新单次 | 19.567 / 18.447 | 12.107 / 11.568 | 516.12 / 517.19 | 525.66 / 527.50 |
+| Previous one pass · 旧单次 | 19.357 / 19.439 | 12.233 / 12.213 | 515.95 / 515.97 | 526.06 / 526.73 |
+
+Skipping the extra build saved 7.39–7.80 s from clean targets. Two rounds
+do not show a consistent peak memory saving or a clean build win over
+the previous one-pass driver.
+
+省去第二次构建后，干净构建节约 7.39 至 7.80 秒。与旧单次驱动相比，
+干净构建一轮慢、一轮快。两轮没有显示稳定的峰值内存收益。
+
+**Compilation from memory · 从内存源码开始编译**
+
+Compared with the [previous one-pass driver](https://github.com/coderneme/mica/tree/64d353c294875564b1dc9693a88c86e3968ed6aa),
+the first whole compile improved in 28, 26 and 25 of 30 groups. The same
+fixture, four-file protocol and units as in the previous section apply.
+Positive values mean slower. Each comparison used separate plan and whole
+timers. The last row holds the code section fixed and changes the build method.
+
+沿用上一节的样例和四文件配对方法，分别构建计划计时和完整计时程序。
+前三行比较新旧单次驱动。每行 30 组，完整首编分别有 28、26、25 组更快。
+末行比较单次和两次链接，代码段相同。单位微秒，正数较慢。
+
+| Comparison · 对照 | First plan · 首计划 | Plans 1–48 · 计划累计 | First whole · 完整首编 | Whole 1–5 | Whole 1–16 | Whole 1–48 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Both roots · 两目录 | +0.138 | −1.625 | −2.625 | −2.149 | −3.122 | −4.831 |
+| Copies 1 · 副本一 | +0.182 | −0.662 | −2.521 | +0.893 | −3.796 | −10.068 |
+| Copies 2 · 副本二 | +0.091 | −1.586 | −3.510 | −3.979 | −0.439 | −3.885 |
+| One minus two passes · 单次减两次 | +0.515 | −0.494 | +0.146 | +0.419 | −1.817 | −6.197 |
+
+The first plan did not improve. Even with matching code, 48 whole compiles
+differed by 6.197 µs. Treat the cumulative differences cautiously. bbench
+0.1.0 found the same-file comparisons inconclusive for 48 whole compiles.
+Timing samples lack individual output hashes. Blood 0.0.30 separately
+compared the new binary with both references. The same 60 plans and 114
+output and diagnostic records matched byte for byte, including 70 expected
+rejections.
+
+首计划没有提速。相同代码段的对照也出现 6.197 微秒的累计差，解读累计
+结果时要保留这一波动。bbench 对前序沿用同文件的完整 48 次比较未判胜。
+计时样本没有逐次输出摘要。另用 Blood 将新版分别与旧单次版、两次链接版
+对照，同一批 60 个计划和 114 条输出与诊断均逐字节相同，含 70 个预期拒绝。

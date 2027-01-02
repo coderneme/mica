@@ -9,6 +9,22 @@ import tempfile
 import layout
 
 
+def object_entries(output):
+    # Apple nm -o prefixes each record with the object path. -m exposes
+    # the cold-function flag that moves code to the end of the text section.
+    cold = []
+    for line in output.splitlines():
+        obj, _, record = line.rpartition(b": ")
+        attributes, _, raw = record.rpartition(b" ")
+        if not obj or b"(__TEXT,__text)" not in attributes:
+            continue
+        if b"[cold func]" in attributes:
+            cold.append((obj, raw, None))
+        else:
+            yield obj, raw, None
+    yield from cold
+
+
 def link(args):
     if platform.system() != "Darwin" or platform.machine() != "arm64":
         raise SystemExit("plan-cc requires macOS on arm64")
@@ -17,8 +33,8 @@ def link(args):
     objects = [arg for arg in args if arg.endswith(".o") and ".mica_engine-" in Path(arg).name]
     if not objects:
         raise SystemExit("no Mica engine objects found, use the release profile with ThinLTO")
-    output = subprocess.check_output(["/usr/bin/nm", "-n", "-j", "-U", *objects])
-    names = dict.fromkeys(name for raw in output.splitlines() if (name := layout.plan_name(raw)))
+    output = subprocess.check_output(["/usr/bin/nm", "-n", "-m", "-o", "-U", *objects])
+    names = dict.fromkeys(name for name, _ in layout.selected(object_entries(output)))
     layout.check_names(names)
     with tempfile.TemporaryDirectory() as tmp:
         order = Path(tmp) / "plan.order"

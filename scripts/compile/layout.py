@@ -51,41 +51,43 @@ def check_names(symbols, source="symbols"):
             raise ValueError(f"missing {path} in compiler {source}, check the Rust version")
 
 
-def plan_symbols(link_map, *, include_trims=True):
-    symbols = {}
+def selected(entries, *, include_trims=True):
+    """Keep plan order, then the string helpers emitted with the call reader."""
     readers = set()
     trims = []
+    for obj, raw, value in entries:
+        name = plan_name(raw)
+        if name:
+            if name.startswith(CALLS):
+                readers.add(obj)
+            yield name, value
+        elif include_trims and raw.startswith(TRIMS):
+            trims.append((obj, raw.decode("ascii").split(".llvm.", 1)[0], value))
+    for obj, name, value in trims:
+        if obj in readers:
+            yield name, value
 
-    def add(name, position):
-        if name in symbols:
-            raise ValueError("ambiguous Rust symbol in link map")
-        symbols[name] = position
 
+def map_entries(link_map):
     # Literal data in a link map may not be UTF-8. Only decode matching symbol lines.
     records = link_map.read_bytes().split(b"# Symbols:\n", 1)
     if len(records) != 2:
         raise ValueError("expected an Apple linker symbol map")
     for line in records[1].split(b"# Dead Stripped Symbols:", 1)[0].split(b"\n"):
         location, _, raw = line.partition(b"] ")
-        name = plan_name(raw)
-        if not name and not (include_trims and raw.startswith(TRIMS)):
+        if not raw.startswith((b"__ZN11mica_engine4plan", *TRIMS)):
             continue
         address, size, obj = location.split(b"\t", 2)
-        if not int(size, 16):
-            continue
-        position = int(address, 16), int(size, 16)
-        if not name:
-            trims.append((obj, raw.decode("ascii").split(".llvm.", 1)[0], position))
-            continue
-        if name.startswith(CALLS):
-            readers.add(obj)
-        add(name, position)
+        if int(size, 16):
+            yield obj, raw, (int(address, 16), int(size, 16))
 
-    # Several objects define string helpers. Append only the copies emitted
-    # with the call reader, preserving the order of the plan functions.
-    for obj, name, position in trims:
-        if obj in readers:
-            add(name, position)
+
+def plan_symbols(link_map, *, include_trims=True):
+    symbols = {}
+    for name, position in selected(map_entries(link_map), include_trims=include_trims):
+        if name in symbols:
+            raise ValueError("ambiguous Rust symbol in link map")
+        symbols[name] = position
     check_names(symbols, "map")
     return symbols
 
@@ -127,21 +129,26 @@ def collect(tmp, mode, *, single_pass=False, remap_source=False):
         elapsed = time.monotonic_ns() - start
         tools[key] = tmp / key
         shutil.copy2(target / "release/mica", tools[key])
-        found = plan_symbols(link_map, include_trims=not single_pass)
+        found = plan_symbols(link_map)
         orders[key] = sorted(found, key=found.get)
         sizes = {name: size for name, (_, size) in found.items()}
         if not builds:
             original = sizes
         elif sizes != original:
             raise ValueError("selected functions or sizes changed across builds")
-        if key == "A" and not single_pass:
-            order.write_text("".join(name + "\n" for name in found), encoding="ascii")
+        if key == "A":
+            requested = list(found)
+            if not single_pass:
+                order.write_text("".join(name + "\n" for name in requested), encoding="ascii")
         builds[key] = dict(sha256=noise.digest(tools[key]), build_ns=elapsed,
                            executable_bytes=tools[key].stat().st_size,
                            entries=len(found), selected_bytes=sum(sizes.values()),
                            **placement(found, page))
     # Compare actual linker order without publishing addresses or symbol names.
     indices = {name: i for i, name in enumerate(orders["A"])}
+    # A's map appends the reader's helpers after the plan functions.
+    # This requested order can differ from A's address order.
+    builds["B"]["matches_map_order"] = orders["B"] == requested
     builds["B"]["order_in_a"] = [indices[name] for name in orders["B"]]
     if builds["B"]["entry_pages"] >= builds["A"]["entry_pages"]:
         raise ValueError("the linker did not group function entries onto fewer pages")
