@@ -1947,3 +1947,56 @@ after a reused declaration.
 局部改名时，实际构造的声明从 215 个降到 80 个，整批堆峰不变，留存多 50 字节。
 单入口混合修改两次分别慢 1.87 和 4.81 微秒，计时区间没有给出确定结论。
 默认首编、整批替换和无修改复查也没有确定收益。
+
+### Tokenizing only the changed parts
+
+Compared with [8d115cf](https://github.com/coderneme/mica/tree/8d115cf424b67ea7fd51bfa3d3064efa675d2ff8),
+the in-memory checker now skips the lexer as well as the parser for intact
+declarations occupying whole lines. It still checks offsets and line numbers.
+A part that fails to parse triggers the normal full check, preserving the
+first diagnostic even when a later line has a lexical error. Run the
+[regressions](../../src/app/compiler.rs) and [six-entry comparison](../../tests/app_check.rs)
+with the optional checker enabled.
+
+```sh
+cargo test --locked --offline -p mica-runtime --no-default-features --features app-check \
+  --lib --test app_check -- app_check::tests shared_symbol_across_explicit_entries shared_modules_keep_entry_local_diagnostics
+```
+
+Use the same 16 revisions and sharing order as above. Both sides reuse syntax.
+Separately count lexer tokens excluding end markers, and decoded literals
+before any parser reuse. The reductions matched the old parser's skipped
+tokens and strings by revision and file. Both builds used 24 alternating
+pairs. Changes are paired medians in µs over all 96 checks including drop.
+
+| Edit | Tokens | Strings | First change | Rebuilt medians, old → new | Rebuilt change | Rebuilt ratio interval |
+|---|---:|---:|---:|---:|---:|---:|
+| Local renames | 16,073 → 6,818 | 1,270 → 355 | -140.56 | 756.02 → 641.35 | -119.02 | 1.174–1.193 |
+| Shared | 9,458 → 6,908 | 400 → 295 | -53.65 | 789.54 → 754.29 | -33.44 | 1.040–1.051 |
+| Combined | 13,204 → 6,908 | 871 → 327 | -115.65 | 806.04 → 708.38 | -96.88 | 1.123–1.151 |
+
+Local renames requested 2,010,067 → 1,081,012 bytes cumulatively. Peak live
+heap above inputs changed only from 367,154 to 366,832 bytes. Retained heap
+was unchanged. Maximum process RSS was 4,384 → 4,352 KiB in the first build
+and 4,368 → 4,384 KiB in the second.
+
+bbench found all three sequences faster in both builds. Other results were
+inconclusive. The two-file decision check regressed by 3.08 and 3.71 µs
+and wholesale replacement by 3.79 and 4.42 µs. The latter requested 1,920
+extra bytes cumulatively. Single-entry edits improved by 2.60 and 6.17 µs.
+
+The separate single-file default probe showed -1.67 µs on first compilation
+and -8.81 µs across 48 (median absolute deviations 2.75 and 7.83 µs).
+Instrumented separately, the first plan still took 16.98–18.31 µs longer
+than later independent plans, depending on the preceding executable.
+Blood compared 80 static outcomes and 32 CLI results outside timed runs.
+One clean CLI build took 19.11 → 18.85 s with maximum single-process RSS
+519.66 → 519.69 MiB. A debug library rebuild took 196.24 → 193.06 ms,
+then 194.81 → 200.09 ms to undo the edit. These single observations do not
+establish a build speedup.
+
+### 跳过整行未改声明的词法分析
+
+六入口连续编辑三组均在两次构建中提速。按版本和文件逐个核对，少生成的词元与
+少解码的字符串恰好对应上版解析器跳过的部分。局部改名的累计申请字节减少约 46%，
+堆峰只降了 322 字节。单入口首次检查及整批替换两次都偏慢，尚无确定结论。

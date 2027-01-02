@@ -1042,11 +1042,14 @@ fn main() {
 ```
 
 `Ok(n)` counts modules whose parsing was skipped. Identical input reuses the last
-successful check. When `check` revisits an edited module it still lexes the
-whole file. It can keep a declaration from that file if the same byte range
-contains exactly the same source and its starting line and column still
-match. This does not count as skipping the module. It checks the entry and
-capabilities, then rechecks changed bodies in declaration name order.
+successful check. Within an edited module, `check` can skip tokenizing and
+parsing a declaration that still occupies the same whole lines. It requires
+identical bytes at the original offsets, starting in column one on the same
+line and ending just before a newline. The intervening text must parse as
+complete top-level items. If that fails, a full check determines which
+diagnostic comes first. Partial reuse does not count as skipping a module.
+The checker verifies the entry and capabilities, then rechecks changed
+bodies in declaration name order.
 A reparsed body containing `matched()` also needs a new query template, even
 if that body is unchanged. Unchanged modules keep their unbound queries.
 

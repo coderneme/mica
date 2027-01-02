@@ -206,7 +206,7 @@ struct Parser<'a> {
     file: Rc<String>,
     tokens: std::vec::IntoIter<Token<'a>>,
     now: Token<'a>,
-    // Consume in source order, including when skipping a reused declaration.
+    // Only literal() consumes quoted tokens, in source order.
     strings: std::vec::IntoIter<String>,
     // Byte just past the last consumed token, before any following comments.
     end: usize,
@@ -511,29 +511,36 @@ impl<'a> Parser<'a> {
 
 impl Project {
     pub fn parse(&mut self, file: &str, src: &str) -> Result<Map<String, Pos>> {
-        self.parse_with(file, src, |_| None)
+        let mut imports = Map::new();
+        self.parse_part(&mut Pos::start(file), src, 0..src.len(), &mut imports)?;
+        let names = self.imports.entry(file.into()).or_default();
+        for name in imports.keys() {
+            names.insert(name.clone());
+        }
+        Ok(imports)
     }
 
-    pub fn parse_with(
+    // The parser reads tokens from this part only. Keep offsets relative
+    // to the entire file and check duplicate imports across all parts.
+    pub fn parse_part(
         &mut self,
-        file: &str,
+        pos: &mut Pos,
         src: &str,
-        mut reuse: impl FnMut(&Pos) -> Option<Def>,
-    ) -> Result<Map<String, Pos>> {
-        let mut pos = Pos::start(file);
-        let (tokens, strings) = lex(&mut pos, src)?;
+        part: std::ops::Range<usize>,
+        imports: &mut Map<String, Pos>,
+    ) -> Result<()> {
+        let (tokens, strings) = lex(pos, &src[part])?;
         let mut tokens = tokens.into_iter();
         let now = tokens.next().unwrap();
         let mut p = Parser {
             src,
-            file: pos.file,
+            file: pos.file.clone(),
             tokens,
             strings: strings.into_iter(),
             now,
             end: 0,
             deps: Set::new(),
         };
-        let mut imports = Map::new();
         while !p.peek().is_empty() {
             let start = p.now.offset(src);
             let pos = p.at();
@@ -547,7 +554,8 @@ impl Project {
             }
             if p.eat("needs") {
                 let name = p.name()?;
-                if file != "main.mica" || self.needs.insert(name, pos.clone()).is_some() {
+                if p.file.as_str() != "main.mica" || self.needs.insert(name, pos.clone()).is_some()
+                {
                     return Err(pos.error("E_CAP", "declare each capability once in main.mica"));
                 }
                 p.need(";")?;
@@ -564,17 +572,6 @@ impl Project {
                 || matches!(name.as_str(), "int" | "bool" | "text")
             {
                 return Err(pos.error("E_NAME", format!("duplicate or reserved name {name}")));
-            }
-            if let Some(def) = reuse(&pos).filter(|d| d.start == start) {
-                // The caller matched the whole declaration at these offsets.
-                // It ends with a brace. Advance both lexer streams together.
-                while p.end < def.end {
-                    if p.take().starts_with('"') {
-                        p.strings.next().expect("lexed string");
-                    }
-                }
-                self.defs.insert(name, def);
-                continue;
             }
             if record && !name.as_bytes()[0].is_ascii_uppercase() {
                 return Err(pos.error("E_NAME", "record names start with a capital"));
@@ -603,10 +600,6 @@ impl Project {
             };
             self.defs.insert(name, Def::from(def));
         }
-        let names = self.imports.entry(file.into()).or_default();
-        for name in imports.keys() {
-            names.insert(name.clone());
-        }
-        Ok(imports)
+        Ok(())
     }
 }

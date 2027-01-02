@@ -70,20 +70,16 @@ impl Checker {
 
 // Only immutable syntax may cross entries. In particular, a matched()
 // has a cell for a template checked against this project's parameter types.
-fn share(project: &mut Project, files: &Sources, name: &str, shared: Shared<'_>) -> bool {
+fn donor<'a>(files: &Sources, name: &str, shared: Shared<'a>) -> Option<&'a Project> {
     if shared.is_empty() || shared.len() > 32 || matches!(name, "main.mica" | "tests.mica") {
-        return false;
+        return None;
     }
-    let Some(other) = shared
-        .iter()
-        .find(|(file, _)| *file == name)
-        .and_then(|(_, checker)| checker.last.as_ref())
-    else {
-        return false;
-    };
-    if other.sources.get(name) != Some(&files[name]) {
-        return false;
-    }
+    let (_, checker) = shared.iter().find(|(file, _)| *file == name)?;
+    let other = checker.last.as_ref()?;
+    (other.sources.get(name) == Some(&files[name])).then_some(other)
+}
+
+fn share(project: &mut Project, files: &Sources, name: &str, other: &Project) -> bool {
     let imports = &other.imports[name];
     let defs = other
         .defs
@@ -119,12 +115,16 @@ fn compile(files: &Sources, last: Option<Project>, shared: Shared<'_>) -> Result
             return Ok((project, files.len()));
         }
         if prev.keys().eq(files.keys()) {
-            let dirty: Vec<_> = files
+            let mut dirty: Vec<_> = files
                 .iter()
                 .filter(|(name, text)| prev[*name] != **text)
-                .map(|(name, _)| name.as_str())
+                .map(|(name, _)| Edit {
+                    file: name,
+                    other: donor(files, name, shared),
+                    stable: Vec::new(),
+                })
                 .collect();
-            if let Some(result) = refresh(&mut project, files, &dirty, shared) {
+            if let Some(result) = refresh(&mut project, files, &mut dirty) {
                 let reused = result?;
                 project.bytes = bytes;
                 return Ok((project, reused));
@@ -155,7 +155,8 @@ fn compile(files: &Sources, last: Option<Project>, shared: Shared<'_>) -> Result
         if project.imports.contains_key(&name) {
             continue;
         }
-        if share(&mut project, files, &name, shared) {
+        if donor(files, &name, shared).is_some_and(|other| share(&mut project, files, &name, other))
+        {
             reused += 1;
             todo.extend(project.imports[&name].iter().cloned().map(Ok));
         } else {
@@ -170,13 +171,68 @@ fn compile(files: &Sources, last: Option<Project>, shared: Shared<'_>) -> Result
     Ok((project, reused))
 }
 
+// Prefer a whole module from a matching entry. Only collect individual
+// declarations for files that need local parsing.
+struct Edit<'a> {
+    file: &'a str,
+    other: Option<&'a Project>,
+    stable: Vec<(String, Def)>,
+}
+
+// Reuse only complete lines. A newline ends a comment and cannot appear
+// inside a string. Each intervening part must parse as complete top-level
+// items. Any failure goes through the ordinary whole-file diagnostic path.
+fn reparse(
+    project: &mut Project,
+    file: &str,
+    src: &str,
+    stable: &mut Vec<(String, Def)>,
+) -> Option<()> {
+    stable.sort_unstable_by_key(|(_, d)| d.span().start);
+    let mut pos = Pos::start(file);
+    let mut imports = BTreeMap::new();
+    let mut from = 0;
+    for (name, def) in stable.drain(..) {
+        let range = def.span();
+        if def.pos.column != 1
+            || (range.start != 0 && src.as_bytes()[range.start - 1] != b'\n')
+            || !src[range.end..].starts_with('\n')
+        {
+            continue;
+        }
+        let gap = from..range.start;
+        if src[gap.clone()].bytes().all(|b| b == b'\n') {
+            pos.line += gap.len() as u32;
+        } else {
+            project.parse_part(&mut pos, src, gap, &mut imports).ok()?;
+        }
+        from = range.start;
+        if pos.line != def.pos.line {
+            continue;
+        }
+        from = range.end + 1;
+        pos.line += src[range].bytes().filter(|&b| b == b'\n').count() as u32 + 1;
+        if project.defs.insert(name, def).is_some() {
+            return None;
+        }
+    }
+    if from < src.len() {
+        project
+            .parse_part(&mut pos, src, from..src.len(), &mut imports)
+            .ok()?;
+    }
+    imports
+        .keys()
+        .eq(project.imports[file].iter())
+        .then_some(())
+}
+
 // None requests a full parse in import order. In particular, a duplicate
 // discovered while reparsing one file may belong to a later file.
 fn refresh(
     project: &mut Project,
     files: &Sources,
-    dirty: &[&str],
-    shared: Shared<'_>,
+    dirty: &mut [Edit<'_>],
 ) -> Option<Result<usize>> {
     let mut reused = files.len() - dirty.len();
     if dirty.len() == files.len() {
@@ -188,19 +244,17 @@ fn refresh(
     // in the replacement tree always resolve against the new files.
     let previous = std::mem::take(&mut project.sources);
     let mut prior = Vec::new();
-    // A stable byte range preserves source spans. Check line and column
-    // separately because even same-length edits can change line breaks.
-    let mut unchanged = BTreeMap::new();
     let mut tests = BTreeMap::new();
-    project.defs.retain(|_, def| {
-        if !dirty.contains(&def.pos.file.as_str()) {
+    project.defs.retain(|id, def| {
+        let Some(edit) = dirty.iter_mut().find(|e| e.file == def.pos.file.as_str()) else {
             return true;
-        }
+        };
         let source = def.source(&previous);
-        let at = &def.pos;
-        if files[at.file.as_str()].get(def.span()) == Some(source) && !def.deps.contains("matched")
+        if edit.other.is_none()
+            && files[edit.file].get(def.span()) == Some(source)
+            && !def.deps.contains("matched")
         {
-            unchanged.insert((at.file.clone(), at.line, at.column), def.clone());
+            edit.stable.push((id.clone(), def.clone()));
         }
         if def.test {
             tests.insert(source, def.pos.file.clone());
@@ -209,29 +263,24 @@ fn refresh(
         }
         false
     });
-    if dirty.contains(&"main.mica") {
-        project.needs.clear();
-    }
-    for &name in dirty {
-        let imports = project.imports.remove(name)?;
-        if share(project, files, name, shared) {
+    for edit in dirty.iter_mut() {
+        let name = edit.file;
+        if name == "main.mica" {
+            project.needs.clear();
+        }
+        if edit.other.is_some_and(|other| {
+            project.imports[name] == other.imports[name] && share(project, files, name, other)
+        }) {
             reused += 1;
         } else {
-            project
-                .parse_with(name, &files[name], |at| {
-                    unchanged.remove(&(at.file.clone(), at.line, at.column))
-                })
-                .ok()?;
-        }
-        if project.imports[name] != imports {
-            return None;
+            reparse(project, name, &files[name], &mut edit.stable)?;
         }
     }
 
     let mut prior = prior.into_iter();
     let mut pending = Vec::new();
     for def in project.defs.values() {
-        if !dirty.contains(&def.pos.file.as_str()) {
+        if !dirty.iter().any(|e| e.file == def.pos.file.as_str()) {
             continue;
         }
         // Tests cannot be referenced. Their source includes the unique
@@ -357,12 +406,16 @@ mod tests {
         let mut second = definition(&checker, "inclusive");
         let last = definition(&checker, "invalid_limit");
 
-        // Parsing resumes after skipped declarations containing JSON strings.
+        // Resume at an absolute offset after declarations containing JSON strings.
         let edited = TESTS.replace("rejected", "declined");
         assert_eq!(checker.check(sources(MAIN, &edited)), Ok(1));
         assert!(Def::ptr_eq(&first, &definition(&checker, "empty")));
         let changed = definition(&checker, "invalid_limit");
         assert!(!Def::ptr_eq(&last, &changed));
+        assert_eq!(
+            changed.source(&checker.last.as_ref().unwrap().sources),
+            edited[edited.find("test invalid_limit").unwrap()..].trim_end()
+        );
         let Action::Return(Expr(_, Kind::Binary(_, _, rhs))) = &changed.body.last().unwrap().1
         else {
             panic!("expected a comparison");
@@ -385,6 +438,39 @@ mod tests {
                 (expected.pos.line, expected.pos.column)
             );
             second = current;
+        }
+    }
+
+    #[test]
+    fn changed_parts_preserve_whole_file_diagnostics() {
+        let mut checker = Checker::default();
+        for (edited, code, message) in [
+            // A syntax error before the first unchanged test must not hide
+            // the later lexical error that a whole-file check reports first.
+            (
+                TESTS
+                    .replace("import main;", "import main!")
+                    .replace("test inclusive", "test ?nclusive"),
+                "E_PARSE",
+                "unexpected source character",
+            ),
+            (
+                format!("{TESTS}import main;\n"),
+                "E_MODULE",
+                "duplicate import",
+            ),
+            (
+                format!("{TESTS}test empty {{ return true; }}\n"),
+                "E_NAME",
+                "duplicate or reserved name empty",
+            ),
+        ] {
+            assert_eq!(checker.check(sources(MAIN, TESTS)), Ok(0));
+            let files = sources(MAIN, &edited);
+            let fresh = Checker::default().check(files.clone()).unwrap_err();
+            assert_eq!(fresh["code"], code);
+            assert_eq!(fresh["message"], message);
+            assert_eq!(checker.check(files), Err(fresh));
         }
     }
 
