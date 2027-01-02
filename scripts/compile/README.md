@@ -1155,3 +1155,61 @@ rejections.
 结果时要保留这一波动。bbench 对前序沿用同文件的完整 48 次比较未判胜。
 计时样本没有逐次输出摘要。另用 Blood 将新版分别与旧单次版、两次链接版
 对照，同一批 60 个计划和 114 条输出与诊断均逐字节相同，含 70 个预期拒绝。
+
+### Measure variation with the layout held fixed · 固定布局测量波动
+
+Run this control alongside a layout change. Use arm64 macOS, an existing
+scratch directory and a fresh output file. Run the commands serially.
+Each invocation builds the same probe twice in independent, empty targets.
+Both builds use the single-pass driver. The script requires different
+executable digests, identical machine code in `__TEXT/__text`, and the same
+addresses and sizes for the selected functions. Other bytes may differ.
+For byte-identical controls use [noise.py](noise.py).
+
+评估布局变更时可加做这组对照。在 arm64 macOS 上指定已有临时目录，使用
+新的输出文件，逐条运行。每次在两个空目标目录分别构建同一计时程序，两边
+都启用单次排序。脚本要求整文件摘要不同、机器指令相同、所选函数的地址和
+大小一致。其他字节可能不同。逐字节相同的对照由 [noise.py](noise.py) 提供。
+
+```sh
+set -eu
+: "${SCRATCH:?Set SCRATCH to an existing directory}"
+for mode in whole plan plan whole
+do
+    python3 scripts/compile/layout.py "$mode" --fixed-path --remap-source \
+        --scratch "$SCRATCH" --single-pass --relink-control >> relink.jsonl
+done
+```
+
+On Rust 1.92.0 with [this compiler](https://github.com/coderneme/mica/tree/aa344a949d9436b92b959ba70311038a8ac39341),
+both rounds reproduced the digest of A and the digest of B within each mode. Each row gives
+the median of 16 paired B minus A differences in µs. Each group covers AA,
+AB, BA and BB once, averaging the two times per file before subtraction.
+First use of each file is separate. Each process compiles the same in-memory
+source 48 times from scratch. Later takes the median of calls 2–48 **per
+process**. Whole has no timer inside the compile. Plan times only the
+embedded query in a separate build.
+
+同一模式下，两轮都重现了 A、B 各自的整文件摘要。单位为微秒，正数表示 B
+较慢。每组覆盖 AA、AB、BA、BB，先按文件取两次均值，再求 B 减 A，表中
+给出 16 组差值的中位数。首用另记。每个进程从内存源码独立编译 48 次，
+后续取该进程第 2 至 48 次的中位数。完整编译无内部分段计时，内嵌查询
+在另一份程序中单独测量。
+
+| Mode · 模式 | First · 首次 | Second · 第二次 | Later · 后续 | 1–5 | 6–16 | 1–16 | 1–48 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Whole 1 · 完整一 | −6.115 | −0.052 | +0.031 | −10.083 | +2.001 | −8.511 | −9.948 |
+| Whole 2 · 完整二 | +0.500 | +1.146 | +0.073 | −1.896 | +5.624 | +4.760 | +7.989 |
+| Plan 1 · 计划一 | −0.865 | +0.042 | 0.000 | −0.500 | −1.979 | −1.573 | −1.063 |
+| Plan 2 · 计划二 | −0.709 | −0.010 | +0.00025 | +0.177 | −1.209 | −1.937 | −1.489 |
+
+The 48-compile difference changed sign. Its median absolute deviation
+was 11.373 and 16.356 µs. A small difference on a single pair of builds
+can survive repeated runs and still fail to reproduce on another pair.
+Check the control, then repeat with fresh builds before attributing a
+difference to a source change. The control does not identify the cause.
+
+完整编译 48 次的差值发生反转，两轮差值的中位绝对偏差分别为 11.373 和
+16.356 微秒。固定一对文件重复测量，可能一直观察到同向差异。换另一对
+文件后未必能复现。先看对照，再独立构建复测，才能判断是否值得保留源码
+改动。本组对照无法确定波动的原因。

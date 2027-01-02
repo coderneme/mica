@@ -101,7 +101,9 @@ def placement(symbols, page):
                 code_pages=len(covered))
 
 
-def collect(tmp, mode, *, single_pass=False, remap_source=False):
+def collect(tmp, mode, *, single_pass=False, remap_source=False, relink_control=False):
+    if relink_control and not single_pass:
+        raise ValueError("--relink-control requires --single-pass")
     if platform.system() != "Darwin" or platform.machine() != "arm64":
         raise ValueError("this experiment requires macOS on arm64")
     root = tmp / "source"
@@ -117,7 +119,7 @@ def collect(tmp, mode, *, single_pass=False, remap_source=False):
         target = tmp / (f"target-{key}" if single_pass else "target")
         cmd = ["cargo", "rustc", "--release", "--offline", "--locked", "--bin", "mica",
                "--jobs", "4", "--target-dir", str(target), "--"]
-        if key == "B":
+        if key == "B" or relink_control:
             if single_pass:
                 cmd.extend(["-C", f"linker={Path(__file__).resolve().with_name('plan-cc')}"])
             else:
@@ -134,8 +136,11 @@ def collect(tmp, mode, *, single_pass=False, remap_source=False):
         sizes = {name: size for name, (_, size) in found.items()}
         if not builds:
             original = sizes
+            positions = found
         elif sizes != original:
             raise ValueError("selected functions or sizes changed across builds")
+        elif relink_control and found != positions:
+            raise ValueError("selected functions moved between control builds")
         if key == "A":
             requested = list(found)
             if not single_pass:
@@ -150,7 +155,10 @@ def collect(tmp, mode, *, single_pass=False, remap_source=False):
     # This requested order can differ from A's address order.
     builds["B"]["matches_map_order"] = orders["B"] == requested
     builds["B"]["order_in_a"] = [indices[name] for name in orders["B"]]
-    if builds["B"]["entry_pages"] >= builds["A"]["entry_pages"]:
+    if relink_control:
+        if builds["A"]["sha256"] == builds["B"]["sha256"]:
+            raise ValueError("identical executables, no distinct link to compare")
+    elif builds["B"]["entry_pages"] >= builds["A"]["entry_pages"]:
         raise ValueError("the linker did not group function entries onto fewer pages")
 
     fresh = {k: noise.measure(path, root) for k, path in tools.items()}
@@ -161,9 +169,11 @@ def collect(tmp, mode, *, single_pass=False, remap_source=False):
             groups.append(dict(order=order_keys, ns=times))
     if any(noise.digest(path) != builds[k]["sha256"] for k, path in tools.items()):
         raise ValueError("compiler changed during measurement")
-    if remap_source:
+    if remap_source or relink_control:
         for key, path in tools.items():
             builds[key]["code_sha256"] = noise.code_digest(path)
+        if relink_control and builds["A"]["code_sha256"] != builds["B"]["code_sha256"]:
+            raise ValueError("machine code changed between control builds")
     return dict(mode=mode, source_sha256=noise.INPUT, page_bytes=page, builds=builds,
                 first_use_ns=fresh, groups=groups, **noise.summarize(groups))
 
@@ -174,15 +184,22 @@ def main():
     noise.add_workspace_args(parser)
     parser.add_argument("--single-pass", action="store_true",
                         help="derive B's order from its own objects and build A independently")
+    parser.add_argument("--relink-control", action="store_true",
+                        help="use the same single-pass ordering for both independent builds")
     args = parser.parse_args()
+    if args.relink_control and not args.single_pass:
+        parser.error("--relink-control requires --single-pass")
     with noise.workspace(args.scratch, args.fixed_path) as tmp:
-        result = collect(tmp, args.mode, single_pass=args.single_pass, remap_source=args.remap_source)
+        result = collect(tmp, args.mode, single_pass=args.single_pass,
+                         remap_source=args.remap_source, relink_control=args.relink_control)
     if args.remap_source:
         result["remap_source"] = True
     if args.fixed_path:
         result["fixed_path"] = True
     if args.single_pass:
         result["single_pass"] = True
+    if args.relink_control:
+        result["relink_control"] = True
     print(json.dumps(result))
 
 
