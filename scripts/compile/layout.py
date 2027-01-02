@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import platform
 import shutil
+from statistics import mean, median
 import subprocess
 import time
 
@@ -124,7 +125,77 @@ def placement(symbols, page, checks=None):
                 code_pages=len(covered), extra_check_entry_pages=extra)
 
 
-def collect(tmp, mode, *, single_pass=False, remap_source=False, relink_control=False):
+def copy_summary(groups):
+    # Each target follows itself, its byte-identical copy and both files
+    # of the other build. Average within a rotation before taking differences.
+    rows = {}
+
+    def add(name, after, before):
+        rows.setdefault(name, []).append([a - b for a, b in zip(after, before, strict=True)])
+
+    for group in groups:
+        order, samples = group["order"], group["ns"]
+        if len(order) != 17 or len(samples) != len(order):
+            raise ValueError("expected one predecessor and sixteen compiler samples")
+        noise.checked_times(samples[0])
+        cells = {}
+        for prev, target, sample in zip(order[:-1], order[1:], samples[1:], strict=True):
+            values = noise.metrics(noise.checked_times(sample))
+            cells[prev, target] = (*values, values[0] - values[2])
+        if set(cells) != {(p, t) for p in "AaBb" for t in "AaBb"}:
+            raise ValueError("expected all sixteen predecessor pairs")
+
+        by_build = {}
+        for build in "AB":
+            buckets = {"same": [], "copy": [], "other": []}
+            for (prev, target), values in cells.items():
+                if target.upper() == build:
+                    if prev == target:
+                        buckets["same"].append(values)
+                    elif prev.upper() == build:
+                        buckets["copy"].append(values)
+                    else:
+                        buckets["other"].append(values)
+            by_build[build] = {key: [mean(col) for col in zip(*points, strict=True)]
+                               for key, points in buckets.items()}
+
+        for key in ("same", "copy", "other"):
+            add("b_minus_a_" + key, by_build["B"][key], by_build["A"][key])
+        for build, values in by_build.items():
+            add(build + "_copy_minus_same", values["copy"], values["same"])
+            add(build + "_other_minus_copy", values["other"], values["copy"])
+
+    columns = (*noise.COLUMNS, "first_minus_later")
+    return {name: dict(zip(columns, map(median, zip(*items, strict=True)), strict=True))
+            for name, items in rows.items()}
+
+
+def measure_copies(tools, root, builds):
+    files = tools.copy()
+    for key, path in tools.items():
+        files[key.lower()] = path.with_name(key.lower() + "-copy")
+        shutil.copy2(path, files[key.lower()])
+    if len({p.stat().st_ino for p in files.values()}) != 4:
+        raise ValueError("expected four distinct compiler files")
+
+    def verify_files():
+        if any(noise.digest(path) != builds[k.upper()]["sha256"] for k, path in files.items()):
+            raise ValueError("compiler or copy differs from the original build")
+
+    verify_files()
+    fresh = {k: noise.measure(path, root) for k, path in files.items()}
+    groups = []
+    # Rotate the four labels so every position sees each file exactly once.
+    for offset in range(4):
+        order = "".join("AaBb"[(int(i) + offset) % 4] for i in "00102031121322330")
+        groups.append(dict(order=order, ns=[noise.measure(files[k], root) for k in order]))
+    verify_files()
+    return dict(first_use_ns=fresh, groups=groups, copy_control=True,
+                copy_contrasts_ns=copy_summary(groups))
+
+
+def collect(tmp, mode, *, single_pass=False, remap_source=False, relink_control=False,
+            copy_control=False):
     if relink_control and not single_pass:
         raise ValueError("--relink-control requires --single-pass")
     if platform.system() != "Darwin" or platform.machine() != "arm64":
@@ -184,21 +255,24 @@ def collect(tmp, mode, *, single_pass=False, remap_source=False, relink_control=
     elif builds["B"]["entry_pages"] >= builds["A"]["entry_pages"]:
         raise ValueError("the linker did not group function entries onto fewer pages")
 
-    fresh = {k: noise.measure(path, root) for k, path in tools.items()}
-    groups = []
-    for i in range(4):
-        for order_keys in noise.ORDERS[i:] + noise.ORDERS[:i]:
-            times = [noise.measure(tools[k], root) for k in order_keys]
-            groups.append(dict(order=order_keys, ns=times))
-    if any(noise.digest(path) != builds[k]["sha256"] for k, path in tools.items()):
-        raise ValueError("compiler changed during measurement")
+    if copy_control:
+        result = measure_copies(tools, root, builds)
+    else:
+        fresh = {k: noise.measure(path, root) for k, path in tools.items()}
+        groups = []
+        for i in range(4):
+            for order_keys in noise.ORDERS[i:] + noise.ORDERS[:i]:
+                times = [noise.measure(tools[k], root) for k in order_keys]
+                groups.append(dict(order=order_keys, ns=times))
+        if any(noise.digest(path) != builds[k]["sha256"] for k, path in tools.items()):
+            raise ValueError("compiler changed during measurement")
+        result = dict(first_use_ns=fresh, groups=groups, **noise.summarize(groups))
     if remap_source or relink_control:
         for key, path in tools.items():
             builds[key]["code_sha256"] = noise.code_digest(path)
         if relink_control and builds["A"]["code_sha256"] != builds["B"]["code_sha256"]:
             raise ValueError("machine code changed between control builds")
-    return dict(mode=mode, source_sha256=noise.INPUT, page_bytes=page, builds=builds,
-                first_use_ns=fresh, groups=groups, **noise.summarize(groups))
+    return dict(mode=mode, source_sha256=noise.INPUT, page_bytes=page, builds=builds, **result)
 
 
 def main():
@@ -209,12 +283,15 @@ def main():
                         help="derive B's order from its own objects and build A independently")
     parser.add_argument("--relink-control", action="store_true",
                         help="use the same single-pass ordering for both independent builds")
+    parser.add_argument("--copy-control", action="store_true",
+                        help="separate changing file from changing build in one balanced run")
     args = parser.parse_args()
     if args.relink_control and not args.single_pass:
         parser.error("--relink-control requires --single-pass")
     with noise.workspace(args.scratch, args.fixed_path) as tmp:
         result = collect(tmp, args.mode, single_pass=args.single_pass,
-                         remap_source=args.remap_source, relink_control=args.relink_control)
+                         remap_source=args.remap_source, relink_control=args.relink_control,
+                         copy_control=args.copy_control)
     if args.remap_source:
         result["remap_source"] = True
     if args.fixed_path:

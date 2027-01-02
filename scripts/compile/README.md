@@ -1297,3 +1297,63 @@ consistent whole-compile improvement, so both were dropped.
 一份。首用另计。额外计数的构建中，替换后首次计划轻微缺页中位数从
 9 降至 7，48 次编译后进程峰值 RSS 的中位数增加 32 KiB。两种改法
 都没有稳定改善完整编译，均未采用。
+
+### Hold the target fixed · 固定目标文件，区分前序
+
+Use `--copy-control` to measure the cost of changing files within one batch.
+Run from the repository root with the same scratch directory as above.
+
+在仓库根目录运行。沿用上文的临时目录。第三条命令用两次相同排序的独立链接做对照。
+
+```sh
+for mode in plan whole
+do
+    python3 scripts/compile/layout.py "$mode" --scratch "$SCRATCH" \
+        --fixed-path --remap-source --single-pass --copy-control
+done
+python3 scripts/compile/layout.py plan --scratch "$SCRATCH" \
+    --fixed-path --remap-source --single-pass --copy-control --relink-control
+```
+
+A and B each have a separate byte-identical copy, a and b. The report
+keeps four first uses separate. Four rotations each start with one
+predecessor and cover all 16 ordered pairs once, for 72 processes in all.
+Each file appears once at every position across rotations.
+
+A、B 各有一份字节相同的独立副本 a、b。四个文件的首用另记。随后轮换四组，
+每组首个进程只设定前序，再覆盖全部 16 种相邻组合。每个位置四个文件各出现
+一次。合计 72 个进程，每个进程从头编译 48 次。
+
+In this mode `copy_contrasts_ns` replaces the two-file summaries. For
+target A, AA and aa are `same`, Aa and aA are `copy`, and BA, Ba, bA and ba
+are `other`. B follows the same rule. Take the mean in each cell, subtract
+within each rotation, then take the median across rotations.
+`first_minus_later` uses each process's own later median before averaging.
+
+此模式用 `copy_contrasts_ns` 代替双文件汇总。按目标构建区分前序是同一文件、
+同构建的另一个文件或另一构建。先在组内按条件取均值，组内相减，再取四组差值
+的中位数。首次额外耗时先在每个进程内用首次减去后 47 次的中位数。
+
+One run per command, arm64 macOS, Rust 1.92.0. Values in µs, positive
+means slower. The first three data columns measure first compiles.
+
+每条命令各一轮。单位为微秒，正值较慢。前三列数值为首编，最后一列为完整编译累计。
+
+| Contrast · 差值 | Plan · 计划 | Whole · 完整 | Relink plan · 重链接计划 | Whole Σ48 · 完整累计 |
+| --- | ---: | ---: | ---: | ---: |
+| `b_minus_a_same` | −4.282 | −4.542 | −0.323 | −7.388 |
+| `b_minus_a_copy` | −5.282 | −5.240 | −0.084 | −5.874 |
+| `b_minus_a_other` | −5.484 | −6.558 | +0.193 | −4.902 |
+| `A_copy_minus_same` | +3.417 | +6.062 | +2.271 | +2.322 |
+| `A_other_minus_copy` | +0.406 | +0.948 | −0.630 | +0.754 |
+| `B_copy_minus_same` | +2.240 | +4.531 | +4.343 | +5.439 |
+| `B_other_minus_copy` | −0.193 | +0.177 | −0.724 | +2.525 |
+
+A's first plan took 3.417 µs longer after its copy than after itself.
+Changing the predecessor from the copy to the other build added just
+0.406 µs in this batch. The relink contrast changed sign. Four rotations
+cannot establish a stable speedup or explain the operating system's role.
+
+目标为 A 时，仅把前序换成同字节副本，首次计划就多用 3.417 微秒。
+再把前序换成另一构建，组内差值的中位数为 +0.406 微秒。重链接对照中
+B 与 A 的差值出现变号。四组结果不足以确定稳定收益或操作系统层面的原因。
