@@ -65,10 +65,11 @@ pub(super) struct Project {
 
 pub(super) struct Declaration {
     pub pos: Pos,
-    // Token boundaries in this declaration's own module.
-    start: usize,
-    signature_end: usize,
-    end: usize,
+    // Only the start moves when an earlier line changes width. Both
+    // lengths fit in u32 under the application source byte limit.
+    pub start: usize,
+    signature_len: u32,
+    len: u32,
     pub deps: Set<String>,
     pub fields: Vec<Field>,
     pub result: String,
@@ -78,7 +79,7 @@ pub(super) struct Declaration {
 
 impl Declaration {
     pub fn signature<'a>(&self, files: &'a Sources) -> &'a str {
-        &files[self.pos.file.as_str()][self.start..self.signature_end]
+        &files[self.pos.file.as_str()][self.start..self.start + self.signature_len as usize]
     }
 
     pub fn source<'a>(&self, files: &'a Sources) -> &'a str {
@@ -86,7 +87,7 @@ impl Declaration {
     }
 
     pub fn span(&self) -> std::ops::Range<usize> {
-        self.start..self.end
+        self.start..self.start + self.len as usize
     }
 
     pub fn record(&self) -> bool {
@@ -590,8 +591,8 @@ impl Project {
             let body = if record { vec![] } else { p.block(0)? };
             let def = Declaration {
                 start,
-                signature_end: sig_end,
-                end: p.end,
+                signature_len: (sig_end - start) as u32,
+                len: (p.end - start) as u32,
                 pos,
                 fields,
                 result,

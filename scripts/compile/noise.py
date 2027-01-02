@@ -124,7 +124,8 @@ def prepare(root, mode, source=ROOT, *, inputs=None):
         stop = f"\nlet ns = {finish}; assert!(super::PLAN.replace(Some(ns)).is_none());"
         if "prepared.get_or_init(|| template);" in check.read_text():
             if mode == "prepared":
-                insert(check, "if prepared.get().is_none() {", "", "\n" + start)
+                insert(check, "let template = self\n                        .queries\n"
+                       "                        .prepare(query)", start + "\n")
                 insert(check, "prepared.get_or_init(|| template);", "", stop)
             else:
                 # The CLI owns a fresh template. Stop before boxing it, just

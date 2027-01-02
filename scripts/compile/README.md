@@ -2054,3 +2054,55 @@ took 208.68 → 208.62 ms. Build measurements are single pairs.
 11 次参数字段，只生成一次计划。两种参数值共核对 130 份计划，全部与独立重编一致。
 每次都改查询文本的对照仍编译 16 次。局部编辑多留存 160 字节，六个没有查询的
 入口合计多留存 48 字节。默认首编未见稳定收益，CLI 体积增加 16,560 字节。
+
+### Reusing declarations after a change in line width
+
+Against [0774c5a](https://github.com/coderneme/mica/tree/0774c5af0b0511ccafcf7215bd04843cdac64b8d),
+the Rust checker can keep a declaration at the same line and column even
+when earlier lines change width. In five of the 16 additional hits during
+local edits, the byte shift differed from the change in total file size.
+The checker finds the actual line, verifies the complete declaration and
+reparses a moved node if another entry still holds it.
+
+Repeat the in-memory comparisons above with both sides retaining their
+checkers. Counts include the initial parse. Each build used 24 alternating
+pairs per sequence. Times are in µs for all 16 revisions, including teardown.
+The two delta columns are medians of paired differences, new minus old.
+
+| Sequence | Declarations parsed | First build Δ | Rebuild medians | Rebuild Δ |
+|---|---:|---:|---:|---:|
+| Decision edits | 51 → 35 | -21.25 | 238.96 → 209.29 | -31.38 |
+| Held | 69 → 56 | -10.10 | 255.67 → 236.12 | -21.29 |
+| Mixed | 97 → 90 | -0.27 | 277.44 → 264.75 | -14.23 |
+| Wholesale | 144 → 144 | +3.15 | 318.35 → 321.02 | +5.25 |
+| Different spelling | 25 → 25 | +4.98 | 234.69 → 242.96 | +9.27 |
+| Six entries, shared edit | 80 → 80 | +7.23 | 798.75 → 822.81 | +26.75 |
+
+Only decision edits on the rebuild cleared bbench's threshold (ratio interval
+1.117–1.166). The first build was noisy. For these edits, allocation requests
+fell from 2,105 to 1,471 and peak live heap above inputs from 30,642 to
+28,226 bytes. Peak process RSS was 2,592 → 2,656 KiB and 2,656 → 2,640 KiB.
+Changing the query each time added 30 requests. Six checkers retained 520
+fewer bytes altogether. After the initial revision, 15 shared edits parsed
+`conflicts` 15 times but checked its body 90 times, once per entry per edit.
+Changing only one entry’s test name did not recheck that function.
+Blood compared 80 static outcomes and 32 CLI results.
+All 130 bound plan comparisons matched independent compilation.
+
+The separate default probe showed +1.05 µs on first compilation and -4.61 µs
+over 48 (median absolute deviations 2.54 and 7.99 µs). The separate plan
+probe still showed 18.98–22.67 µs of first-plan overhead in the new build,
+depending on which executable ran just before it.
+One clean CLI build took 19.92 → 20.12 s with maximum single-process RSS
+518.59 → 515.72 MiB and unchanged size of 3,850,832 bytes. One debug
+library rebuild took 249.97 → 248.27 ms and reverting the change took
+232.00 → 240.18 ms. These single pairs do not establish a build speedup.
+
+### 复用行列未变、字节位置移动的声明
+
+16 版局部编辑少解析 16 个声明，其中 5 个的偏移变化与文件总长度变化不同。
+分配请求减少约 30%，堆峰下降 2,416 字节。两次构建的整轮配对中位都缩短，
+仅第二次通过 bbench 的提速判定。每次改查询、整批替换和六入口共享修改
+均偏慢。六入口合计少留存 520 字节，关联名单和 19 项测试结果保持一致。
+共享函数后续 15 次修改只解析 15 次，仍按入口检查函数体 90 次。
+默认首编的差异仍在波动范围内。

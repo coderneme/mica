@@ -232,16 +232,38 @@ fn reparse(
     file: &str,
     src: &str,
     stable: &mut Vec<(String, Def)>,
+    previous: &Sources,
 ) -> Option<()> {
-    stable.sort_unstable_by_key(|(_, d)| d.span().start);
+    stable.sort_unstable_by_key(|(_, d)| d.start);
+    let resized = previous[file].len() != src.len();
+    let mut starts = std::iter::once(0).chain(src.match_indices('\n').map(|(i, _)| i + 1));
+    let mut line = 0;
     let mut pos = Pos::start(file);
     let mut imports = BTreeMap::new();
     let mut from = 0;
-    for (name, def) in stable.drain(..) {
+    for (name, mut def) in stable.drain(..) {
+        if resized {
+            // Walk line starts once. Width changes can differ between
+            // declarations, so the file size delta is not an offset.
+            let delta = def.pos.line - line;
+            line = def.pos.line;
+            let Some(start) = starts.nth(delta as usize - 1) else {
+                break;
+            };
+            if !src[start..].starts_with(def.source(previous)) {
+                continue;
+            }
+            if start != def.start {
+                // Never move a node another entry still uses.
+                let Some(local) = Rc::get_mut(&mut def) else {
+                    continue;
+                };
+                local.start = start;
+            }
+        }
         let range = def.span();
-        if def.pos.column != 1
-            || (range.start != 0 && src.as_bytes()[range.start - 1] != b'\n')
-            || !src[range.end..].starts_with('\n')
+        if (range.start != 0 && src.as_bytes()[range.start - 1] != b'\n')
+            || src.as_bytes().get(range.end) != Some(&b'\n')
         {
             continue;
         }
@@ -295,9 +317,11 @@ fn refresh(
             return true;
         };
         let source = def.source(&previous);
+        // For equal sizes try only exact offsets, before cloning any names.
+        let text = &files[edit.file];
         if edit.other.is_none()
-            && files[edit.file].get(def.span()) == Some(source)
-            && !def.deps.contains("matched")
+            && def.pos.column == 1
+            && (text.len() != previous[edit.file].len() || text.get(def.span()) == Some(source))
         {
             edit.stable.push((id.clone(), def.clone()));
         }
@@ -318,7 +342,7 @@ fn refresh(
         }) {
             reused += 1;
         } else {
-            reparse(project, name, &files[name], &mut edit.stable)?;
+            reparse(project, name, &files[name], &mut edit.stable, &previous)?;
         }
     }
 
@@ -440,6 +464,57 @@ mod tests {
                 fresh.impact("main.mica", "classify")
             );
         }
+    }
+
+    #[test]
+    fn wider_lines_move_only_local_declarations() {
+        let mut checker = Checker::default();
+        let mut previous = None;
+        for prefix in ["// x", "// 审核", "// x"] {
+            let main = MAIN.replace("fn classify", &format!("{prefix}\nfn classify"));
+            let files = sources(&main, TESTS);
+            checker.check(files.clone()).unwrap();
+            let project = checker.last.as_ref().unwrap();
+            let mut fresh = Checker::default();
+            fresh.check(files).unwrap();
+            for name in ["classify", "main"] {
+                assert_eq!(
+                    project.inspect(name, true, None).unwrap(),
+                    fresh
+                        .last
+                        .as_ref()
+                        .unwrap()
+                        .inspect(name, true, None)
+                        .unwrap()
+                );
+            }
+            let current = Def::as_ptr(&project.defs["main"]);
+            if let Some(old) = previous.replace(current) {
+                assert_eq!(old, current);
+            }
+        }
+
+        let record = "record Filter { minimum: int }";
+        let make = |prefix: &str| {
+            let mut files = sources(&MAIN.replace(record, "import filters;"), TESTS);
+            files.insert("filters.mica".into(), format!("// {prefix}\n{record}\n"));
+            files
+        };
+        let mut donor = Checker::default();
+        donor.check(make("x")).unwrap();
+        let shared = [("filters.mica", &donor)];
+        checker.check_with(make("x"), &shared).unwrap();
+        let original = donor.last.as_ref().unwrap();
+        let filter = &original.defs["Filter"];
+        assert!(Def::ptr_eq(
+            filter,
+            &checker.last.as_ref().unwrap().defs["Filter"]
+        ));
+        checker.check_with(make("审核"), &shared).unwrap();
+        let updated = checker.last.as_ref().unwrap();
+        assert!(!Def::ptr_eq(filter, &updated.defs["Filter"]));
+        assert_eq!(filter.source(&original.sources), record);
+        assert_eq!(updated.defs["Filter"].source(&updated.sources), record);
     }
 
     #[test]

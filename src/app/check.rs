@@ -307,11 +307,9 @@ impl Project {
                 };
                 let t = self.infer(env, params, None)?;
                 let spec = self.resolve(p, &t, true)?;
-                if prepared.get().is_none() {
-                    let template = self
-                        .queries
-                        .prepare(query)
-                        .map_err(|e| src.0.error("E_SCAN", e.to_string()))?;
+                // A retained declaration saves preparation, not the check
+                // against the parameter record in this revision.
+                let validate = |template: &mica_runtime::Template| {
                     let fields: &[_] = match spec.fields.as_slice() {
                         [f] => &[(f.name.as_str(), f.ty.as_str())],
                         fields => &fields
@@ -319,8 +317,17 @@ impl Project {
                             .map(|f| (f.name.as_str(), f.ty.as_str()))
                             .collect::<Vec<_>>(),
                     };
-                    mica_runtime::cli::check_matched(&template, fields)
-                        .map_err(|e| params.0.error("E_SCAN", e.to_string()))?;
+                    mica_runtime::cli::check_matched(template, fields)
+                        .map_err(|e| params.0.error("E_SCAN", e.to_string()))
+                };
+                if let Some(template) = prepared.get() {
+                    validate(template)?;
+                } else {
+                    let template = self
+                        .queries
+                        .prepare(query)
+                        .map_err(|e| src.0.error("E_SCAN", e.to_string()))?;
+                    validate(&template)?;
                     prepared.get_or_init(|| template);
                 }
                 "int".into()
