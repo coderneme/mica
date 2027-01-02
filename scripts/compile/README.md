@@ -278,6 +278,68 @@ check on sensitivity to layout.
 首次计划 B 减 A 为 +0.417 µs，复跑时方向反转。这个对照可以发现相同程序之间的波动。
 它无法证明编译提速或给出每次缺页的耗时。还需用不同源码目录的独立构建复核布局影响。
 
+### Change just the Cargo target path · 只改变构建输出目录
+
+On arm64 macOS, run the same two builds with different target directory
+lengths. Keep the source directory fixed. The probes run from equally long
+paths. This control checks whether a timing difference can appear without
+a source change. Use the same scratch directory for all five commands.
+
+在 arm64 macOS 上，固定源码路径，改变两次构建的输出目录长度。
+两份计时程序从等长路径启动。用这个对照检验源码未变时能出现多大的时间差。
+五次命令使用同一个已有临时目录。
+
+```sh
+for run in whole-1 plan-1 identical plan-2 whole-2
+do
+    if [ "$run" = identical ]; then
+        python3 scripts/compile/noise.py whole --fixed-path --scratch "$SCRATCH"
+    else
+        python3 scripts/compile/noise.py "${run%-*}" --target-control --fixed-path --scratch "$SCRATCH"
+    fi
+done
+```
+
+By default the two files must still match byte for byte. With
+`--target-control`, the file lengths, section names, addresses, sizes,
+offsets and all file-backed section contents must agree before timing.
+Check both full hashes and `differing_bytes_outside_sections`. Zero means
+that this build gave another identical pair. Use `--file-use` separately.
+
+默认仍要求两份文件逐字节相同。启用 `--target-control` 后，计时前核对
+文件长度、区段名、地址、大小、偏移和所有写入文件的区段内容。
+请同时核对两个整文件摘要与区段外不同字节数。若为零，此轮得到的仍是
+相同文件内容的对照。`--file-use` 需单独运行。
+
+Compiler sources at [7797d0c](https://github.com/coderneme/mica/tree/7797d0cb8c9686779e4f5cf9dc07bc4e07e4c34b),
+Rust 1.92.0. Paired B minus A in µs across 16 groups. Each target-control
+pair differed by 48 bytes outside sections. For each mode both full hashes
+repeated across runs. The middle run used the default identical-build check.
+
+编译器源码见上方提交。每行 16 组，沿用上文的组内前序平衡方法，
+取 B 减 A 的配对中位差，单位微秒。每对变更目录的程序只在区段外有
+48 字节不同。各模式复测时两个文件的摘要均分别重现。中间一轮使用默认对照。
+
+| Run · 轮次 | First · 首次 | Second · 第二次 | Later · 后续 | Σ5 | Σ16 | Σ48 | Σ48 MAD |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| whole-1 | −1.375 | +0.615 | +0.052 | +1.948 | +3.051 | +6.198 | 3.867 |
+| plan-1 | −0.334 | +0.125 | −0.011 | −0.375 | −2.043 | −2.529 | 0.886 |
+| identical | +1.594 | +0.052 | −0.021 | +3.552 | +1.916 | +1.332 | 6.632 |
+| plan-2 | −0.115 | +0.042 | −0.020 | +0.041 | −0.261 | −0.667 | 1.208 |
+| whole-2 | −1.854 | −0.386 | +0.083 | +0.229 | +0.242 | +3.061 | 7.265 |
+
+Both target-control runs showed a shorter first whole compilation and a
+longer total for 48. The second total shift was smaller than its median
+absolute deviation. For consecutive uses of the same file the first plan
+took 13.667 and 13.896 µs, versus 0.666 µs later in both runs. File
+differences alone cannot account for this first-use cost. Repeat the
+control with the actual builds before attributing small shifts to an edit.
+
+两轮完整首编都较快，48 次累计都较慢。第二轮累计差值小于组间绝对偏差中位数。
+沿用同一文件时两轮首次计划耗时分别为 13.667 和 13.896 微秒，后续均为
+0.666 微秒。仅凭文件差异无法解释这笔首次开销。评估小改动时，在相同构建条件下
+复测对照，保留整文件摘要。以上差值不能当作编译优化收益或固定校正量。
+
 ### Account for the first compilation · 分解同一次首编的额外耗时
 
 ```sh

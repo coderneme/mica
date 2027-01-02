@@ -45,17 +45,36 @@ def build_env(root, remap):
     return dict(os.environ, CARGO_ENCODED_RUSTFLAGS=f"--remap-path-prefix={root}=.")
 
 
-def code_digest(path):
-    # Diagnostic only. Always keep the full executable digest for pairing.
+def sections(path):
     listing = subprocess.check_output(["otool", "-l", path], text=True)
     for section in listing.split("\nSection\n")[1:]:
         fields = dict(line.split()[:2] for line in section.splitlines()[:5])
-        if fields.get("segname") == "__TEXT" and fields.get("sectname") == "__text":
-            offset, length = int(fields["offset"], 0), int(fields["size"], 0)
+        yield (fields["segname"], fields["sectname"], int(fields["addr"], 0),
+               int(fields["offset"], 0), int(fields["size"], 0))
+
+
+def code_digest(path):
+    # Diagnostic only. Always keep the full executable digest for pairing.
+    for segment, name, _, offset, length in sections(path):
+        if (segment, name) == ("__TEXT", "__text"):
             data = path.read_bytes()[offset:offset + length]
             if length > 0 and len(data) == length:
                 return hashlib.sha256(data).hexdigest()
     raise ValueError("missing or incomplete Mach-O code section")
+
+
+def target_difference(left, right):
+    # Changing Cargo's output path can change the file outside its sections.
+    layout = list(sections(left))
+    a, b = left.read_bytes(), right.read_bytes()
+    if len(a) != len(b) or layout != list(sections(right)):
+        raise ValueError("target directories produced different sizes or section layouts")
+    if not any((s, n) == ("__TEXT", "__text") and pos and size for s, n, _, pos, size in layout):
+        raise ValueError("missing Mach-O code section")
+    for segment, name, _, pos, size in layout:
+        if pos and (pos + size > len(a) or a[pos:pos + size] != b[pos:pos + size]):
+            raise ValueError(f"target directories changed {segment},{name}")
+    return sum(x != y for x, y in zip(a, b, strict=True))
 
 
 @contextmanager
@@ -277,21 +296,31 @@ def file_use(root, tools, expected):
                 repeat_minus_switch_ns=contrasts("R", "N"))
 
 
-def collect(root, mode, *, compare_files=False, remap_source=False):
+def collect(root, mode, *, compare_files=False, remap_source=False, target_control=False):
     stages = mode == "stages"
     if stages and compare_files:
         raise ValueError("stages requires balanced groups, omit --file-use")
+    if target_control and (compare_files or platform.system() != "Darwin" or platform.machine() != "arm64"):
+        raise ValueError("target control requires arm64 macOS and balanced groups")
     prepare(root, mode)
     env = build_env(root, remap_source)
     tools = {}
     for name in "AB":
-        target = root.parent / name
+        target = root.parent / ("alternate-build-target" if target_control and name == "B" else name)
         subprocess.run(["cargo", "build", "--offline", "--locked", "--release",
                         "--bin", "mica", "--jobs", "4", "--target-dir", target], cwd=root, env=env, check=True)
         tools[name] = target / "release/mica"
+        if target_control:
+            # Keep the launch paths the same length and copy both files alike.
+            tools[name] = root.parent / f"run-{name}"
+            shutil.copy2(target / "release/mica", tools[name])
     hashes = {k: digest(f) for k, f in tools.items()}
-    if hashes["A"] != hashes["B"] or os.path.samefile(*tools.values()):
+    if os.path.samefile(*tools.values()):
+        raise ValueError("expected two independent compiler files")
+    if not target_control and hashes["A"] != hashes["B"]:
         raise ValueError(f"expected independent byte-identical builds, got {hashes}")
+    if target_control:
+        different = target_difference(tools["A"], tools["B"])
 
     first_use = {k: measure(f, root, stages=stages) for k, f in tools.items()}
     if compare_files:
@@ -308,6 +337,8 @@ def collect(root, mode, *, compare_files=False, remap_source=False):
         raise ValueError("compiler changed during measurement")
     if remap_source:
         results.update(remap_source=True, code_sha256=code_digest(tools["A"]))
+    if target_control:
+        results.update(target_control=True, differing_bytes_outside_sections=different)
     return dict(mode=mode, source_sha256=INPUT, builds=hashes, first_use_ns=first_use,
                 **results)
 
@@ -316,12 +347,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=(*MODES, "stages"))
     add_workspace_args(parser)
-    parser.add_argument("--file-use", action="store_true",
-                        help="compare file identity and first use with a fixed predecessor per block")
+    control = parser.add_mutually_exclusive_group()
+    control.add_argument("--file-use", action="store_true",
+                         help="compare file identity and first use with a fixed predecessor per block")
+    control.add_argument("--target-control", action="store_true",
+                         help="vary the Cargo target path and require matching sections on arm64 macOS")
     args = parser.parse_args()
     with workspace(args.scratch, args.fixed_path) as tmp:
         report = collect(tmp / "source", args.mode, compare_files=args.file_use,
-                         remap_source=args.remap_source)
+                         remap_source=args.remap_source, target_control=args.target_control)
     if args.fixed_path:
         report["fixed_path"] = True
     print(json.dumps(report))
