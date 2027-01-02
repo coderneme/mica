@@ -56,6 +56,7 @@ pub(super) type Sources = Map<String, String>;
 #[derive(Default)]
 pub(super) struct Project {
     pub sources: Sources,
+    pub queries: Queries,
     pub defs: Map<String, Def>,
     pub imports: Map<String, Set<String>>,
     pub needs: Map<String, Pos>,
@@ -115,7 +116,7 @@ pub(super) enum Kind {
     Get(Box<Expr>, String),
     Call(String, Vec<Expr>),
     // Keep only the checked, unbound query. Each evaluation supplies fresh data and arguments.
-    Matched(Vec<Expr>, std::cell::OnceCell<Box<mica_runtime::Template>>),
+    Matched(Vec<Expr>, std::cell::OnceCell<Query>),
     List(Vec<Expr>),
     Make(String, Vec<(String, Expr)>),
     Binary(String, Box<Expr>, Box<Expr>),

@@ -11,9 +11,50 @@ use mica_engine as mica_runtime;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
+use std::rc::Rc;
 use syntax::*;
 
-type Def = std::rc::Rc<Declaration>;
+type Def = Rc<Declaration>;
+type Query = Rc<CompiledQuery>;
+
+struct CompiledQuery {
+    text: Box<str>,
+    template: mica_runtime::Template,
+}
+
+impl std::ops::Deref for CompiledQuery {
+    type Target = mica_runtime::Template;
+
+    fn deref(&self) -> &Self::Target {
+        &self.template
+    }
+}
+
+// Remember at most one unbound plan for the current entry. A different
+// literal evicts the old one before compilation. Each call checks its own
+// fields and reports errors at its own position, even on a hit.
+#[derive(Default)]
+struct Queries(std::cell::Cell<Option<Query>>);
+
+impl Queries {
+    fn prepare(&self, query: &str) -> anyhow::Result<Query> {
+        let hit = self.0.take().filter(|plan| plan.text.as_ref() == query);
+        let plan = match hit {
+            Some(plan) => plan,
+            None => Rc::new(CompiledQuery {
+                template: mica_runtime::Template::compile(query)?,
+                text: query.into(),
+            }),
+        };
+        self.0.set(Some(plan.clone()));
+        Ok(plan)
+    }
+
+    fn discard_unused(&mut self) {
+        self.0.get_mut().take_if(|plan| Rc::strong_count(plan) == 1);
+    }
+}
+
 type Shared<'a> = &'a [(&'a str, &'a Checker)];
 
 include!("diagnostic.rs");
@@ -49,6 +90,7 @@ impl Checker {
     ) -> std::result::Result<usize, Value> {
         let (mut project, reused) = compile(&files, self.last.take(), shared)
             .map_err(|fault| serde_json::to_value(fault).expect("serializable diagnostic"))?;
+        project.queries.discard_unused();
         project.sources = files;
         self.last = Some(project);
         Ok(reused)
@@ -109,6 +151,7 @@ fn compile(files: &Sources, last: Option<Project>, shared: Shared<'_>) -> Result
     if bytes > 65536 {
         return Err(start.error("E_LIMIT", "source byte limit exceeded"));
     }
+    let mut queries = Queries::default();
     if let Some(mut project) = last {
         let prev = &project.sources;
         if prev == files {
@@ -130,10 +173,12 @@ fn compile(files: &Sources, last: Option<Project>, shared: Shared<'_>) -> Result
                 return Ok((project, reused));
             }
         }
+        queries = project.queries;
     }
 
     let mut project = Project {
         bytes,
+        queries,
         ..Project::default()
     };
     let mut reused = 0;
@@ -294,7 +339,7 @@ fn refresh(
             }
             source == def.source(files)
         };
-        // A freshly parsed matched() needs its own prepared template.
+        // Even a reused template must accept this call's parameter fields.
         if !unchanged || def.deps.contains("matched") {
             pending.push(def);
         }
@@ -524,6 +569,83 @@ mod tests {
         assert_eq!(receiver.check_with(files, &shared), Ok(0));
     }
 
+    fn decision_query(checker: &Checker) -> &Query {
+        let body = &checker.last.as_ref().unwrap().defs["main"].body;
+        body.iter()
+            .find_map(|stmt| match &stmt.1 {
+                Action::Bind(_, _, Expr(_, Kind::Matched(_, cell))) => cell.get(),
+                _ => None,
+            })
+            .expect("query in decision/main.mica")
+    }
+
+    #[test]
+    fn only_the_same_literal_reuses_a_live_plan() {
+        let mut checker = Checker::default();
+        checker.check(sources(MAIN, TESTS)).unwrap();
+        let first = Rc::downgrade(decision_query(&checker));
+        // A full reparse may move the call without changing the literal.
+        let moved = format!("\n{MAIN}");
+        assert_eq!(checker.check(sources(&moved, &format!("\n{TESTS}"))), Ok(0));
+        assert!(Rc::ptr_eq(
+            &first.upgrade().unwrap(),
+            decision_query(&checker)
+        ));
+
+        let changed = moved.replace(".bytes,0,", ".bytes,1,");
+        checker.check(sources(&changed, TESTS)).unwrap();
+        assert!(first.upgrade().is_none());
+        let mut fresh = Checker::default();
+        fresh.check(sources(&changed, TESTS)).unwrap();
+        for minimum in ["minimum=1", "minimum=8192"] {
+            let expected = decision_query(&fresh).bind(&[minimum]).unwrap();
+            decision_query(&checker)
+                .bind(&[minimum])
+                .unwrap()
+                .require_same_plan(&expected)
+                .unwrap();
+        }
+        let second = Rc::downgrade(decision_query(&checker));
+        let start = changed.find("matched(").unwrap();
+        let end = changed[start..].find(';').unwrap() + start;
+        let mut removed = changed;
+        removed.replace_range(start..end, "0");
+        checker.check(sources(&removed, TESTS)).unwrap();
+        assert!(second.upgrade().is_none());
+    }
+
+    #[test]
+    fn reused_query_checks_each_call_and_clears_on_error() {
+        let mut checker = Checker::default();
+        let start = MAIN.find("let hits:").unwrap();
+        let end = MAIN[start..].find(';').unwrap() + start + 1;
+        let extra = MAIN[start..end]
+            .replace("let hits:", "let again:")
+            .replace("Filter {", "Other {");
+        let mut twice = MAIN.to_owned();
+        twice.insert_str(end, &format!("\n    {extra}"));
+        twice.push_str("\nrecord Other { minimum: int, extra: int = 0 }\n");
+        for (source, message) in [
+            (twice, "unused argument $extra"),
+            (
+                MAIN.replace("jsonl.require_range", "jsonl.no_such_operation"),
+                "unknown aggregation or wrong argument count",
+            ),
+        ] {
+            assert_eq!(checker.check(sources(MAIN, TESTS)), Ok(0));
+            let weak = Rc::downgrade(decision_query(&checker));
+            let files = sources(&source, TESTS);
+            let fault = checker.check(files.clone()).unwrap_err();
+            assert_eq!(fault["code"], "E_SCAN");
+            assert!(
+                fault["message"].as_str().unwrap().contains(message),
+                "{fault}"
+            );
+            assert_eq!(fault, Checker::default().check(files).unwrap_err());
+            assert!(checker.last.is_none() && weak.upgrade().is_none());
+        }
+    }
+
     #[test]
     fn changed_parameter_types_invalidate_retained_query_checks() {
         let record = "record Filter { minimum: int }";
@@ -537,15 +659,7 @@ mod tests {
         assert_eq!(checker.check(make(record)), Ok(0));
         assert_eq!(checker.check(make(&format!("{record}\n"))), Ok(2));
         fn plan(checker: &Checker) -> mica_engine::Program {
-            let body = &checker.last.as_ref().unwrap().defs["main"].body;
-            body.iter()
-                .find_map(|stmt| match &stmt.1 {
-                    Action::Bind(_, _, Expr(_, Kind::Matched(_, cell))) => {
-                        Some(cell.get().unwrap().bind(&["minimum=8192"]).unwrap())
-                    }
-                    _ => None,
-                })
-                .expect("query in decision/main.mica")
+            decision_query(checker).bind(&["minimum=8192"]).unwrap()
         }
         let mut clean = Checker::default();
         clean.check(make(record)).unwrap();

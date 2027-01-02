@@ -17,6 +17,17 @@ use syntax::*;
 // Only the in-memory checker shares parsed declarations between entries.
 type Def = Declaration;
 
+// CLI checks are independent. Each call owns its unbound template.
+type Query = Box<mica_runtime::Template>;
+#[derive(Default)]
+struct Queries;
+impl Queries {
+    fn prepare(&self, query: &str) -> anyhow::Result<Query> {
+        let template = mica_runtime::Template::compile(query)?;
+        Ok(Box::new(template))
+    }
+}
+
 type Result<T> = std::result::Result<T, Box<Fault>>;
 // Outside the import grammar, so application code cannot depend on an external test.
 const SUITE: &str = "@suite.mica";

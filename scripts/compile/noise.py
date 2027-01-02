@@ -122,12 +122,22 @@ def prepare(root, mode, source=ROOT, *, inputs=None):
             f.write("\nthread_local! { static PLAN: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) }; }\n")
         check = root / "src/app/check.rs"
         stop = f"\nlet ns = {finish}; assert!(super::PLAN.replace(Some(ns)).is_none());"
-        insert(check,
-               'let template = mica_runtime::Template::compile(query)\n'
-               '                        .map_err(|e| src.0.error("E_SCAN", e.to_string()))?;',
-               start + "\n", "" if mode == "prepared" else stop)
-        if mode == "prepared":
-            insert(check, "prepared.get_or_init(|| Box::new(template));", "", stop)
+        if "prepared.get_or_init(|| template);" in check.read_text():
+            if mode == "prepared":
+                insert(check, "if prepared.get().is_none() {", "", "\n" + start)
+                insert(check, "prepared.get_or_init(|| template);", "", stop)
+            else:
+                # The CLI owns a fresh template. Stop before boxing it, just
+                # as in the previous compiler where the check compiled it.
+                insert(module, "let template = mica_runtime::Template::compile(query)?;",
+                       start + "\n", stop.replace("super::PLAN", "PLAN"))
+        else:
+            insert(check,
+                   'let template = mica_runtime::Template::compile(query)\n'
+                   '                        .map_err(|e| src.0.error("E_SCAN", e.to_string()))?;',
+                   start + "\n", "" if mode == "prepared" else stop)
+            if mode == "prepared":
+                insert(check, "prepared.get_or_init(|| Box::new(template));", "", stop)
         plan = 'PLAN.take().expect("expected one plan")'
         if mode == "stages":
             # Stop the outer clock before retrieving the nested measurement.

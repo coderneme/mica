@@ -2000,3 +2000,57 @@ establish a build speedup.
 六入口连续编辑三组均在两次构建中提速。按版本和文件逐个核对，少生成的词元与
 少解码的字符串恰好对应上版解析器跳过的部分。局部改名的累计申请字节减少约 46%，
 堆峰只降了 322 字节。单入口首次检查及整批替换两次都偏慢，尚无确定结论。
+
+### Keeping the last unbound query in one checker
+
+Compared with [05644e8](https://github.com/coderneme/mica/tree/05644e8e892a41f1f36432a58279769cc24756b3),
+a [Rust checker](../../src/app/compiler.rs) can now reuse a template across
+edits with identical decoded query text. It always validates a new call's
+parameter fields. Use the decision sequences and in-memory timing boundary
+above. For a control with no hits, alternate D with a copy that adds spaces
+after both commas in `require_range`, eight times. Both sides use one checker
+throughout each sequence and include its final release.
+
+Count template compilation and field checks separately from timing. Bind each
+checked template with `minimum=1` and `minimum=8192` and use `require_same_plan`
+against a fresh compile. The five rows and the initial check gave 130 matching
+comparisons. Each build used 24 alternating pairs. Times are in µs per 16
+revisions. Changes are medians of paired differences, new minus old.
+
+| Decision sequence | Templates, old → new | Field checks | First change | Rebuilt medians, old → new | Rebuilt change | Rebuilt ratio interval |
+|---|---:|---:|---:|---:|---:|---:|
+| Edits | 11 → 1 | 11 | -20.44 | 246.19 → 224.31 | -22.12 | 1.080–1.112 |
+| Mixed | 12 → 1 | 12 | -31.29 | 279.04 → 259.38 | -19.44 | 1.062–1.085 |
+| Held | 9 → 1 | 9 | -22.77 | 245.42 → 230.85 | -14.29 | 1.035–1.086 |
+| Wholesale | 16 → 1 | 16 | -31.21 | 326.48 → 296.44 | -28.69 | 1.086–1.109 |
+| Different spelling | 16 → 16 | 16 | -2.73 | 213.35 → 209.62 | -3.65 | 1.006–1.038 |
+
+Only the four repeated-query sequences cleared bbench's threshold in both
+builds. The first decision check was noisy. Shared edits and local renames
+across six entries without queries were slower by 5.71 and 3.85 µs on the
+rebuild, both inconclusive. Blood compared 80 static outcomes and 32 CLI
+results separately from timing.
+
+Decision edits used 2,105 allocation requests instead of 2,264. Peak heap
+above inputs rose 152 bytes and retention rose 160 bytes. Peak process RSS
+in the rebuilt pairs went from 2,672 to 2,640 KiB. Changing the spelling
+every time added 16 requests and 1,034 bytes to peak heap. Six checkers
+without queries retained 48 more bytes in total.
+
+The single-file default probe always creates a fresh project. It showed
++2.99 µs on first compilation and +2.63 µs over 48. Repeating with
+`--target-control` gave +1.08 and -0.09 µs on first compilation, -0.56
+and +2.12 µs over 48. We did not establish a consistent change. The separate
+instrumented probe still showed 13.35–15.13 µs of first-plan overhead.
+
+One clean CLI build took 19.26 → 19.30 s, maximum single-process RSS
+519.72 → 521.08 MiB, binary size 3,834,272 → 3,850,832 bytes.
+A debug library rebuild took 266.92 → 233.15 ms and reverting the edit
+took 208.68 → 208.62 ms. Build measurements are single pairs.
+
+### 同一检查器复用最近的未绑定查询
+
+查询文本不变时，四组连续编辑在两次独立构建中都更快。16 版局部编辑仍核对
+11 次参数字段，只生成一次计划。两种参数值共核对 130 份计划，全部与独立重编一致。
+每次都改查询文本的对照仍编译 16 次。局部编辑多留存 160 字节，六个没有查询的
+入口合计多留存 48 字节。默认首编未见稳定收益，CLI 体积增加 16,560 字节。

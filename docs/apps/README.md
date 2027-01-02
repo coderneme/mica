@@ -1050,8 +1050,15 @@ complete top-level items. If that fails, a full check determines which
 diagnostic comes first. Partial reuse does not count as skipping a module.
 The checker verifies the entry and capabilities, then rechecks changed
 bodies in declaration name order.
-A reparsed body containing `matched()` also needs a new query template, even
-if that body is unchanged. Unchanged modules keep their unbound queries.
+
+Each checker remembers at most one unbound `matched()` template for reuse
+in a newly parsed body. The decoded query text must match exactly. Even
+when the checker rebuilds the whole application, it can reuse this
+template. It still checks the current call's argument fields and reports
+errors at the current location. Different text replaces the remembered
+template. The checker drops that reference if no current call uses it.
+Start a fresh checker to force independent query compilation. The CLI
+keeps no templates between invocations.
 
 A change to the file set, imports, or any non-test declaration's name, defining
 module or signature (including record fields) triggers a full check. Moving a
@@ -1080,8 +1087,8 @@ Only name and byte matches are eligible. The receiver resolves imports,
 checks types and computes impact in its own project. It parses normally
 on a mismatch, a missing dependency or a collision. Entry and test files
 (`main.mica`, `tests.mica`) and modules containing `matched()` never share
-syntax across entries. A prepared query depends on the local parameter
-record. The first binding for a filename wins. More than 32 bindings disable
+syntax across entries. Each entry checks queries against its own
+parameter records. The first binding for a filename wins. More than 32 bindings disable
 sharing. All original module and byte limits apply before reuse.
 
 The returned count includes shared parses. No references to the other
