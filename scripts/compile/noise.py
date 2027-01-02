@@ -135,26 +135,35 @@ def prepare(root, mode, source=ROOT, *, inputs=None):
         else:
             start, finish = "", plan
 
+    # The CLI now owns the entry source for later signature lookup.
+    # Include the transfer in the timed parse. Reuse only the input string.
+    spans = "project.sources.insert(file, src);" in module.read_text()
+    retain = 'project.sources.insert("main.mica".to_owned(), src);' if spans else ""
+    recover = 'src = project.sources.remove("main.mica").unwrap();' if spans else ""
+    parse = 'project.parse("main.mica", text)?;'
+    if spans:
+        parse += "\n                " + retain
     insert(module, "        let project = self.load()?;", f"""
         if self.action == Mode::Check {{
-            let src = fs::read_to_string(&self.entry).unwrap();
+            let {"mut " if spans else ""}src = fs::read_to_string(&self.entry).unwrap();
             let mut rows = Vec::with_capacity(48);
             for _ in 0..48 {{
                 let mut project = Project::default();
                 project.bytes = src.len();
                 let text = std::hint::black_box(src.as_str());
                 {start}
-                project.parse("main.mica", text)?;
+                {parse}
                 project.check()?;
                 let ns = {finish};
                 rows.push(ns);
                 std::hint::black_box(&project);
+                {recover}
             }}
             return Ok(json!(rows));
         }}
 """)
     if mode == "stages":
-        insert(module, 'project.parse("main.mica", text)?;', "",
+        insert(module, parse, "",
                "\nlet parsed = start.elapsed().as_nanos() as u64;")
 
 

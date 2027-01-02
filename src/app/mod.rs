@@ -197,9 +197,8 @@ impl Args {
                 return Err(p.error("E_LIMIT", "source byte limit exceeded"));
             }
             project.bytes += buf.len();
-            let src =
-                std::str::from_utf8(&buf).map_err(|_| p.error("E_MODULE", "expected UTF-8"))?;
-            let imports = project.parse(&file, src)?;
+            let src = String::from_utf8(buf).map_err(|_| p.error("E_MODULE", "expected UTF-8"))?;
+            let imports = project.parse(&file, &src)?;
             if file == SUITE {
                 if !project
                     .defs
@@ -228,6 +227,11 @@ impl Args {
                         "tests.mica is reserved for test discovery with --module",
                     ));
                 }
+            }
+            // Only inspection can request arbitrary declarations. A check
+            // needs the entry signature. Execution needs neither.
+            if inspect || (self.action == Mode::Check && file == "main.mica") {
+                project.sources.insert(file, src);
             }
             todo.extend(imports);
         }
@@ -362,7 +366,7 @@ impl Args {
             let mut report = json!({
                 "checked": true,
                 "source_bytes": project.bytes,
-                "entry": main.signature,
+                "entry": main.signature(&project.sources),
                 "needs": project.needs.keys().collect::<Vec<_>>(),
                 "modules": project.imports.keys().collect::<Vec<_>>(),
             });

@@ -58,19 +58,19 @@ impl Project {
             .deps
             .iter()
             .filter_map(|n| {
-                self.defs
-                    .get(n)
-                    .map(|d| json!({"name":n,"signature":d.signature,"location":d.pos}))
+                self.defs.get(n).map(
+                    |d| json!({"name":n,"signature":d.signature(&self.sources),"location":d.pos}),
+                )
             })
             .collect::<Vec<_>>();
         let mut report = json!({
-            "symbol":name,"signature":symbol.signature,"location":symbol.pos,
+            "symbol":name,"signature":symbol.signature(&self.sources),"location":symbol.pos,
             "dependencies":refs,"callers":callers,"affected":affected,"tests":tests,
             "needs":self.needs.keys().collect::<Vec<_>>(),"effects":[],
             "incomplete":uncertain,"truncated":false,
         });
         if expand {
-            report["source"] = Value::from(symbol.source.clone());
+            report["source"] = Value::from(symbol.source(&self.sources));
         }
         Ok(report)
     }

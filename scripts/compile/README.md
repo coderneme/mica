@@ -1822,3 +1822,74 @@ Modules containing `matched()` always prepare their own queries per entry.
 首次共 23 个文件绑定，实际解析 14 次。连续 16 版共享修改从 113 次解析降至 29 次，独立重建后整轮中位用时从
 1.53 降至 0.88 毫秒，六个检查器合计少留存 203,369 字节。计入首轮和最终释放。单入口无稳定提速，
 编辑时额外留存 80 字节。Rust 增量重编在这次对照中较慢。上述收益限于宿主明确复用的跨入口检查。
+
+### Declaration source ranges
+
+The [entry-sharing checker](https://github.com/coderneme/mica/tree/a5f853ca2f56ddd2649877f8b4e909514db5d754)
+made a separate allocation for each reference-counted declaration. A trace of
+the 16 decision edits found 85 such allocations, offset by two removed when
+scheduling the test module. It also found 85 copies of signatures and 85
+copies of bodies including their signatures. The checker already owns the
+source. Keeping byte ranges into that revision removes both copies. An edit
+compares the old and new ranges against **their own** files. Shared syntax
+still requires identical input bytes.
+
+We used the same sequences and two builds per revision as above. Both sides
+share modules. Times in µs cover the entire in-memory sequence including
+release. Negative paired changes favor ranges. Counts come from separate
+allocator runs. Both builds agreed on all counts and heap measurements.
+
+| Sequence | Requests, old → new | First paired change | Rebuilt medians, old → new | Rebuilt change |
+|---|---:|---:|---:|---:|
+| Decision once | 311 → 291 | -1.7 | 81.7 → 80.3 | -2.4 |
+| Edits | 2,671 → 2,501 | -13.7 | 279.2 → 268.5 | -14.2 |
+| Mixed | 3,254 → 3,042 | -6.2 | 322.5 → 301.6 | -22.3 |
+| Held | 2,845 → 2,655 | -13.0 | 287.8 → 271.2 | -14.9 |
+| Wholesale | 4,239 → 3,951 | -16.7 | 372.3 → 347.9 | -21.4 |
+| Six entries once | 5,165 → 5,035 | -9.7 | 555.6 → 549.4 | -4.2 |
+| Six entries unchanged | 5,345 → 5,215 | -4.3 | 596.7 → 592.2 | -8.8 |
+| Shared edits | 9,560 → 8,710 | -22.7 | 935.6 → 871.6 | -57.1 |
+| Local renames | 12,575 → 12,145 | -20.4 | 1,016.6 → 991.6 | -15.7 |
+| Combined | 11,437 → 10,763 | -30.5 | 1,038.6 → 985.9 | -49.6 |
+
+Only decision edits cleared bbench's speed threshold and noise checks in
+both builds (ratio intervals 1.033–1.075 and 1.022–1.081). On that sequence
+heap peak above inputs fell from 31,353 to 30,651 bytes and retention from
+29,702 to 27,653. On shared edits the corresponding figures were
+394,256 → 367,154 and 403,359 → 375,888. Peak process RSS across the rebuilt
+pairs was 2,736 → 2,640 KiB and 4,592 → 4,320 KiB respectively. An initial
+12-pair trial had wholesale replacement 3.2 µs slower.
+
+<details>
+<summary>Decision edits, individual new minus old times in ns, one row per build, old first in odd rounds</summary>
+
+```text
+-22875 -13500 -7084 -25875 -5208 -12166 -28584 -11959 -8666 -19792 -11541 -16624 7417 -13834 -15458 -15583 23042 -30542 -500 -31251 -2709 -19916 61875 -26333
+-34750 -5000 -49917 -36042 -5667 -28208 27167 -4208 -5583 -40875 -19375 23541 -27250 -10833 -17125 -21166 13208 -4374 6833 -13042 -7875 -34292 -19083 -15292
+```
+
+</details>
+
+The single-file probe includes registering the entry source during parsing
+when the compiler keeps ranges. Only the input string is recovered for the
+next independent compile. One comparison showed +1.43 µs
+on first compilation and -5.81 µs over 48 (median absolute deviations
+2.49 and 16.33 µs). The first plan still took 23.2 or 24.2 µs longer
+than later plans depending on the previous executable.
+
+With the same Rust build commands, a clean CLI pair took 21.02 → 21.83 s
+(65.52 → 68.89 s CPU, maximum single-process RSS 515.48 → 515.39 MiB).
+The release binary grew 32 bytes to 3,834,272. A clean debug library pair
+took 8.78 → 8.71 s. An incremental edit took 206.7 → 207.1 ms and restoring
+it took 206.3 → 213.4 ms. These are single observations.
+
+Blood compared 80 static outcomes and 32 CLI results. Separately, 20 expanded
+context and impact comparisons covered UTF-8 comments, changed offsets,
+a type error and restoration. Tests with six entries retained the same 19
+static associations. All 19 tests passed on both equivalent sources.
+
+### 声明直接引用本版源码
+
+检查器用字节范围定位签名与正文，编辑时分别从新旧源码取值。十组编译序列的申请次数、
+额外堆峰值与留存均下降。两轮都得到 bbench 明确提速结论的只有单入口连续编辑。
+六入口共享修改仍只解析 29 次，额外堆峰值减少 27,102 字节。展开的源码和错误位置逐项对照旧版。

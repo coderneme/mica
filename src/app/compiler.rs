@@ -18,14 +18,13 @@ type Shared<'a> = &'a [(&'a str, &'a Checker)];
 
 include!("diagnostic.rs");
 
-type Sources = BTreeMap<String, String>;
 type Result<T> = std::result::Result<T, Box<Fault>>;
 
 /// Checks consecutive revisions of a single application in memory.
 /// Keep separate checkers per entry and per set of physical module bindings.
 #[derive(Default)]
 pub struct Checker {
-    last: Option<(Sources, Project)>,
+    last: Option<Project>,
 }
 
 impl Checker {
@@ -48,9 +47,10 @@ impl Checker {
         files: BTreeMap<String, String>,
         shared: &[(&str, &Checker)],
     ) -> std::result::Result<usize, Value> {
-        let (project, reused) = compile(&files, self.last.take(), shared)
+        let (mut project, reused) = compile(&files, self.last.take(), shared)
             .map_err(|fault| serde_json::to_value(fault).expect("serializable diagnostic"))?;
-        self.last = Some((files, project));
+        project.sources = files;
+        self.last = Some(project);
         Ok(reused)
     }
 
@@ -59,7 +59,7 @@ impl Checker {
     /// bind this file. A missing symbol, different origin or failed check
     /// returns `None`, never a claim that no tests are affected.
     pub fn impact(&self, file: &str, symbol: &str) -> Option<Value> {
-        let (_, project) = self.last.as_ref()?;
+        let project = self.last.as_ref()?;
         let def = project.defs.get(symbol)?;
         if def.pos.file.as_str() != file {
             return None;
@@ -74,14 +74,14 @@ fn share(project: &mut Project, files: &Sources, name: &str, shared: Shared<'_>)
     if shared.is_empty() || shared.len() > 32 || matches!(name, "main.mica" | "tests.mica") {
         return false;
     }
-    let Some((sources, other)) = shared
+    let Some(other) = shared
         .iter()
         .find(|(file, _)| *file == name)
         .and_then(|(_, checker)| checker.last.as_ref())
     else {
         return false;
     };
-    if sources.get(name) != Some(&files[name]) {
+    if other.sources.get(name) != Some(&files[name]) {
         return false;
     }
     let imports = &other.imports[name];
@@ -104,11 +104,7 @@ fn share(project: &mut Project, files: &Sources, name: &str, shared: Shared<'_>)
     true
 }
 
-fn compile(
-    files: &Sources,
-    last: Option<(Sources, Project)>,
-    shared: Shared<'_>,
-) -> Result<(Project, usize)> {
+fn compile(files: &Sources, last: Option<Project>, shared: Shared<'_>) -> Result<(Project, usize)> {
     let start = Pos::start("main.mica");
     if files.len() > 32 {
         return Err(start.error("E_LIMIT", "at most 32 modules"));
@@ -117,8 +113,9 @@ fn compile(
     if bytes > 65536 {
         return Err(start.error("E_LIMIT", "source byte limit exceeded"));
     }
-    if let Some((prev, mut project)) = last {
-        if prev == *files {
+    if let Some(mut project) = last {
+        let prev = &project.sources;
+        if prev == files {
             return Ok((project, files.len()));
         }
         if prev.keys().eq(files.keys()) {
@@ -127,7 +124,6 @@ fn compile(
                 .filter(|(name, text)| prev[*name] != **text)
                 .map(|(name, _)| name.as_str())
                 .collect();
-            drop(prev);
             if let Some(result) = refresh(&mut project, files, &dirty, shared) {
                 let reused = result?;
                 project.bytes = bytes;
@@ -188,25 +184,20 @@ fn refresh(
     }
     // Both traversals use declaration name order. Signatures include names,
     // parameter and result types, and the complete fields of a record.
+    // Keep the previous source alive just for this comparison. Spans
+    // in the replacement tree always resolve against the new files.
+    let previous = std::mem::take(&mut project.sources);
     let mut prior = Vec::new();
     let mut tests = BTreeMap::new();
     project.defs.retain(|_, def| {
         if !dirty.contains(&def.pos.file.as_str()) {
             return true;
         }
-        // Release the old body before parsing its replacement. Other entries
-        // may still own the declaration, in which case leave it untouched.
-        let (signature, source) = match Def::get_mut(def) {
-            Some(d) => (
-                std::mem::take(&mut d.signature),
-                std::mem::take(&mut d.source),
-            ),
-            None => (def.signature.clone(), def.source.clone()),
-        };
+        let source = def.source(&previous);
         if def.test {
             tests.insert(source, def.pos.file.clone());
         } else {
-            prior.push((def.pos.file.clone(), signature, source));
+            prior.push((def.pos.file.clone(), def.signature(&previous), source));
         }
         false
     });
@@ -234,13 +225,13 @@ fn refresh(
         // Tests cannot be referenced. Their source includes the unique
         // test name, so a rename does not invalidate other tests.
         let unchanged = if def.test {
-            tests.get(&def.source) == Some(&def.pos.file)
+            tests.get(def.source(files)) == Some(&def.pos.file)
         } else {
             let (file, signature, source) = prior.next()?;
-            if file != def.pos.file || signature != def.signature {
+            if file != def.pos.file || signature != def.signature(files) {
                 return None;
             }
-            source == def.source
+            source == def.source(files)
         };
         // A freshly parsed matched() needs its own prepared template.
         if !unchanged || def.deps.contains("matched") {
@@ -314,6 +305,38 @@ mod tests {
     }
 
     #[test]
+    fn declaration_ranges_follow_the_current_source() {
+        let mut checker = Checker::default();
+        let moved = MAIN.replace("fn classify", "// 审核\n\nfn classify");
+        let edited = moved
+            .replace("hits: int", "hits:  int")
+            .replace("if hits == 0", "// 分支\n    if hits == 0");
+        for (main, skipped) in [
+            (MAIN, 0),
+            (moved.as_str(), 1),
+            (edited.as_str(), 0),
+            (MAIN, 0),
+        ] {
+            assert_eq!(checker.check(sources(main, TESTS)), Ok(skipped));
+            let project = checker.last.as_ref().unwrap();
+            let report = project.inspect("classify", true, None).unwrap();
+            let start = main.find("fn classify").unwrap();
+            let end = main.find("\n}\n\nfn main").unwrap() + 2;
+            assert_eq!(report["source"], &main[start..end]);
+            assert_eq!(
+                report["signature"],
+                main[start..].split_once(" {").unwrap().0
+            );
+            let mut fresh = Checker::default();
+            fresh.check(sources(main, TESTS)).unwrap();
+            assert_eq!(
+                checker.impact("main.mica", "classify"),
+                fresh.impact("main.mica", "classify")
+            );
+        }
+    }
+
+    #[test]
     fn moving_a_function_invalidates_unchanged_callers() {
         let policy = &MAIN[MAIN.find("fn classify(").unwrap()..MAIN.find("fn main(").unwrap()];
         let main = MAIN.replace(policy, "import policy;\nimport other;\n");
@@ -376,7 +399,7 @@ mod tests {
         assert_eq!(checker.check(make(record)), Ok(0));
         assert_eq!(checker.check(make(&format!("{record}\n"))), Ok(2));
         fn plan(checker: &Checker) -> mica_engine::Program {
-            let body = &checker.last.as_ref().unwrap().1.defs["main"].body;
+            let body = &checker.last.as_ref().unwrap().defs["main"].body;
             body.iter()
                 .find_map(|stmt| match &stmt.1 {
                     Action::Bind(_, _, Expr(_, Kind::Matched(_, cell))) => {

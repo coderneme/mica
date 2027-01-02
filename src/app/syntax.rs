@@ -51,8 +51,11 @@ impl Pos {
     }
 }
 
+pub(super) type Sources = Map<String, String>;
+
 #[derive(Default)]
 pub(super) struct Project {
+    pub sources: Sources,
     pub defs: Map<String, Def>,
     pub imports: Map<String, Set<String>>,
     pub needs: Map<String, Pos>,
@@ -61,8 +64,10 @@ pub(super) struct Project {
 
 pub(super) struct Declaration {
     pub pos: Pos,
-    pub signature: String,
-    pub source: String,
+    // Token boundaries in this declaration's own module.
+    start: usize,
+    signature_end: usize,
+    end: usize,
     pub deps: Set<String>,
     pub fields: Vec<Field>,
     pub result: String,
@@ -71,6 +76,14 @@ pub(super) struct Declaration {
 }
 
 impl Declaration {
+    pub fn signature<'a>(&self, files: &'a Sources) -> &'a str {
+        &files[self.pos.file.as_str()][self.start..self.signature_end]
+    }
+
+    pub fn source<'a>(&self, files: &'a Sources) -> &'a str {
+        &files[self.pos.file.as_str()][self.start..self.end]
+    }
+
     pub fn record(&self) -> bool {
         self.result.is_empty()
     }
@@ -554,8 +567,9 @@ impl Project {
             let sig_end = p.end;
             let body = if record { vec![] } else { p.block(0)? };
             let def = Declaration {
-                signature: src[start..sig_end].into(),
-                source: src[start..p.end].into(),
+                start,
+                signature_end: sig_end,
+                end: p.end,
                 pos,
                 fields,
                 result,
