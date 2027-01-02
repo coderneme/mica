@@ -1,4 +1,4 @@
-"""Measure repeatability of one Mica compiler build. Only the temporary copy has timers."""
+"""Measure Mica compiler repeatability or compare two local source trees. Only the temporary copy has timers."""
 import argparse
 from contextlib import contextmanager
 import hashlib
@@ -101,16 +101,18 @@ def insert(path, anchor, before, after=""):
     path.write_text(text.replace(anchor, before + anchor + after))
 
 
-def prepare(root, mode):
+def prepare(root, mode, source=ROOT, *, inputs=None):
     files = [".cargo/config.toml", "Cargo.toml", "Cargo.lock", "engine/Cargo.toml",
              "examples/control/Cargo.toml", "examples/control/control.rs", "examples/triage.mica", SAMPLE]
-    files.extend(f.relative_to(ROOT) for f in (ROOT / "src").rglob("*.rs"))
+    files.extend(f.relative_to(source) for f in (source / "src").rglob("*.rs"))
     for file in files:
         (root / file).parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(ROOT / file, root / file)
+        shutil.copyfile(source / file, root / file)
     if digest(root / SAMPLE) != INPUT:
         raise ValueError("review the single-module fixture before collecting samples")
 
+    if inputs is not None:
+        inputs.update((str(f), digest(root / f)) for f in files)
     module = root / "src/app/mod.rs"
     start = "let start = std::time::Instant::now();"
     finish = "start.elapsed().as_nanos() as u64"
@@ -296,28 +298,41 @@ def file_use(root, tools, expected):
                 repeat_minus_switch_ns=contrasts("R", "N"))
 
 
-def collect(root, mode, *, compare_files=False, remap_source=False, target_control=False):
+def collect(root, mode, *, compare_files=False, remap_source=False, target_control=False, baseline=None):
     stages = mode == "stages"
     if stages and compare_files:
         raise ValueError("stages requires balanced groups, omit --file-use")
     if target_control and (compare_files or platform.system() != "Darwin" or platform.machine() != "arm64"):
         raise ValueError("target control requires arm64 macOS and balanced groups")
-    prepare(root, mode)
+    if baseline is not None and (compare_files or target_control):
+        raise ValueError("source comparison requires balanced groups without file controls")
+    sources = {}
+    if baseline is None:
+        prepare(root, mode)
     env = build_env(root, remap_source)
     tools = {}
     for name in "AB":
         target = root.parent / ("alternate-build-target" if target_control and name == "B" else name)
+        if baseline is not None:
+            # Start each compiler from scratch at the same source and target paths.
+            root.mkdir()
+            sources[name] = {}
+            prepare(root, mode, baseline if name == "A" else ROOT, inputs=sources[name])
+            target = root / "target"
         subprocess.run(["cargo", "build", "--offline", "--locked", "--release",
                         "--bin", "mica", "--jobs", "4", "--target-dir", target], cwd=root, env=env, check=True)
         tools[name] = target / "release/mica"
-        if target_control:
+        if target_control or baseline is not None:
             # Keep the launch paths the same length and copy both files alike.
             tools[name] = root.parent / f"run-{name}"
             shutil.copy2(target / "release/mica", tools[name])
+        if baseline is not None and name == "A":
+            shutil.rmtree(root)
     hashes = {k: digest(f) for k, f in tools.items()}
     if os.path.samefile(*tools.values()):
         raise ValueError("expected two independent compiler files")
-    if not target_control and hashes["A"] != hashes["B"]:
+    same_source = not sources or sources["A"] == sources["B"]
+    if same_source and not target_control and hashes["A"] != hashes["B"]:
         raise ValueError(f"expected independent byte-identical builds, got {hashes}")
     if target_control:
         different = target_difference(tools["A"], tools["B"])
@@ -335,8 +350,14 @@ def collect(root, mode, *, compare_files=False, remap_source=False, target_contr
         results = dict(groups=groups, **summary)
     if hashes != {k: digest(f) for k, f in tools.items()}:
         raise ValueError("compiler changed during measurement")
+    if sources:
+        results["compiler_inputs"] = sources
     if remap_source:
-        results.update(remap_source=True, code_sha256=code_digest(tools["A"]))
+        results["remap_source"] = True
+        if sources:
+            results["code_sha256"] = {k: code_digest(f) for k, f in tools.items()}
+        else:
+            results["code_sha256"] = code_digest(tools["A"])
     if target_control:
         results.update(target_control=True, differing_bytes_outside_sections=different)
     return dict(mode=mode, source_sha256=INPUT, builds=hashes, first_use_ns=first_use,
@@ -352,10 +373,13 @@ def main():
                          help="compare file identity and first use with a fixed predecessor per block")
     control.add_argument("--target-control", action="store_true",
                          help="vary the Cargo target path and require matching sections on arm64 macOS")
+    control.add_argument("--baseline", type=Path, metavar="DIR",
+                         help="build a trusted local Mica tree as A and this tree as B at the same paths")
     args = parser.parse_args()
     with workspace(args.scratch, args.fixed_path) as tmp:
         report = collect(tmp / "source", args.mode, compare_files=args.file_use,
-                         remap_source=args.remap_source, target_control=args.target_control)
+                         remap_source=args.remap_source, target_control=args.target_control,
+                         baseline=args.baseline)
     if args.fixed_path:
         report["fixed_path"] = True
     print(json.dumps(report))

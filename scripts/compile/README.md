@@ -1469,3 +1469,62 @@ cannot establish a stable speedup or explain the operating system's role.
 目标为 A 时，仅把前序换成同字节副本，首次计划就多用 3.417 微秒。
 再把前序换成另一构建，组内差值的中位数为 +0.406 微秒。重链接对照中
 B 与 A 的差值出现变号。四组结果不足以确定稳定收益或操作系统层面的原因。
+
+### Compare two compiler revisions · 两版编译器同路径配对
+
+Use two trusted local Mica trees. Run the tool from the tree under test (B).
+Pass the baseline root (A) with `--baseline`. Both builds use the current
+probe, the same temporary source and Cargo target paths, and the same
+849-byte input. Each starts from an empty directory. The tool keeps A's
+binary outside the build directory, then rebuilds B and alternates the two
+files in the existing 16 balanced groups. Each invocation measures 82 compiler processes
+including two file first uses, which are reported separately.
+
+在待测源码树 B 中运行。将 `base` 设为可信的本地 Mica 基线源码树 A，
+`scratch` 设为已有的临时工作目录。两个版本均会编译并运行。
+先用当前源码与自身对照，再比较两个版本。固定路径时，临时目录下的
+`mica-compile` 必须尚不存在。每条命令单独运行。
+
+```sh
+python3 scripts/compile/noise.py plan --scratch "$scratch" --fixed-path --baseline . > control.json
+python3 scripts/compile/noise.py plan --scratch "$scratch" --fixed-path --baseline "$base" > plan.json
+python3 scripts/compile/noise.py whole --scratch "$scratch" --fixed-path --baseline "$base" > whole.json
+```
+
+Check `compiler_inputs.A` and `compiler_inputs.B` for unintended changes.
+They list relative paths and SHA-256 digests of copied files before inserting
+timers. Equal inputs still require identical binaries. Different inputs can
+produce identical binaries. Use `builds` to check the artifacts. With
+`--remap-source` the comparison reports `code_sha256` separately for A and B.
+Source comparison excludes `--file-use` and `--target-control`.
+
+`median_b_minus_a_ns` 是各组内 B 减 A 的中位差，负值表示 B 用时较少。
+每组同时覆盖同文件和换文件两种前序。进程内从头编译 48 次，后续单次
+取第 2 至 48 次的中位数。单测 `plan` 与未分段 `whole`，不要相加。
+核对两份插桩前的文件清单、程序摘要和独立的正确性回归。计时本身
+不能证明两版输出相同。对调两棵树复测时，保持测量脚本相同并反转差值符号。
+
+A discarded change combined the construction and sharing of input
+requirements. Only `src/plan.rs` differed from
+[c620ded](https://github.com/coderneme/mica/tree/c620dedce5b4ef9188916739731c559319484a44).
+The table shows candidate minus original in µs on arm64 macOS with Rust 1.92.0.
+Each row is one run. Reversing the trees reproduced both binary digests for
+each mode. The control compares two identical builds of the original.
+
+| Probe · 计时 | First · 首次 | Second · 第二次 | Later · 后续 | First 5 · 前五次 | First 16 · 前十六次 | All 48 · 累计 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Plan control · 同版计划 | -0.416 | 0.000 | 0.000 | -0.302 | +0.281 | +0.097 |
+| Plan · 计划 | -0.323 | -0.062 | +0.021 | +0.740 | +0.351 | +0.788 |
+| Plan reversed · 计划反向 | -1.281 | +0.093 | +0.001 | +0.333 | -0.824 | -0.541 |
+| Whole · 完整 | -0.385 | -0.156 | -0.021 | -2.646 | +0.377 | -0.486 |
+| Whole reversed · 完整反向 | -0.667 | -0.177 | -0.042 | -2.177 | -1.583 | -0.903 |
+
+In a separate four-file check with two more source roots, the first plan
+was 1.188 µs faster, but 48 complete compilations took 4.203 µs longer.
+The last 32 accounted for most of the loss. We kept the original compiler.
+
+这次候选把输入约束的构造与共享放在一起。同源码对照也测到了首次差异，
+不能把一次小幅领先当作稳定收益。另取两个目录，各建一对程序，在每组中
+配平四个文件的 16 种前序组合。32 组中有 24 组的完整 48 次累计变慢，
+其中第 17 至 48 次的配对中位差为 +4.157 微秒。两个目录分别慢了
+6.802 和 1.795 微秒。保留原编译器。各列独立取中位数，不能相加。
