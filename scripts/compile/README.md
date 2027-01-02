@@ -1893,3 +1893,57 @@ static associations. All 19 tests passed on both equivalent sources.
 检查器用字节范围定位签名与正文，编辑时分别从新旧源码取值。十组编译序列的申请次数、
 额外堆峰值与留存均下降。两轮都得到 bbench 明确提速结论的只有单入口连续编辑。
 六入口共享修改仍只解析 29 次，额外堆峰值减少 27,102 字节。展开的源码和错误位置逐项对照旧版。
+
+### Reusing declarations inside an edited file
+
+Against [40152c6](https://github.com/coderneme/mica/tree/40152c6437cf34e64387736e48da7260fe77e63a),
+use the same six-entry bindings and decision sequences above. Both versions
+share modules. The Rust checker still lexes an edited file. It can skip
+rebuilding a declaration when its source bytes, offsets and coordinates
+match in that file. It prepares bodies with `matched()` again. Offsets alone
+miss edits that exchange spaces and newlines.
+
+Each build used 24 alternating pairs. We timed all 16 revisions including
+the first checks and final drop (96 calls with six entries). Declaration
+counts come from a separate trace at syntax node construction. Paired
+changes are medians in µs, new minus old. Intervals are bbench speed ratios
+for the independent rebuild, with timing and correctness checked separately.
+
+| Edits | Declarations built | First change | Rebuilt medians, old → new | Rebuilt change | Ratio interval |
+|---|---:|---:|---:|---:|---:|
+| Local renames | 215 → 80 | -162.33 | 929.02 → 753.77 | -176.12 | 1.217–1.241 |
+| Shared | 125 → 80 | -43.06 | 864.10 → 820.75 | -41.69 | 1.037–1.071 |
+| Combined | 177 → 81 | -123.12 | 929.90 → 811.31 | -119.33 | 1.137–1.157 |
+| Decision edits | 85 → 51 | -2.42 | 236.25 → 233.12 | -4.02 | 0.999–1.031 |
+| Decision mixed | 106 → 97 | +1.87 | 268.29 → 272.88 | +4.81 | 0.960–1.004 |
+
+Only the first three rows cleared bbench's threshold in both builds.
+Unchanged inputs, first checks, held edits and wholesale replacement
+were inconclusive. Local renames used 7,075 allocation requests instead
+of 12,145. Peak heap above inputs stayed at 367,154 bytes. Retention rose
+by 50 bytes and maximum process RSS in the rebuild went from 4,336 to
+4,368 KiB. On held edits the extra heap peak rose 280 bytes.
+
+In a separate unsegmented default compilation probe, the paired change
+was -0.83 µs on the first call and +0.18 µs over 48 calls (median absolute
+deviations 0.75 and 1.99 µs). No sustained speedup was established.
+A separate instrumented probe put first query preparation 0.55 µs slower.
+The new build's first plan still took 14.73–16.42 µs longer than later
+plans depending on the preceding executable.
+One clean CLI build pair took 19.07 → 18.39 s, maximum single-process
+RSS 520.69 → 516.31 MiB, binary size unchanged at 3,834,272 bytes.
+An incremental debug library rebuild took 226.47 → 220.62 ms and restoring
+the source took 191.28 → 193.42 ms. These are single pairs.
+
+Blood compared 80 static outcomes including 16 expected diagnostics and
+32 CLI results. We also checked fresh and incremental impacts at every step
+of the seven edit sequences. A [regression test](../../src/app/compiler.rs)
+checks node identity, changed line and column positions, and decoded strings
+after a reused declaration.
+
+### 复用改动文件中位置不变的声明
+
+六入口连续修改 16 版，局部改名、共享函数等价改写和两者交替在两次构建中都更快。
+局部改名时，实际构造的声明从 215 个降到 80 个，整批堆峰不变，留存多 50 字节。
+单入口混合修改两次分别慢 1.87 和 4.81 微秒，计时区间没有给出确定结论。
+默认首编、整批替换和无修改复查也没有确定收益。

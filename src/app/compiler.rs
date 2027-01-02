@@ -188,12 +188,20 @@ fn refresh(
     // in the replacement tree always resolve against the new files.
     let previous = std::mem::take(&mut project.sources);
     let mut prior = Vec::new();
+    // A stable byte range preserves source spans. Check line and column
+    // separately because even same-length edits can change line breaks.
+    let mut unchanged = BTreeMap::new();
     let mut tests = BTreeMap::new();
     project.defs.retain(|_, def| {
         if !dirty.contains(&def.pos.file.as_str()) {
             return true;
         }
         let source = def.source(&previous);
+        let at = &def.pos;
+        if files[at.file.as_str()].get(def.span()) == Some(source) && !def.deps.contains("matched")
+        {
+            unchanged.insert((at.file.clone(), at.line, at.column), def.clone());
+        }
         if def.test {
             tests.insert(source, def.pos.file.clone());
         } else {
@@ -209,7 +217,11 @@ fn refresh(
         if share(project, files, name, shared) {
             reused += 1;
         } else {
-            project.parse(name, &files[name]).ok()?;
+            project
+                .parse_with(name, &files[name], |at| {
+                    unchanged.remove(&(at.file.clone(), at.line, at.column))
+                })
+                .ok()?;
         }
         if project.imports[name] != imports {
             return None;
@@ -333,6 +345,46 @@ mod tests {
                 checker.impact("main.mica", "classify"),
                 fresh.impact("main.mica", "classify")
             );
+        }
+    }
+
+    #[test]
+    fn reuse_keeps_positions_and_decoded_strings_in_sync() {
+        let mut checker = Checker::default();
+        checker.check(sources(MAIN, TESTS)).unwrap();
+        let definition = |c: &Checker, name: &str| c.last.as_ref().unwrap().defs[name].clone();
+        let first = definition(&checker, "empty");
+        let mut second = definition(&checker, "inclusive");
+        let last = definition(&checker, "invalid_limit");
+
+        // Parsing resumes after skipped declarations containing JSON strings.
+        let edited = TESTS.replace("rejected", "declined");
+        assert_eq!(checker.check(sources(MAIN, &edited)), Ok(1));
+        assert!(Def::ptr_eq(&first, &definition(&checker, "empty")));
+        let changed = definition(&checker, "invalid_limit");
+        assert!(!Def::ptr_eq(&last, &changed));
+        let Action::Return(Expr(_, Kind::Binary(_, _, rhs))) = &changed.body.last().unwrap().1
+        else {
+            panic!("expected a comparison");
+        };
+        assert!(matches!(&rhs.1, Kind::Lit(value) if value == "declined"));
+
+        // Same offset and bytes, different line or column. Neither can use
+        // the old node, even though its body is still known to type check.
+        for prefix in [" \n", "\n "] {
+            let moved = edited.replace("\n\ntest inclusive", &format!("{prefix}test inclusive"));
+            let files = sources(MAIN, &moved);
+            checker.check(files.clone()).unwrap();
+            let mut fresh = Checker::default();
+            fresh.check(files).unwrap();
+            let current = definition(&checker, "inclusive");
+            assert!(!Def::ptr_eq(&second, &current));
+            let expected = definition(&fresh, "inclusive");
+            assert_eq!(
+                (current.pos.line, current.pos.column),
+                (expected.pos.line, expected.pos.column)
+            );
+            second = current;
         }
     }
 

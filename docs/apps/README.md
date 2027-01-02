@@ -1042,8 +1042,11 @@ fn main() {
 ```
 
 `Ok(n)` counts modules whose parsing was skipped. Identical input reuses the last
-successful check. On its own, `check` reparses changed modules. It checks the
-entry and capabilities, then rechecks changed bodies in declaration name order.
+successful check. When `check` revisits an edited module it still lexes the
+whole file. It can keep a declaration from that file if the same byte range
+contains exactly the same source and its starting line and column still
+match. This does not count as skipping the module. It checks the entry and
+capabilities, then rechecks changed bodies in declaration name order.
 A reparsed body containing `matched()` also needs a new query template, even
 if that body is unchanged. Unchanged modules keep their unbound queries.
 

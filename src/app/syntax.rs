@@ -81,7 +81,11 @@ impl Declaration {
     }
 
     pub fn source<'a>(&self, files: &'a Sources) -> &'a str {
-        &files[self.pos.file.as_str()][self.start..self.end]
+        &files[self.pos.file.as_str()][self.span()]
+    }
+
+    pub fn span(&self) -> std::ops::Range<usize> {
+        self.start..self.end
     }
 
     pub fn record(&self) -> bool {
@@ -202,7 +206,7 @@ struct Parser<'a> {
     file: Rc<String>,
     tokens: std::vec::IntoIter<Token<'a>>,
     now: Token<'a>,
-    // Only literal() consumes quoted tokens, in source order.
+    // Consume in source order, including when skipping a reused declaration.
     strings: std::vec::IntoIter<String>,
     // Byte just past the last consumed token, before any following comments.
     end: usize,
@@ -507,6 +511,15 @@ impl<'a> Parser<'a> {
 
 impl Project {
     pub fn parse(&mut self, file: &str, src: &str) -> Result<Map<String, Pos>> {
+        self.parse_with(file, src, |_| None)
+    }
+
+    pub fn parse_with(
+        &mut self,
+        file: &str,
+        src: &str,
+        mut reuse: impl FnMut(&Pos) -> Option<Def>,
+    ) -> Result<Map<String, Pos>> {
         let mut pos = Pos::start(file);
         let (tokens, strings) = lex(&mut pos, src)?;
         let mut tokens = tokens.into_iter();
@@ -551,6 +564,17 @@ impl Project {
                 || matches!(name.as_str(), "int" | "bool" | "text")
             {
                 return Err(pos.error("E_NAME", format!("duplicate or reserved name {name}")));
+            }
+            if let Some(def) = reuse(&pos).filter(|d| d.start == start) {
+                // The caller matched the whole declaration at these offsets.
+                // It ends with a brace. Advance both lexer streams together.
+                while p.end < def.end {
+                    if p.take().starts_with('"') {
+                        p.strings.next().expect("lexed string");
+                    }
+                }
+                self.defs.insert(name, def);
+                continue;
             }
             if record && !name.as_bytes()[0].is_ascii_uppercase() {
                 return Err(pos.error("E_NAME", "record names start with a capital"));
