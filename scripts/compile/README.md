@@ -1545,6 +1545,22 @@ baseline, B/D the tree under test. Each revision must have identical inputs
 and matching Mach-O sections across paths. `differing_bytes_outside_sections`
 reports A vs C and B vs D under keys A and B. Check `builds` for full hashes.
 
+Compare `code_sha256` for A vs B and C vs D before attributing a timing
+change to different instructions. This hashes each Mach-O `__TEXT,__text`
+section after timing, even without `--remap-source`. Keep the full hashes
+for pairing. Other sections can differ even when the instructions match.
+
+For example, on [522c500](https://github.com/coderneme/mica/tree/522c500287a1f0150d8e45c61512d1a5772ca4f9)
+with Rust 1.92.0, adding `#[inline]` to `InputRequirements::new` changed
+the file hashes but left the instructions identical in both the plan and
+whole probes. Replacing that attribute with a blank line at the same path
+reproduced both binaries byte for byte. The hint showed no code change.
+
+双目录对照会在计时后输出四份指令区摘要，无需改动构建参数。
+同目录比较 A 和 B、C 和 D。一次普通内联提示改变了文件摘要，指令却完全相同。
+在相同位置只多留一个空行，也重建出了与提示版逐字节一致的两份计时程序。
+这种情况下不能把用时差归为内联收益。配对仍以完整文件摘要为准。
+
 Four file first uses are separate. Each of four groups starts with one
 predecessor and covers all 16 ordered file pairs, including repeats
 (72 processes in all). For each file, average the four observations within

@@ -399,6 +399,9 @@ def collect(root, mode, *, compare_files=False, remap_source=False, target_contr
         results["compiler_inputs"] = sources
     if remap_source:
         results["remap_source"] = True
+    # Crossed builds already require Mach-O. Inspect their instructions
+    # without changing the compiler flags to remap source locations.
+    if remap_source or crossed:
         if sources:
             results["code_sha256"] = {k: code_digest(f) for k, f in tools.items()}
         else:
