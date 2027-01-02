@@ -1213,3 +1213,57 @@ difference to a source change. The control does not identify the cause.
 16.356 微秒。固定一对文件重复测量，可能一直观察到同向差异。换另一对
 文件后未必能复现。先看对照，再独立构建复测，才能判断是否值得保留源码
 改动。本组对照无法确定波动的原因。
+
+### Pages outside the order file · 排序范围以外的代码页
+
+Even the [decision query](../../examples/apps/decision/main.mica) enters
+`check_partial_count`, `check_pair_identity` and `check_score_bounds`.
+All three can return at their first guard. The layout report now includes
+`builds.A.extra_check_entry_pages` and the corresponding value for B.
+These count distinct pages containing the three entries outside the pages
+already covered by the selected function bodies. A missing or ambiguous
+symbol gives `null`. Run the [existing layout comparison](layout.py) or
+the relink control above. The order file and timing boundaries stay the same.
+
+现有样例也会进入这三个检查函数，可能在第一项判断后就返回。运行前述
+布局对照或重链接对照即可查看新字段。它统计三个函数入口所在的页，去重并
+扣除所选函数体已覆盖的页。任一符号缺失或不唯一时给出 `null`。排序表和
+计时边界保持不变。静态位置无法说明某页是否已驻留或何时发生缺页。
+
+On arm64 macOS with Rust 1.92.0, 16 KiB pages and the
+[previous layout](https://github.com/coderneme/mica/tree/347015e0d316305627d955bd8cb729adc706a42d),
+both the plan and whole probes covered 4 pages of selected code and
+2 extra pages of check entries. Two experiments tried to reduce that gap.
+The first replaced the three optional field helpers for typed lists,
+typed columns and group tests with the three checks. The second appended
+the checks while preserving all 52 original function positions.
+Neither experiment changed the compiler source.
+
+原排序下，计划和完整编译的计时程序均覆盖 4 页所选代码，另有 2 页包含
+检查入口。试验一用三个收尾检查替换排序表中解析类型列表、带类型的列和
+分组条件的三个辅助函数。试验二保留原有 52 个函数的位置，将检查追加到
+末尾。两种试验均未修改编译器源码。
+
+| Layout · 布局 | Selected pages · 所选函数体 | Extra pages · 额外入口页 | First plan · 首计划 µs | First whole · 完整首编 µs | Whole 1–48 · 完整累计 µs |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Replace, root 1 · 替换一 | 4 | 0 | −0.721 | −0.982 | +5.299 |
+| Replace, root 2 · 替换二 | 4 | 0 | −0.625 | +0.154 | −3.128 |
+| Replace, relinks · 替换后重链接 | 4 | 0 | −0.979 | −0.203 | +3.773 |
+| Append, both roots · 追加 | 5 | 0 | +0.654 | +2.227 | +6.609 |
+
+Times are median paired differences from the previous single-pass layout.
+Positive means slower. Each row uses eight batches of four rotations.
+Each rotation covers all 16 predecessor pairs once, then compares the
+average of two files per side. The first two rows use identical copies
+within each side. The third uses independent links within one root and
+the fourth uses one file per root. First use is separate. In a separate
+instrumented build, replacement reduced median first-plan minor faults
+from 9 to 7. The 48-compile peak RSS rose by 32 KiB. Neither change gave a
+consistent whole-compile improvement, so both were dropped.
+
+各行相对原单次排序取配对差的中位数，正数较慢。每行 8 批，每批轮换
+4 次，每次覆盖全部 16 种前序组合，比较两边各两份文件的均值。前两行
+每边用同字节副本，第三行用同目录独立链接的程序，第四行两目录各取
+一份。首用另计。额外计数的构建中，替换后首次计划轻微缺页中位数从
+9 降至 7，48 次编译后进程峰值 RSS 的中位数增加 32 KiB。两种改法
+都没有稳定改善完整编译，均未采用。

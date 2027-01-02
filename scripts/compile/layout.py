@@ -82,23 +82,46 @@ def map_entries(link_map):
             yield obj, raw, (int(address, 16), int(size, 16))
 
 
-def plan_symbols(link_map, *, include_trims=True):
+def report_entries(entries):
+    # Even the simple report in this fixture enters these checks. A check
+    # can return at its first guard, so count only its entry point.
+    owner = "_$LT$impl$u20$mica_engine..plan..Columns$GT$"
+    found = []
+    for module, method in (("coverage", "check_partial_count"),
+                           ("thresholds", "check_pair_identity"),
+                           ("thresholds", "check_score_bounds")):
+        name = prefix(module) + f"{len(owner)}{owner}{len(method)}{method}17h"
+        start = name.encode("ascii")
+        matches = [pos[0] for _, raw, pos in entries if raw.startswith(start)]
+        if len(matches) != 1:
+            return None
+        found.append(matches[0])
+    return found
+
+
+def read_layout(link_map, *, include_trims=True):
+    entries = list(map_entries(link_map))
     symbols = {}
-    for name, position in selected(map_entries(link_map), include_trims=include_trims):
+    for name, position in selected(entries, include_trims=include_trims):
         if name in symbols:
             raise ValueError("ambiguous Rust symbol in link map")
         symbols[name] = position
     check_names(symbols, "map")
-    return symbols
+    return symbols, report_entries(entries)
 
 
-def placement(symbols, page):
+def plan_symbols(link_map, *, include_trims=True):
+    return read_layout(link_map, include_trims=include_trims)[0]
+
+
+def placement(symbols, page, checks=None):
     # Include the last byte of each body. An entry alone can hide a page crossing.
     covered = set()
     for address, size in symbols.values():
         covered.update(range(address // page, (address + size - 1) // page + 1))
+    extra = None if checks is None else len({a // page for a in checks} - covered)
     return dict(entry_pages=len({a // page for a, _ in symbols.values()}),
-                code_pages=len(covered))
+                code_pages=len(covered), extra_check_entry_pages=extra)
 
 
 def collect(tmp, mode, *, single_pass=False, remap_source=False, relink_control=False):
@@ -131,7 +154,7 @@ def collect(tmp, mode, *, single_pass=False, remap_source=False, relink_control=
         elapsed = time.monotonic_ns() - start
         tools[key] = tmp / key
         shutil.copy2(target / "release/mica", tools[key])
-        found = plan_symbols(link_map)
+        found, checks = read_layout(link_map)
         orders[key] = sorted(found, key=found.get)
         sizes = {name: size for name, (_, size) in found.items()}
         if not builds:
@@ -148,7 +171,7 @@ def collect(tmp, mode, *, single_pass=False, remap_source=False, relink_control=
         builds[key] = dict(sha256=noise.digest(tools[key]), build_ns=elapsed,
                            executable_bytes=tools[key].stat().st_size,
                            entries=len(found), selected_bytes=sum(sizes.values()),
-                           **placement(found, page))
+                           **placement(found, page, checks))
     # Compare actual linker order without publishing addresses or symbol names.
     indices = {name: i for i, name in enumerate(orders["A"])}
     # A's map appends the reader's helpers after the plan functions.
