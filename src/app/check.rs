@@ -46,6 +46,14 @@ pub(super) fn item(ty: &str) -> Option<&str> {
 
 impl Project {
     pub fn check(&self) -> Result<()> {
+        self.check_definitions(self.defs.values())
+    }
+
+    // Keep the usual order: entry, then all selected declarations, then bodies.
+    pub(super) fn check_definitions<'a>(
+        &'a self,
+        defs: impl Iterator<Item = &'a Def> + Clone,
+    ) -> Result<()> {
         for (cap, pos) in &self.needs {
             if cap != "stdin" {
                 return Err(pos.error("E_CAP", format!("unsupported capability {cap}")));
@@ -67,7 +75,7 @@ impl Project {
         if !self.needs.contains_key("stdin") {
             return Err(main.pos.error("E_CAP", "missing needs stdin declaration"));
         }
-        for def in self.defs.values() {
+        for def in defs.clone() {
             for f in &def.fields {
                 self.ty(&def.pos, &f.ty)?;
                 if let Some(v) = &f.default {
@@ -78,7 +86,7 @@ impl Project {
                 self.ty(&def.pos, &def.result)?;
             }
         }
-        for def in self.defs.values().filter(|d| !d.record()) {
+        for def in defs.filter(|d| !d.record()) {
             let scope = Scope::new(&def.fields);
             if !self.block(Cow::Owned(scope), &def.body, &def.result)? {
                 return Err(def

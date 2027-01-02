@@ -71,10 +71,9 @@ fn compile(files: &Sources, last: Option<(Sources, Project)>) -> Result<(Project
                 .map(|(name, _)| name.as_str())
                 .collect();
             drop(prev);
-            if dirty.len() < files.len() && refresh(&mut project, files, &dirty) {
+            if let Some(checked) = refresh(&mut project, files, &dirty) {
+                checked?;
                 project.bytes = bytes;
-                // Recheck all signatures and bodies against the current definitions.
-                project.check()?;
                 return Ok((project, files.len() - dirty.len()));
             }
         }
@@ -105,19 +104,28 @@ fn compile(files: &Sources, last: Option<(Sources, Project)>) -> Result<(Project
     Ok((project, 0))
 }
 
-// Keep unchanged modules in place. If the graph changes or parsing fails,
-// rebuild in normal import order, including the location of any duplicate.
-fn refresh(project: &mut Project, files: &Sources, dirty: &[&str]) -> bool {
-    // A cached matched() has already been checked against its parameter
-    // record. If an exported signature changes, discard the old templates.
-    // Signatures include all record fields. Tests cannot be referenced.
-    let mut signatures = Vec::new();
-    project.defs.retain(|name, def| {
+// None requests a full parse in import order. In particular, a duplicate
+// discovered while reparsing one file may belong to a later file.
+fn refresh(project: &mut Project, files: &Sources, dirty: &[&str]) -> Option<Result<()>> {
+    if dirty.len() == files.len() {
+        return None;
+    }
+    // Both traversals use declaration name order. Signatures include names,
+    // parameter and result types, and the complete fields of a record.
+    let mut prior = Vec::new();
+    let mut tests = BTreeMap::new();
+    project.defs.retain(|_, def| {
         if !dirty.contains(&def.pos.file.as_str()) {
             return true;
         }
-        if !def.test {
-            signatures.push((name.clone(), std::mem::take(&mut def.signature)));
+        if def.test {
+            tests.insert(std::mem::take(&mut def.source), def.pos.file.clone());
+        } else {
+            prior.push((
+                def.pos.file.clone(),
+                std::mem::take(&mut def.signature),
+                std::mem::take(&mut def.source),
+            ));
         }
         false
     });
@@ -125,17 +133,39 @@ fn refresh(project: &mut Project, files: &Sources, dirty: &[&str]) -> bool {
         project.needs.clear();
     }
     for &name in dirty {
-        let imports = project.imports.remove(name).unwrap();
-        if project.parse(name, &files[name]).is_err() || project.imports[name] != imports {
-            return false;
+        let imports = project.imports.remove(name)?;
+        project.parse(name, &files[name]).ok()?;
+        if project.imports[name] != imports {
+            return None;
         }
     }
-    signatures.into_iter().all(|(name, signature)| {
-        project
-            .defs
-            .get(&name)
-            .is_some_and(|def| def.signature == signature)
-    })
+
+    let mut prior = prior.into_iter();
+    let mut pending = Vec::new();
+    for def in project.defs.values() {
+        if !dirty.contains(&def.pos.file.as_str()) {
+            continue;
+        }
+        // Tests cannot be referenced. Their source includes the unique
+        // test name, so a rename does not invalidate other tests.
+        let unchanged = if def.test {
+            tests.get(&def.source) == Some(&def.pos.file)
+        } else {
+            let (file, signature, source) = prior.next()?;
+            if file != def.pos.file || signature != def.signature {
+                return None;
+            }
+            source == def.source
+        };
+        // A freshly parsed matched() needs its own prepared template.
+        if !unchanged || def.deps.contains("matched") {
+            pending.push(def);
+        }
+    }
+    if prior.next().is_some() {
+        return None;
+    }
+    Some(project.check_definitions(pending.iter().copied()))
 }
 
 #[cfg(test)]
@@ -174,6 +204,17 @@ mod tests {
             None,
         );
         verify(sources(MAIN, TESTS), Some(0));
+        // A body-only change can still invalidate an otherwise stable interface.
+        verify(
+            sources(&MAIN.replace("return \"split\";", "return 1;"), TESTS),
+            None,
+        );
+        verify(sources(MAIN, TESTS), Some(0));
+        verify(
+            sources(MAIN, &TESTS.replace("return classify(2, 1)", "return 2")),
+            None,
+        );
+        verify(sources(MAIN, TESTS), Some(0));
         // Duplicate detection must still blame the later file.
         verify(
             sources(&format!("{MAIN}\ntest empty {{ return true; }}"), TESTS),
@@ -181,6 +222,25 @@ mod tests {
         );
         verify(sources(MAIN, TESTS), Some(0));
         verify(sources(MAIN, &TESTS.replace("import main;", "")), None);
+    }
+
+    #[test]
+    fn moving_a_function_invalidates_unchanged_callers() {
+        let policy = &MAIN[MAIN.find("fn classify(").unwrap()..MAIN.find("fn main(").unwrap()];
+        let main = MAIN.replace(policy, "import policy;\nimport other;\n");
+        let mut files = sources(&main, &format!("import policy;\n{TESTS}"));
+        files.insert("policy.mica".into(), policy.into());
+        files.insert("other.mica".into(), String::new());
+        let mut checker = Checker::default();
+        assert_eq!(checker.check(files.clone()), Ok(0));
+
+        // main imports both modules. The unchanged test only imports policy and main.
+        files.insert("policy.mica".into(), String::new());
+        files.insert("other.mica".into(), policy.into());
+        let fault = checker.check(files.clone()).unwrap_err();
+        assert_eq!(fault["code"], "E_MODULE");
+        assert_eq!(fault["file"], "tests.mica");
+        assert_eq!(fault, Checker::default().check(files).unwrap_err());
     }
 
     #[test]
@@ -209,6 +269,12 @@ mod tests {
         let mut clean = Checker::default();
         clean.check(make(record)).unwrap();
         plan(&checker).require_same_plan(&plan(&clean)).unwrap();
+        // Reparse the query's own module without changing its body.
+        let mut edited = make(&format!("{record}\n"));
+        edited.get_mut("main.mica").unwrap().push('\n');
+        assert_eq!(checker.check(edited), Ok(2));
+        plan(&checker).require_same_plan(&plan(&clean)).unwrap();
+        assert_eq!(checker.check(make(&format!("{record}\n"))), Ok(2));
         assert_eq!(
             checker.check(make("record Filter { minimum:  int }")),
             Ok(0)

@@ -1,5 +1,5 @@
 {
-  "binary_sha256": "dc4f8608ed9a00557ede37ccad62ea4b0ee280d6d4ff84a46ca461f9c4140d9c",
+  "binary_sha256": "9a1b7a4c884d79f2ae2795bdc1956e79e0b772f94f02b2e482481fae8d2450c4",
   "toolchain": {
     "Cargo.toml": "e33720619bd29dea22e791db9c34d172a500814ad3c57e152d4a1792e227eada",
     "Cargo.lock": "58fddca5bb61fb9e5b82136a9a3833918f1fa8e3d2953987c1ffec78ae7faffb",
@@ -11,8 +11,8 @@
     "tests/apps/cases.json": "0160f25cb16574148276b0c29ca4806ec2a1275c5704c4a9dfa7260c16f06e37",
     "tests/apps/reference.py": "906a60e6053ed82eb8d953a643350da051a247ee574990839b2578cdb916eb4d",
     "tests/apps/reference_base.py": "9d0d25a02d2b7506d04a32e01267073c72e6b64d3c1feb537231ea3048da9ce3",
-    "src/app/check.rs": "86bd6d6594ff13fa5dea85b6ce5ea6fcfa7157595c78b0b15b4939d8df89a6b3",
-    "src/app/compiler.rs": "b38a431a7b22486ea5ca7ca0983589aad373ccb3ee1636cd604088ea5660d5c7",
+    "src/app/check.rs": "5a57362c64a0e44f44a6b3e6710220037d4838a3dbb3a82783b35f789e915857",
+    "src/app/compiler.rs": "8777cedde9c9ea8a1d42e50422ccb9dd28c977663ab5be0ae2c46c1865f36cba",
     "src/app/diagnostic.rs": "ad9b4def1f5762621febc310ba02dca0aeecb19a4331d3e81c773f6d2c0fc065",
     "src/app/eval.rs": "8325db92e7b7ed8c36297e9b35369ba1690a5e56f1755281f69936fcd22fe6df",
     "src/app/mod.rs": "d19b928324aee5deee47396f9f9ccfd81b8a13d1cb28de0facc498eff4ac62a7",

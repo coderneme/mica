@@ -1669,3 +1669,62 @@ batches and different compiler endpoints do not support a speed ranking.
 局部修改时累计申请次数减少，堆增量峰值多 145 字节。首检和整批替换没有确定收益。
 五语言表是新进程命令的时间与峰值内存，复查与进程内增量检查分开。
 默认 CLI 的完整首编有变慢的观测，差值小于该批的绝对中位差，原因未定。
+
+### Rechecking changed bodies
+
+This comparison starts from the [module checker at a66a2de](https://github.com/coderneme/mica/tree/a66a2de152ab0d1bbfed99c4f971fffa7a55d495).
+Both sides reuse modules. Use the same timing boundary as above, with one
+checker per entry. For each of 16 revisions submit all six file maps in
+[fixture order](../../tests/app_check.rs), 96 calls including the initial checks.
+Alternate the original with the fixture's equivalent `conflicts` comparison
+(shared), or with its single test rename in the first entry (local). Other
+rows use the decision sequences above. We rebuilt both versions in reverse
+order and repeated the comparison. Each column of changes uses 24 alternating
+pairs. Negative values mean less time for the new checker.
+
+| Sequence | First paired change (µs) | Rebuild medians (µs), old → new | Rebuild paired change (µs) | Faster pairs, first / rebuild |
+|---|---:|---:|---:|---:|
+| Shared | -1,144.6 | 2,677.5 → 1,554.0 | -1,096.9 | 24 / 24 |
+| Local | -140.6 | 1,314.6 → 1,171.6 | -140.7 | 22 / 19 |
+| Edits | -9.7 | 293.3 → 277.7 | -16.7 | 17 / 18 |
+| Mixed | -10.0 | 319.3 → 323.1 | +1.9 | 15 / 10 |
+| Held | -10.8 | 298.5 → 285.2 | -7.1 | 16 / 17 |
+| Wholesale | +1.8 | 363.5 → 366.8 | +6.8 | 10 / 8 |
+| New | +0.4 | 81.1 → 80.4 | +0.7 | 11 / 11 |
+
+bbench's shared speed ratio intervals were 1.674–1.729 and 1.690–1.732.
+It flagged both local runs as noisy and found no clear change for mixed,
+wholesale or new. Blood compared 48 six-entry and 32 decision checks to fresh
+checks, including 16 expected errors. We compared diagnostics and static
+impact reports separately from timing, ignoring successful parse reuse counts.
+
+A separate trace counted 65 initial function and test bodies. A shared edit
+rechecked six instead of 65, a local rename one instead of 15. Allocation
+requests for the shared sequence fell from 29,474 to 25,094. Peak additional
+heap above inputs stayed at 584,322 bytes and the six projects retained
+606,728 bytes before drop. The local heap peak rose by 30 bytes, edits by
+1,127. Across the rebuild pairs the highest process RSS went from 4,720 to
+4,672 KiB for shared and from 2,608 to 2,672 KiB for edits.
+
+The default single-file `whole` probe showed +1.21 µs on the first compile
+and +4.05 µs over 48 (median absolute deviations 2.13 and 5.67 µs).
+The first query still took roughly 20–21 µs longer than later queries.
+These observations do not establish a speedup for the default compiler.
+
+Build costs are separate. In one clean release CLI pair (`cargo build
+--offline --locked --release -p mica-runtime --bin mica`), elapsed time went
+from 19.65 to 20.11 s, CPU from 61.25 to 61.63 s and maximum single-process
+RSS from 517.11 to 520.33 MiB. Both files were 3,834,240 bytes. For a debug
+library build with `--no-default-features --features app-check` and
+`CARGO_INCREMENTAL=1`, a clean build took 7.76 → 7.93 s. In separate copies,
+changing `Scope::new`'s local map initializer from `BTreeMap::new()` to
+`BTreeMap::default()` and back took 225 → 217 and 212 → 214 ms respectively.
+Peak RSS for those rebuilds was 150–152 MiB. These single observations say little
+about trends. RSS excludes the simultaneous sum across build processes.
+
+### 仅重查受影响的函数体
+
+两版均启用 Rust 进程内复用。每轮 16 版，按[六入口用例](../../tests/app_check.rs)顺序逐一提交，
+计入初次检查和最终释放。共享修改把每次重查的函数体和测试体从 65 个减至 6 个，单入口测试改名从 15 个减至 1 个。
+共享修改两轮各 24 对均更快，额外堆峰值不变。单入口改名仍有明显波动。
+混合修改两轮方向相反，整批替换略慢，局部修改序列的堆峰值有所增加。默认首编未证实提速。

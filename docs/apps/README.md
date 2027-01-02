@@ -1042,11 +1042,18 @@ fn main() {
 ```
 
 `Ok(n)` counts modules whose parsing was skipped. Identical input reuses the last
-successful check. On an edit with unchanged imports the checker keeps unchanged
-syntax trees and unbound queries, then checks all declarations and bodies again,
-including query parameter types. Changes to the set of files, imports or a previous non-test signature (including a record declaration) trigger a full check.
-A parse error during reuse retries in ordinary import order to preserve the first
-diagnostic. `Err` carries the static diagnostic as JSON and clears the session.
+successful check. For edits the checker reparses changed modules. It checks the
+entry and capabilities, then rechecks changed bodies in declaration name order.
+A reparsed body containing `matched()` also needs a new query template, even
+if that body is unchanged. Unchanged modules keep their unbound queries.
+
+A change to the file set, imports, or any non-test declaration's name, defining
+module or signature (including record fields) triggers a full check. Moving a
+function can invalidate an unchanged caller's imports. Tests cannot be called,
+so renaming one does not invalidate other tests. Parse errors during reuse
+retry in ordinary import order to preserve the first diagnostic. `Err` carries
+the static diagnostic as JSON and clears the session.
+
 Use one checker per entry and module binding. `impact(file, symbol)` reports only that entry's static dependencies. `None` means the symbol is unavailable at this origin or checking failed. The host must query every entry bound to a shared file. See the [six-entry regression](../../tests/app_check.rs) for the exact file and test sets.
 
 Drop the checker to release the project or check independently. See the
