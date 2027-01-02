@@ -15,7 +15,7 @@ SAMPLE = Path("examples/apps/decision/main.mica")
 INPUT = "3712a3030e921f47a123ddb84aaba2f89648682dba000dff3d25ae55cebf1163"
 ORDERS = ("AABBA", "ABBAA", "BBAAB", "BAABB")
 COLUMNS = ("first", "second", "later", "five", "sixteen", "total")
-WINDOWS = ((2, 5), (6, 16), (17, 48), (2, 16), (2, 48))
+WINDOWS = ((2, 5), (6, 16), (17, 24), (25, 48), (17, 48), (2, 16), (2, 48))
 
 
 def digest(path):

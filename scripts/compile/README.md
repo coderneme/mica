@@ -798,3 +798,46 @@ bbench 0.1.0 分开复算沿用和切换两组，首次计划均支持排序版�
 单次排序的完整首编在两组中都未定。计时样本没有逐次产物摘要。
 另用无计时标记的发布版经 Blood 0.0.30 和字节比对核对 60 份计划及
 114 组输出与诊断，含 70 组预期拒绝，均一致。排序版多 32 字节，仍需显式启用。
+
+### What four entry pages can hide · 函数入口页数的局限
+
+`layout.py` reports both `entry_pages` and `code_pages`. The latter counts
+distinct pages intersecting the selected symbol ranges in the link map.
+Neither counts page faults. In `builds.B.order_in_a`, each value is a
+zero-based position in A, listed in B's address order. The first five
+values `[0, 1, 2, 49, 3]` show that A's last entry moved to fourth in B.
+The two-pass build preserved the order. Both variants had 50 entries
+on four pages. A separate trial grouping one more range parser kept
+four entry pages but extended 56 bytes onto a fifth page.
+
+`entry_pages` 只计函数起点，`code_pages` 统计链接映射中所选函数范围覆盖的不同页，
+两者均不能用来推断缺页次数。`builds.B.order_in_a` 按 B 的实际地址顺序列出每个函数
+在 A 中从零开始的序号。单次排序的前五项为 `[0, 1, 2, 49, 3]`，第 50 项移到第 4 位。
+两次构建的映射排序保留了原顺序。两种方法都是 50 个入口、4 页。另一个试验把范围
+端点解析也放到一起，入口仍占 4 页，但末尾 56 字节落在第 5 页。
+
+Two independent build directories, same compiler as
+[64e9770](https://github.com/coderneme/mica/tree/64e97702cce506d165d8ec3abd6e5bbc446b6044),
+arm64 macOS, 16 KiB pages, Rust 1.92.0. Each row compares the existing
+single-pass option with the default in 16 groups. Paired median
+differences in µs, B minus A. Sum the times **within each process**
+before pairing. `paired_windows` now splits 17–48 while retaining the total.
+
+两次独立构建，沿用同一程序，比较已有单次排序版与普通版。每行 16 组，单位微秒，
+为 B 减 A 的配对差中位数。各区间先在进程内求和，再配对。新增两个区间，
+保留原有的 17 至 48 次累计。各列中位数不能相加。
+
+| Build · 构建 | First · 首次 | Second · 第二次 | Later · 后续 | 1–5 | 1–16 | 17–24 | 25–48 | 1–48 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 plan · 计划 | −4.833 | +0.0005 | +0.021 | −4.655 | −5.605 | −0.021 | +0.575 | −4.688 |
+| 2 plan · 计划 | −4.907 | −0.083 | +0.0005 | −4.468 | −6.979 | +0.280 | +0.313 | −6.091 |
+| 1 whole · 完整 | −2.594 | −0.656 | +0.094 | −4.063 | −10.771 | +0.677 | +3.428 | −7.103 |
+| 2 whole · 完整 | −2.917 | +0.084 | +0.021 | −3.583 | −4.084 | −0.426 | +1.042 | −3.574 |
+
+Whole compiles 25–48 took longer in 15/16 and 11/16 groups. Restoring
+the order alone gave opposite results across directories in a separate
+comparison. Grouping the extra range parser also failed to show a
+consistent benefit. Both changes stayed experimental.
+
+第 25 至 48 次完整编译分别有 15/16、11/16 组更慢。另做对照时，恢复函数顺序
+在两个目录的效果相反，增加范围端点解析也未表现出稳定收益。两项试验均未改变构建方式。

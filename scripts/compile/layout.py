@@ -68,13 +68,22 @@ def plan_symbols(link_map):
     return symbols
 
 
+def placement(symbols, page):
+    # Include the last byte of each body. An entry alone can hide a page crossing.
+    covered = set()
+    for address, size in symbols.values():
+        covered.update(range(address // page, (address + size - 1) // page + 1))
+    return dict(entry_pages=len({a // page for a, _ in symbols.values()}),
+                code_pages=len(covered))
+
+
 def collect(tmp, mode, *, single_pass=False):
     if platform.system() != "Darwin" or platform.machine() != "arm64":
         raise ValueError("this experiment requires macOS on arm64")
     root = tmp / "source"
     noise.prepare(root, mode)
     order = tmp / "plan.order"
-    tools, builds = {}, {}
+    tools, builds, orders = {}, {}, {}
     page = os.sysconf("SC_PAGE_SIZE")
     # Build B first in single-pass mode so it has no map or objects from A.
     for key in ("BA" if single_pass else "AB"):
@@ -96,6 +105,7 @@ def collect(tmp, mode, *, single_pass=False):
         tools[key] = tmp / key
         shutil.copy2(target / "release/mica", tools[key])
         found = plan_symbols(link_map)
+        orders[key] = sorted(found, key=found.get)
         sizes = {name: size for name, (_, size) in found.items()}
         if not builds:
             original = sizes
@@ -106,7 +116,10 @@ def collect(tmp, mode, *, single_pass=False):
         builds[key] = dict(sha256=noise.digest(tools[key]), build_ns=elapsed,
                            executable_bytes=tools[key].stat().st_size,
                            entries=len(found), selected_bytes=sum(sizes.values()),
-                           entry_pages=len({a // page for a, _ in found.values()}))
+                           **placement(found, page))
+    # Compare actual linker order without publishing addresses or symbol names.
+    indices = {name: i for i, name in enumerate(orders["A"])}
+    builds["B"]["order_in_a"] = [indices[name] for name in orders["B"]]
     if builds["B"]["entry_pages"] >= builds["A"]["entry_pages"]:
         raise ValueError("the linker did not group function entries onto fewer pages")
 
