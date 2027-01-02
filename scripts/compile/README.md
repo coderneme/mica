@@ -278,6 +278,56 @@ check on sensitivity to layout.
 首次计划 B 减 A 为 +0.417 µs，复跑时方向反转。这个对照可以发现相同程序之间的波动。
 它无法证明编译提速或给出每次缺页的耗时。还需用不同源码目录的独立构建复核布局影响。
 
+### Account for the first compilation · 分解同一次首编的额外耗时
+
+```sh
+python3 scripts/compile/noise.py stages --fixed-path --scratch "$SCRATCH" > stages-1.json
+python3 scripts/compile/noise.py whole  --fixed-path --scratch "$SCRATCH" > whole-control.json
+python3 scripts/compile/noise.py stages --fixed-path --scratch "$SCRATCH" > stages-2.json
+```
+
+Use `stages` to locate costs and the separate `whole` run to judge a change.
+In each process, `groups[].ns[]` contains four aligned arrays of 48 times.
+`parse` includes lexing. `plan` covers the single nested query compilation.
+`other_check` is the remaining time through the end of checking, including
+type checks, template storage and probe overhead. These three add up to
+the instrumented `whole` for each compilation. Do not combine this mode
+with `--file-use`.
+
+用 `stages` 定位成本，另跑无内部计时的 `whole` 判断改动效果。每进程的四组时间按编译序号对应。
+解析含词法分析，计划只含一次内嵌查询编译，其余检查含类型核对、模板保存及探针开销。
+三段逐次相加等于插桩版完整编译。分段模式使用平衡分组，不与 `--file-use` 同用。
+
+`by_stage` reports each component independently. For an additive breakdown,
+`mean_excess_ns` subtracts a single later compilation from the first in each
+process. Choose the median by whole time among iterations 2–48, breaking
+ties by earlier iteration. Average the differences separately for the
+32 repeats and 32 switches. Exclude first file uses and the first process
+of each group.
+
+`by_stage` 分段独立统计，中位数不能相加。要分解首编多出的时间，读 `mean_excess_ns`。
+每进程将后 47 次按完整耗时排序，同值以先发生者在前。首次的各段都减去排在第 24 位的那次对应值。
+排除文件首用和每组设定前序的进程，沿用与切换文件各 32 次，分别取均值。
+
+Mica `06bc718` compiler sources, Rust 1.92.0, arm64 macOS, µs.
+Both stage runs produced byte-identical executables.
+编译器源码、路径与构建条件固定，两轮分段程序逐字节一致。下表为平均额外耗时，单位微秒。
+
+| Run / preceding file · 轮次与前序 | Parse · 解析 | Plan · 计划 | Other check · 其余检查 | Whole · 合计 |
+| --- | ---: | ---: | ---: | ---: |
+| 1 same · 沿用 | 13.707 | 13.986 | 4.082 | 31.775 |
+| 1 switch · 切换 | 14.867 | 16.781 | 4.728 | 36.376 |
+| 2 same · 沿用 | 14.827 | 16.565 | 4.572 | 35.964 |
+| 2 switch · 切换 | 17.007 | 19.608 | 5.542 | 42.156 |
+
+With the same preceding file, first-plan medians were 14.604 and 16.209 µs.
+Both later medians were 0.625 µs. The separate whole run measured 33.105
+and 5.667 µs for first and later compilation. Keep comparisons within a
+batch. Even unchanged code varied between runs.
+
+沿用同一文件时，两轮首次计划中位数为 14.604 和 16.209 µs，后续均为 0.625 µs。
+独立的完整编译对照首次 33.105 µs，后续 5.667 µs。相同程序跨批次仍有波动，改动应在同批配对。
+
 ### Does the result depend on the preceding file? · 区分沿用与切换
 
 For each metric in a grouped report, compare B with A twice in each

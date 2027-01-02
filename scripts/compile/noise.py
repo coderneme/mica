@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 import platform
 import shutil
-from statistics import median
+from statistics import mean, median
 import subprocess
 import tempfile
 
@@ -95,7 +95,7 @@ def prepare(root, mode):
     module = root / "src/app/mod.rs"
     start = "let start = std::time::Instant::now();"
     finish = "start.elapsed().as_nanos() as u64"
-    if mode in ("plan", "prepared"):
+    if mode in ("plan", "prepared", "stages"):
         # The fixture has exactly one embedded query. Catch a missing or second compilation.
         with module.open("a") as f:
             f.write("\nthread_local! { static PLAN: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) }; }\n")
@@ -104,10 +104,15 @@ def prepare(root, mode):
         insert(check,
                'let template = mica_runtime::Template::compile(query)\n'
                '                        .map_err(|e| src.0.error("E_SCAN", e.to_string()))?;',
-               start + "\n", stop if mode == "plan" else "")
+               start + "\n", "" if mode == "prepared" else stop)
         if mode == "prepared":
             insert(check, "prepared.get_or_init(|| Box::new(template));", "", stop)
-        start, finish = "", 'PLAN.take().expect("expected one plan")'
+        plan = 'PLAN.take().expect("expected one plan")'
+        if mode == "stages":
+            # Stop the outer clock before retrieving the nested measurement.
+            finish = f"({finish}, parsed, {plan})"
+        else:
+            start, finish = "", plan
 
     insert(module, "        let project = self.load()?;", f"""
         if self.action == Mode::Check {{
@@ -127,12 +132,20 @@ def prepare(root, mode):
             return Ok(json!(rows));
         }}
 """)
+    if mode == "stages":
+        insert(module, 'project.parse("main.mica", text)?;', "",
+               "\nlet parsed = start.elapsed().as_nanos() as u64;")
 
 
-def measure(exe, root):
+def measure(exe, root, *, stages=False):
     output = subprocess.check_output(
         ["mica", "app", "check", SAMPLE, "--allow", "stdin"], executable=exe, cwd=root)
-    return checked_times(json.loads(output))
+    rows = json.loads(output)
+    if not stages:
+        return checked_times(rows)
+    whole, parse, plan = [checked_times(list(col)) for col in zip(*rows, strict=True)]
+    other = checked_times([t - p - q for t, p, q in zip(whole, parse, plan, strict=True)])
+    return dict(whole=whole, parse=parse, plan=plan, other_check=other)
 
 
 def checked_times(ns):
@@ -200,6 +213,29 @@ def summarize(groups):
                 median_switch_minus_same_ns=medians(order_effect))
 
 
+def summarize_stages(groups):
+    parts = ("whole", "parse", "plan", "other_check")
+    summaries = {}
+    for part in parts:
+        summaries[part] = summarize([dict(order=g["order"], ns=[s[part] for s in g["ns"]])
+                                     for g in groups])
+
+    # Compare each first compilation with one real later compilation. Picking a
+    # different median for each phase would break the sum of the differences.
+    gaps = {"same": [], "switch": []}
+    for group in groups:
+        order = group["order"]
+        for prev, cur, sample in zip(order[:-1], order[1:], group["ns"][1:], strict=True):
+            mid = sorted(range(1, 48), key=sample["whole"].__getitem__)[23]
+            row = [sample[k][0] - sample[k][mid] for k in parts]
+            if row[0] != sum(row[1:]):
+                raise ValueError("inconsistent compiler phase times")
+            gaps["same" if prev == cur else "switch"].append(row)
+    excess = {key: dict(zip(parts, map(mean, zip(*rows, strict=True)), strict=True))
+              for key, rows in gaps.items()}
+    return dict(by_stage=summaries, mean_excess_ns=excess)
+
+
 def file_use(root, tools, expected):
     # In each block every observation has the same preceding executable.
     # Change just the path, switch to a used file, or try a fresh copy twice.
@@ -242,6 +278,9 @@ def file_use(root, tools, expected):
 
 
 def collect(root, mode, *, compare_files=False, remap_source=False):
+    stages = mode == "stages"
+    if stages and compare_files:
+        raise ValueError("stages requires balanced groups, omit --file-use")
     prepare(root, mode)
     env = build_env(root, remap_source)
     tools = {}
@@ -254,16 +293,17 @@ def collect(root, mode, *, compare_files=False, remap_source=False):
     if hashes["A"] != hashes["B"] or os.path.samefile(*tools.values()):
         raise ValueError(f"expected independent byte-identical builds, got {hashes}")
 
-    first_use = {k: measure(f, root) for k, f in tools.items()}
+    first_use = {k: measure(f, root, stages=stages) for k, f in tools.items()}
     if compare_files:
         results = file_use(root, tools, hashes["A"])
     else:
         groups = []
         for i in range(4):
             for order in ORDERS[i:] + ORDERS[:i]:
-                samples = [measure(tools[k], root) for k in order]
+                samples = [measure(tools[k], root, stages=stages) for k in order]
                 groups.append(dict(order=order, ns=samples))
-        results = dict(groups=groups, **summarize(groups))
+        summary = summarize_stages(groups) if stages else summarize(groups)
+        results = dict(groups=groups, **summary)
     if hashes != {k: digest(f) for k, f in tools.items()}:
         raise ValueError("compiler changed during measurement")
     if remap_source:
@@ -274,7 +314,7 @@ def collect(root, mode, *, compare_files=False, remap_source=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=MODES)
+    parser.add_argument("mode", choices=(*MODES, "stages"))
     add_workspace_args(parser)
     parser.add_argument("--file-use", action="store_true",
                         help="compare file identity and first use with a fixed predecessor per block")
