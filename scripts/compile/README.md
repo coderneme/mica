@@ -899,3 +899,79 @@ times cover the embedded query through storage in the compiler. Check
 排序版首次准备在 32 组中都更快。另在同字节对照中，切换文件比沿用同一文件多花 3.104 µs，这是切换本身的差值。
 两次布局对照中对应程序逐字节一致，首次准备的收益仍有波动。判断整个应用编译能否受益，
 还要单独看 `whole`。
+
+### Separate source paths from file switches · 区分源码路径和文件切换
+
+On arm64 macOS, compare the same probe built under two existing
+scratch directories of different lengths. Use a clean Cargo environment
+with no custom Rust flags. The option passes one `--remap-path-prefix`
+to Cargo via `CARGO_ENCODED_RUSTFLAGS`, including the engine dependency.
+It maps the temporary source root to `.` for that build. It does not
+change the checkout or the default release build. The scripts reject
+existing `RUSTFLAGS` or `CARGO_ENCODED_RUSTFLAGS` in this mode.
+
+在 arm64 macOS 上，用两个路径长度不同的已有临时目录逐条复测。
+选项把临时源码根目录映射为 `.`，作用于本次构建及其依赖。保持默认发布构建不变。
+使用没有自定义 Rust 参数的环境。若已设置上述任一环境变量，脚本会停止。
+
+```sh
+set -eu
+: "${SHORT:?}" "${LONG:?}"
+for dir in "$SHORT" "$LONG"
+do
+    python3 scripts/compile/noise.py whole --scratch "$dir" --fixed-path --remap-source
+done
+measure_order() {
+    python3 scripts/compile/layout.py "$1" --scratch "$2" --fixed-path --remap-source --single-pass
+}
+measure_order plan "$LONG"
+measure_order plan "$SHORT"
+measure_order whole "$SHORT"
+measure_order whole "$LONG"
+```
+
+Compare `code_sha256` for the same mode and layout across directories.
+It covers the bytes of `__TEXT,__text` reported by `otool -l`. In
+`noise.py` the two files must still match in full and share one code
+digest. In `layout.py` check each build separately. Keep different full
+digests separate in repeatability estimates, even when code matches.
+
+只在同一计时模式和布局下跨目录比较 `code_sha256`。它只覆盖机器指令段。
+`noise.py` 仍要求 A、B 整文件逐字节一致，共用一个代码摘要。
+`layout.py` 分别报告每份产物。即使代码相同，整文件摘要不同也要分开估计波动。
+
+With [1a8f807](https://github.com/coderneme/mica/tree/1a8f807813a131f24fd1d326a0a534cbd6131808)
+and Rust 1.92.0, increasing the source path by 12 bytes changed the
+ordinary `whole` probe's code digest. Two source path strings grew by 24 bytes
+in total. After remapping, each probe below reproduced its code digest
+in both directories. Full digests still differed across roots.
+Each row shows 16 groups in µs, using the same paired medians as above.
+A and B are identical files built independently for the control. For
+the layout rows B uses the optional order. No output hashes were
+collected per timed sample.
+
+使用相同的编译器和示例，普通 `whole` 计时程序的源码路径加长 12 字节后，
+两处路径字符串合计增加 24 字节，代码摘要也变了。映射后，下表每种构建的
+代码摘要都能跨目录复现，整文件摘要仍不同。每行 16 组，单位微秒，沿用上节
+的配对中位数。对照组为独立构建的同字节文件，布局组 B 为可选排序版。
+计时样本没有逐次输出摘要。
+
+| Probe · 模式 | Root · 目录 | First · 首次 | MAD | Second · 第二次 | Later · 后续 | 1–5 | 1–16 | 1–48 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Control · 对照 | Short · 短 | −0.157 | 0.719 | +0.063 | −0.010 | +0.291 | +0.657 | −0.251 |
+| Control · 对照 | Long · 长 | +0.594 | 1.282 | −0.240 | −0.011 | +0.582 | +0.260 | −1.604 |
+| Plan · 计划 | Short · 短 | −4.563 | 0.594 | −0.021 | +0.021 | −4.875 | −6.071 | −4.675 |
+| Plan · 计划 | Long · 长 | −3.802 | 0.666 | −0.020 | +0.020 | −3.636 | −4.051 | −2.936 |
+| Whole · 完整 | Short · 短 | −5.792 | 1.438 | +2.344 | −0.094 | +0.270 | −3.134 | −6.726 |
+| Whole · 完整 | Long · 长 | −3.719 | 0.708 | +1.708 | −0.010 | −2.365 | −0.927 | −2.438 |
+
+Even in the controls, switching files added 2.41 and 6.85 µs to the
+first whole compile compared with repeating a file. The optional layout
+reduced first-call times in both runs. The second whole compile slowed
+in both, and the first five combined changed direction. Keep the order
+optional. These runs cannot isolate an effect of path length on timing.
+
+两次对照中，切换同字节文件相对沿用同一文件，完整首编分别多花 2.41 和
+6.85 微秒。可选布局在两次复测中都缩短了首编，但完整编译第二次都变慢，
+前五次累计一组慢、一组快。继续保留为实验选项。两次复测无法单独确定路径
+长度对时间的影响。

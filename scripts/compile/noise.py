@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import platform
 import shutil
 from statistics import median
 import subprocess
@@ -27,6 +28,34 @@ def add_workspace_args(parser):
     parser.add_argument("--scratch", type=Path, required=True, help="existing directory for temporary builds")
     parser.add_argument("--fixed-path", action="store_true",
                         help="create and remove SCRATCH/mica-compile, which must not already exist")
+    parser.add_argument("--remap-source", action="store_true",
+                        help="remap the temporary source root and report the code digest on arm64 macOS")
+
+
+def build_env(root, remap):
+    if not remap:
+        return None
+    if platform.system() != "Darwin" or platform.machine() != "arm64":
+        raise ValueError("source remapping requires macOS on arm64")
+    if "RUSTFLAGS" in os.environ or "CARGO_ENCODED_RUSTFLAGS" in os.environ:
+        raise ValueError("source remapping requires a build without custom Rust flags")
+    if "\x1f" in str(root):
+        raise ValueError("source path contains the Cargo flag separator")
+    # Apply to the engine dependency as well. Pass one flag even for paths with spaces.
+    return dict(os.environ, CARGO_ENCODED_RUSTFLAGS=f"--remap-path-prefix={root}=.")
+
+
+def code_digest(path):
+    # Diagnostic only. Always keep the full executable digest for pairing.
+    listing = subprocess.check_output(["otool", "-l", path], text=True)
+    for section in listing.split("\nSection\n")[1:]:
+        fields = dict(line.split()[:2] for line in section.splitlines()[:5])
+        if fields.get("segname") == "__TEXT" and fields.get("sectname") == "__text":
+            offset, length = int(fields["offset"], 0), int(fields["size"], 0)
+            data = path.read_bytes()[offset:offset + length]
+            if length > 0 and len(data) == length:
+                return hashlib.sha256(data).hexdigest()
+    raise ValueError("missing or incomplete Mach-O code section")
 
 
 @contextmanager
@@ -202,13 +231,14 @@ def file_use(root, tools, expected):
                 repeat_minus_switch_ns=contrasts("R", "N"))
 
 
-def collect(root, mode, *, compare_files=False):
+def collect(root, mode, *, compare_files=False, remap_source=False):
     prepare(root, mode)
+    env = build_env(root, remap_source)
     tools = {}
     for name in "AB":
         target = root.parent / name
         subprocess.run(["cargo", "build", "--offline", "--locked", "--release",
-                        "--bin", "mica", "--jobs", "4", "--target-dir", target], cwd=root, check=True)
+                        "--bin", "mica", "--jobs", "4", "--target-dir", target], cwd=root, env=env, check=True)
         tools[name] = target / "release/mica"
     hashes = {k: digest(f) for k, f in tools.items()}
     if hashes["A"] != hashes["B"] or os.path.samefile(*tools.values()):
@@ -226,6 +256,8 @@ def collect(root, mode, *, compare_files=False):
         results = dict(groups=groups, **summarize(groups))
     if hashes != {k: digest(f) for k, f in tools.items()}:
         raise ValueError("compiler changed during measurement")
+    if remap_source:
+        results.update(remap_source=True, code_sha256=code_digest(tools["A"]))
     return dict(mode=mode, source_sha256=INPUT, builds=hashes, first_use_ns=first_use,
                 **results)
 
@@ -238,7 +270,8 @@ def main():
                         help="compare file identity and first use with a fixed predecessor per block")
     args = parser.parse_args()
     with workspace(args.scratch, args.fixed_path) as tmp:
-        report = collect(tmp / "source", args.mode, compare_files=args.file_use)
+        report = collect(tmp / "source", args.mode, compare_files=args.file_use,
+                         remap_source=args.remap_source)
     if args.fixed_path:
         report["fixed_path"] = True
     print(json.dumps(report))

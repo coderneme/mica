@@ -77,11 +77,12 @@ def placement(symbols, page):
                 code_pages=len(covered))
 
 
-def collect(tmp, mode, *, single_pass=False):
+def collect(tmp, mode, *, single_pass=False, remap_source=False):
     if platform.system() != "Darwin" or platform.machine() != "arm64":
         raise ValueError("this experiment requires macOS on arm64")
     root = tmp / "source"
     noise.prepare(root, mode)
+    env = noise.build_env(root, remap_source)
     order = tmp / "plan.order"
     tools, builds, orders = {}, {}, {}
     page = os.sysconf("SC_PAGE_SIZE")
@@ -100,7 +101,7 @@ def collect(tmp, mode, *, single_pass=False):
         for arg in flags:
             cmd.extend(["-C", "link-arg=-Xlinker", "-C", f"link-arg={arg}"])
         start = time.monotonic_ns()
-        subprocess.run(cmd, cwd=root, check=True)
+        subprocess.run(cmd, cwd=root, env=env, check=True)
         elapsed = time.monotonic_ns() - start
         tools[key] = tmp / key
         shutil.copy2(target / "release/mica", tools[key])
@@ -131,6 +132,9 @@ def collect(tmp, mode, *, single_pass=False):
             groups.append(dict(order=order_keys, ns=times))
     if any(noise.digest(path) != builds[k]["sha256"] for k, path in tools.items()):
         raise ValueError("compiler changed during measurement")
+    if remap_source:
+        for key, path in tools.items():
+            builds[key]["code_sha256"] = noise.code_digest(path)
     return dict(mode=mode, source_sha256=noise.INPUT, page_bytes=page, builds=builds,
                 first_use_ns=fresh, groups=groups, **noise.summarize(groups))
 
@@ -143,7 +147,9 @@ def main():
                         help="derive B's order from its own objects and build A independently")
     args = parser.parse_args()
     with noise.workspace(args.scratch, args.fixed_path) as tmp:
-        result = collect(tmp, args.mode, single_pass=args.single_pass)
+        result = collect(tmp, args.mode, single_pass=args.single_pass, remap_source=args.remap_source)
+    if args.remap_source:
+        result["remap_source"] = True
     if args.fixed_path:
         result["fixed_path"] = True
     if args.single_pass:
